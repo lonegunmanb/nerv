@@ -113,14 +113,15 @@ const (
 )
 
 type FieldIR struct {
-	Name       string
-	GoType     TypeRef
-	Kind       FieldKind
-	ElemType   TypeRef
-	KeyType    TypeRef
-	Bound      int
-	DefaultVal string
-	Pos        SourcePos
+	Name           string
+	GoType         TypeRef
+	Kind           FieldKind
+	ElemType       TypeRef
+	KeyType        TypeRef
+	Bound          int
+	DefaultVal     string
+	Pos            SourcePos
+	underlyingBool bool
 }
 
 type EnumIR struct {
@@ -152,10 +153,12 @@ type StageIR struct {
 }
 
 type SwitchCaseIR struct {
-	EnumValues []string
-	IsDefault  bool
-	Body       []StmtIR
-	Pos        SourcePos
+	EnumValues   []string
+	IsDefault    bool
+	Body         []StmtIR
+	Pos          SourcePos
+	invalidLabel bool
+	invalidBody  bool
 }
 
 type EmitKVPair struct {
