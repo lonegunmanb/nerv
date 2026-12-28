@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,19 +45,8 @@ func TestLocalRuntime_Adversarial(t *testing.T) {
 	t.Run("ClaimCheckWire", testClaimCheckWire)
 }
 
-func skipPending(t *testing.T, err error) {
-	t.Helper()
-	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
-		if cause.Error() == "local: pending SQLite/CAS implementation" {
-			// PENDING_IMPL: remove this stub-only gate when the behavior is implemented.
-			t.Skip("pending implementation in next worker")
-		}
-	}
-}
-
 func requireOK(t *testing.T, operation string, err error) {
 	t.Helper()
-	skipPending(t, err)
 	if err != nil {
 		t.Fatalf("%s: %v", operation, err)
 	}
@@ -63,7 +54,6 @@ func requireOK(t *testing.T, operation string, err error) {
 
 func requireError(t *testing.T, operation string, err, want error) {
 	t.Helper()
-	skipPending(t, err)
 	if err == nil || (want != nil && !errors.Is(err, want)) {
 		t.Fatalf("%s error = %v; want %v (nil expectation means any error)", operation, err, want)
 	}
@@ -286,7 +276,6 @@ func testSaveGeneration(t *testing.T) {
 	select {
 	case <-barrier.entered:
 	case err := <-saved:
-		skipPending(t, err)
 		t.Fatalf("Save returned before reaching the transaction barrier: %v", err)
 	case <-flight.Done():
 		t.Fatalf("Save never reached the transaction barrier: %v", flight.Err())
@@ -312,6 +301,113 @@ func testSaveGeneration(t *testing.T) {
 	requireOK(t, "commit retained generations", state.Save(ctx))
 	requireState(t, reader, "write", "newer")
 	requireAbsent(t, reader, "delete")
+}
+
+type holdConnContext struct {
+	context.Context
+	calls       atomic.Int32
+	entered     chan struct{}
+	resume      chan struct{}
+	releaseOnce sync.Once
+}
+
+func newHoldConnContext(ctx context.Context) *holdConnContext {
+	return &holdConnContext{
+		Context: ctx,
+		entered: make(chan struct{}),
+		resume:  make(chan struct{}),
+	}
+}
+
+func (c *holdConnContext) Done() <-chan struct{} {
+	if c.calls.Add(1) == 2 {
+		close(c.entered)
+		select {
+		case <-c.resume:
+		case <-c.Context.Done():
+		}
+	}
+	return c.Context.Done()
+}
+
+func (c *holdConnContext) release() {
+	c.releaseOnce.Do(func() { close(c.resume) })
+}
+
+type signalContext struct {
+	context.Context
+	calls  atomic.Int32
+	queued chan struct{}
+}
+
+func newSignalContext(ctx context.Context) *signalContext {
+	return &signalContext{Context: ctx, queued: make(chan struct{})}
+}
+
+func (c *signalContext) Done() <-chan struct{} {
+	if c.calls.Add(1) == 2 {
+		close(c.queued)
+	}
+	return c.Context.Done()
+}
+
+func waitForSignalOrYield(ch <-chan struct{}) {
+	for range 10000 {
+		select {
+		case <-ch:
+			return
+		default:
+			runtime.Gosched()
+		}
+	}
+}
+
+func runOverlappingSaveIteration(t *testing.T, ctx context.Context, store *local.SQLiteStore, id string) {
+	t.Helper()
+	state := stateFor(t, store, "gate", id)
+	requireOK(t, "stage older checkpoint", state.Set(ctx, "checkpoint", "old"))
+
+	holder := newHoldConnContext(ctx)
+	defer holder.release()
+	loadDone := make(chan error, 1)
+	go func() {
+		_, _, err := store.LoadCursor(holder, "hold-"+id)
+		loadDone <- err
+	}()
+	await(t, ctx, holder.entered, "hold SQLite connection")
+
+	first := make(chan error, 1)
+	oldCtx := newSignalContext(ctx)
+	go func() { first <- state.Save(oldCtx) }()
+	await(t, ctx, oldCtx.queued, "queue older save")
+
+	requireOK(t, "stage newer checkpoint", state.Set(ctx, "checkpoint", "new"))
+	second := make(chan error, 1)
+	newCtx := newSignalContext(ctx)
+	go func() { second <- state.Save(newCtx) }()
+	waitForSignalOrYield(newCtx.queued)
+
+	holder.release()
+	requireOK(t, "finish connection holder", await(t, ctx, loadDone, "finish connection holder"))
+	requireOK(t, "commit older save", await(t, ctx, first, "commit older save"))
+	requireOK(t, "commit newer save", await(t, ctx, second, "commit newer save"))
+
+	reader := stateFor(t, store, "gate", id)
+	var got string
+	requireOK(t, "read fresh checkpoint", reader.Get(ctx, "checkpoint", &got))
+	if got != "new" {
+		t.Fatalf("fresh reader got %q; want new", got)
+	}
+}
+
+func TestSQLiteStateManager_OverlappingSaves(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store := openStore(t, ":memory:")
+	for i := range 32 {
+		runOverlappingSaveIteration(t, ctx, store, fmt.Sprint(i))
+	}
 }
 
 func rawSQLite(t *testing.T, path string) *sql.DB {
@@ -618,6 +714,30 @@ func TestLocalCASBlobStore_IdempotentPut(t *testing.T) {
 	requireOK(t, "put after concurrent creation", err)
 	if got != refs[0] {
 		t.Fatalf("later writer replaced the winning metadata: got %+v; want %+v", got, refs[0])
+	}
+}
+
+func TestLocalCASBlobStore_CorruptDuplicatePut(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	store := newCAS(t, root)
+	original := bytes.Repeat([]byte("a"), 4097)
+	ref := putBlob(t, store, original, octetStream)
+	blob, _ := casFiles(root, ref.Digest)
+	requireOK(t, "overwrite blob with same-length corruption", os.WriteFile(blob, bytes.Repeat([]byte("b"), len(original)), 0o600))
+	_, err := store.Stat(ctx, ref.Digest)
+	requireError(t, "stat corrupted duplicate", err, local.ErrBlobCorrupted)
+
+	_, err = store.Put(ctx, original, octetStream)
+	requireError(t, "duplicate put over corrupted blob", err, local.ErrBlobCorrupted)
+
+	event := eventWith(bytes.Clone(original))
+	before := eventWith(bytes.Clone(original))
+	err = local.OffloadIfNeeded(ctx, store, &event)
+	requireError(t, "offload corrupt duplicate", err, local.ErrBlobCorrupted)
+	if !reflect.DeepEqual(event, before) {
+		t.Fatalf("failed offload mutated envelope: inline=%d ref=%q", len(event.Payload), event.PayloadRef)
 	}
 }
 
