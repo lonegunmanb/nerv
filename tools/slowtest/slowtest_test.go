@@ -44,8 +44,6 @@ func TestParseAllowlist(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			entries, err := slowtest.ParseAllowlist(strings.NewReader("# allowlist\nfirst/pkg TestFirst # first reason\n" + tc.row))
-			// PENDING_IMPL: valid rows retain their reasons; invalid rows report their physical line.
-			t.Skip("pending implementation in next worker")
 			if tc.line != 0 {
 				lineRef := regexp.MustCompile(fmt.Sprintf(`(?i)(line[ :]+%d([^0-9]|$)|:%d:)`, tc.line, tc.line))
 				if err == nil || !lineRef.MatchString(err.Error()) {
@@ -73,14 +71,13 @@ func TestResolveBudget(t *testing.T) {
 		want    time.Duration
 		invalid bool
 	}{
-		{"", 9 * time.Second, false}, {"0", 0, false}, {"150ms", 150 * time.Millisecond, false},
+		{"", 9 * time.Second, false}, {"0", 0, false}, {" 0 ", 0, true}, {"   ", 0, true},
+		{"15s ", 0, true}, {"15s", 15 * time.Second, false}, {"150ms", 150 * time.Millisecond, false},
 		{"-1s", 0, true}, {"oops", 0, true},
 	} {
 		t.Run(fmt.Sprintf("%q", tc.env), func(t *testing.T) {
 			t.Parallel()
 			got, err := slowtest.ResolveBudget(tc.env, 9*time.Second)
-			// PENDING_IMPL: distinguish unset, disabled, valid, and invalid budget inputs.
-			t.Skip("pending implementation in next worker")
 			if (err != nil) != tc.invalid || !tc.invalid && got != tc.want {
 				t.Errorf("ResolveBudget(%q) = (%v, %v); want duration %v, invalid=%t", tc.env, got, err, tc.want, tc.invalid)
 			}
@@ -114,8 +111,6 @@ func testDisabledBudgetAndFormatting(t *testing.T) {
 	got := slowtest.Evaluate([]slowtest.Timing{c, b, z, a}, budget, nil)
 	format := (slowtest.Report{Top: want}).FormatTop(2)
 	diagnostic := (slowtest.Report{Violations: []slowtest.Timing{z}}).Error()
-	// PENDING_IMPL: retain sorted timings but no violations when disabled; format useful diagnostics.
-	t.Skip("pending implementation in next worker")
 	if err != nil || !slices.Equal(got.Top, want) || len(got.Violations) != 0 {
 		t.Errorf("disabled evaluation = (%+v, %v); want top %v and no violations", got, err, want)
 	}
@@ -134,8 +129,6 @@ func testAllowlistIsolation(t *testing.T) {
 	excepted := slowtest.Timing{Package: "allowed/pkg", Test: "TestShared", Elapsed: 25 * time.Second}
 	unexcepted := slowtest.Timing{Package: "other/pkg", Test: "TestShared", Elapsed: 24 * time.Second}
 	report := slowtest.Evaluate([]slowtest.Timing{unexcepted, excepted}, slowtest.DefaultBudget, allow)
-	// PENDING_IMPL: the exception applies only to its exact package and test pair.
-	t.Skip("pending implementation in next worker")
 	if err != nil || !slices.Equal(report.Violations, []slowtest.Timing{unexcepted}) || !slices.Equal(report.Top, []slowtest.Timing{excepted, unexcepted}) {
 		t.Errorf("allowlisted evaluation = (%+v, %v); want both ranked and only %v violating", report, err, unexcepted)
 	}
@@ -148,8 +141,6 @@ func testRelativeAllowlistWithGoEvents(t *testing.T) {
 	summary, parseErr := slowtest.ParseJSON(strings.NewReader(stream))
 	allow, allowErr := slowtest.ParseAllowlist(strings.NewReader("tools/slowtest TestShared # fixture\n"))
 	report := slowtest.Evaluate(summary.Timings, slowtest.DefaultBudget, allow)
-	// PENDING_IMPL: the relative exception matches only its own module-qualified test.
-	t.Skip("pending implementation in next worker")
 	if parseErr != nil || allowErr != nil {
 		t.Fatalf("ParseJSON error = %v; ParseAllowlist error = %v; want neither", parseErr, allowErr)
 	}
@@ -179,8 +170,6 @@ func testTimingBoundary(t *testing.T) {
 {"Action":"pass","Package":"over/pkg","Elapsed":45}`
 	summary, err := slowtest.ParseJSON(strings.NewReader(stream))
 	report := slowtest.Evaluate(summary.Timings, slowtest.DefaultBudget, nil)
-	// PENDING_IMPL: include only top-level passes, round nanoseconds, and use a strict cutoff.
-	t.Skip("pending implementation in next worker")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,8 +202,6 @@ func testCompilerTextAndMalformedJSON(t *testing.T) {
 	const compilerText = "main.go:5: syntax error: unexpected }, expecting {"
 	_, malformedErr := slowtest.ParseJSON(strings.NewReader(`  {"Action":`))
 	summary, textErr := slowtest.ParseJSON(strings.NewReader(compilerText + "\n" + `{"Action":"build-fail","ImportPath":"broken/pkg"}`))
-	// PENDING_IMPL: reject broken JSON without treating a compiler line containing a brace as JSON.
-	t.Skip("pending implementation in next worker")
 	if malformedErr == nil {
 		t.Error("malformed JSON must return an error")
 	}
@@ -228,6 +215,59 @@ func testOutputPromotionAndLimits(t *testing.T) {
 	t.Run("only failing keys are promoted once", testFailedOutput)
 	t.Run("per-package and total limits", testOutputCaps)
 	t.Run("per-package cap across output events", testCumulativePackageCap)
+	t.Run("raw startup diagnostics", testRawStartupDiagnostics)
+	t.Run("per-package cap across failure events", testCumulativePackageCapAcrossFailures)
+}
+
+func testRawStartupDiagnostics(t *testing.T) {
+	t.Parallel()
+	const diagnostic = "go: cannot load module sibling listed in go.work file: open sibling/go.mod: no such file or directory\n"
+	got, err := slowtest.ParseJSON(strings.NewReader(diagnostic))
+	if err != nil || got.FailureOutput != diagnostic || len(got.FailedPackages) != 0 {
+		t.Fatalf("raw diagnostic = (%+v, %v); want exact FailureOutput and no failed packages", got, err)
+	}
+	const passing = `{"Action":"output","Package":"ok/pkg","Output":"successful package output\n"}
+{"Action":"pass","Package":"ok/pkg"}
+`
+	mixed, mixedErr := slowtest.ParseJSON(strings.NewReader(diagnostic + passing))
+	if mixedErr != nil || mixed.FailureOutput != "" || len(mixed.FailedPackages) != 0 || len(mixed.Timings) != 0 {
+		t.Errorf("raw diagnostic with passing package = (%+v, %v); want successful package output excluded and no failure", mixed, mixedErr)
+	}
+}
+
+func testCumulativePackageCapAcrossFailures(t *testing.T) {
+	t.Parallel()
+	const (
+		pkgA        = "a/pkg"
+		pkgB        = "b/pkg"
+		lateA       = "late from a\n"
+		diagnosticB = "specific failure from b\n"
+	)
+	var stream strings.Builder
+	enc := json.NewEncoder(&stream)
+	for _, event := range []map[string]string{
+		{"Action": "output", "Package": pkgA, "Test": "TestA", "Output": strings.Repeat("a", 32*1024)},
+		{"Action": "fail", "Package": pkgA, "Test": "TestA"},
+		{"Action": "output", "Package": pkgA, "Output": lateA},
+		{"Action": "fail", "Package": pkgA},
+		{"Action": "output", "Package": pkgB, "Output": diagnosticB},
+		{"Action": "fail", "Package": pkgB},
+	} {
+		if err := enc.Encode(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := slowtest.ParseJSON(strings.NewReader(stream.String()))
+	if err != nil || got.FailureOutput != strings.Repeat("a", 32*1024)+diagnosticB {
+		t.Fatalf("FailureOutput has %d bytes with error %v; want exactly 32 KiB from A plus B's diagnostic", len(got.FailureOutput), err)
+	}
+	if strings.Contains(got.FailureOutput, lateA) {
+		t.Error("FailureOutput retained package output after A exhausted its 32 KiB cap")
+	}
+	wantPackages := []string{pkgA, pkgB}
+	if !slices.Equal(slices.Sorted(slices.Values(got.FailedPackages)), wantPackages) {
+		t.Errorf("failed packages = %v; want %v", got.FailedPackages, wantPackages)
+	}
 }
 
 func testFailedOutput(t *testing.T) {
@@ -244,8 +284,6 @@ func testFailedOutput(t *testing.T) {
 {"Action":"output","Package":"pkg/a","Output":"cleanup diagnostic\n"}
 {"Action":"fail","Package":"pkg/a"}
 {"Action":"build-fail","ImportPath":"broken/pkg"}`))
-	// PENDING_IMPL: keep diagnostics before and after the test failure, without duplicating output or packages.
-	t.Skip("pending implementation in next worker")
 	if waitingErr != nil || waiting.FailureOutput != "" || len(waiting.FailedPackages) != 0 {
 		t.Errorf("before failures = (%+v, %v); want no promoted output or failed packages", waiting, waitingErr)
 	}
@@ -270,8 +308,6 @@ func testOutputCaps(t *testing.T) {
 	many := largeFailureStream(t, 3)
 	single, singleErr := slowtest.ParseJSON(strings.NewReader(one))
 	total, totalErr := slowtest.ParseJSON(strings.NewReader(many))
-	// PENDING_IMPL: read oversized lines, cap per-package and aggregate output, and still record every failure.
-	t.Skip("pending implementation in next worker")
 	if singleErr != nil || !strings.Contains(single.FailureOutput, "start-a:") || strings.Count(single.FailureOutput, "A") > 32*1024 || strings.Contains(single.FailureOutput, "tail-a") {
 		t.Errorf("single package output has %d payload bytes and error %v; want the leading diagnostic capped at 32 KiB", strings.Count(single.FailureOutput, "A"), singleErr)
 	}
@@ -311,8 +347,6 @@ func testCumulativePackageCap(t *testing.T) {
 		t.Fatalf("fixture has %d bytes before the cap; want 32 KiB", want.Len())
 	}
 	got, err := slowtest.ParseJSON(strings.NewReader(stream.String()))
-	// PENDING_IMPL: apply the 32 KiB cap to accumulated package output, not each event.
-	t.Skip("pending implementation in next worker")
 	if err != nil || !slices.Equal(got.FailedPackages, []string{pkg}) {
 		t.Fatalf("failed packages = (%q, %v); want only %q and no error", got.FailedPackages, err, pkg)
 	}

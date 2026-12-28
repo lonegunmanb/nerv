@@ -1,10 +1,12 @@
 package formallock_test
 
 import (
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,8 +30,6 @@ func TestGate_Cached(t *testing.T) {
 func VerifyCached() bool { return true }
 `))
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: a real call to the cache check admits the positive TLC test.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "cache_test.go")
 }
 
@@ -49,8 +49,6 @@ func TestGate_FormalAndOther(t *testing.T) { tlcrunner.Run() }
 func TestGate_NonTestFile(t *testing.T) { tlcrunner.Run() }
 `))
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: only test files enabled when formal is the sole tag are analyzed.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "")
 }
 
@@ -65,17 +63,125 @@ func TestGate_FailsOn(t *testing.T) { tlcrunner.Run() }
 func TestGate_Positive(t *testing.T) { tlcrunner.Run() }
 `))
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: all three exemptions apply without hiding a positive sibling.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "negative_test.go", "TestGate_Positive")
+}
+
+func TestCheckRepoFollowsUntaggedHelpers(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFixture(t, root, "models/formal_test.go", formalSource("formal", "models", tlcImports+`
+func TestFormal(t *testing.T) { helper() }
+`))
+	writeFixture(t, root, "models/shared_test.go", formalSource("", "models", `import "testing"
+func helper() { RunTLC() }
+func RunTLC() {}
+func TestUntagged(t *testing.T) { RunTLC() }
+`))
+	got, err := formallock.CheckRepo(root)
+	assertViolations(t, got, err, "formal_test.go", "TestFormal")
+}
+
+func TestCheckRepoMatchesGoTestDiscovery(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFixture(t, root, "models/aliased_test.go", formalSource("formal", "models", `
+import gotest "testing"
+func TestFormal(t *gotest.T) { RunTLC() }
+func RunTLC() {}
+`))
+	writeFixture(t, root, "models/ordinary_test.go", formalSource("formal", "models", `import "testing"
+func Testament(t *testing.T) { RunTLC() }
+`))
+	writeFixture(t, root, "models/lowercase_test.go", formalSource("formal", "models", `import "testing"
+func Testlowercase(t *testing.T) { RunTLC() }
+`))
+	got, err := formallock.CheckRepo(root)
+	assertViolations(t, got, err, "aliased_test.go", "TestFormal")
+}
+
+func TestCheckRepoRespectsPlatformBuildTargets(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFixture(t, root, "models/model.go", "package model\n")
+	writeFixture(t, root, "models/a_formal_linux_test.go", formalSource("formal", "model", `
+import "testing"
+func CheckProofLock() {}
+func RunTLC() {}
+func prepareModel() { CheckProofLock() }
+func TestCached(t *testing.T) { prepareModel(); RunTLC() }
+func TestUncached(t *testing.T) { RunTLC() }
+`))
+	writeFixture(t, root, "models/z_setup_windows_test.go", formalSource("", "model", `
+func prepareModel() {}
+`))
+	got, err := formallock.CheckRepo(root)
+	assertViolations(t, got, err, "a_formal_linux_test.go", "TestUncached")
+}
+
+func TestCheckRepoArchSuffixPreservesScanGOOS(t *testing.T) {
+	previous := build.Default
+	build.Default.GOOS, build.Default.GOARCH = "linux", "amd64"
+	t.Cleanup(func() { build.Default = previous })
+
+	root := t.TempDir()
+	writeFixture(t, root, "models/model.go", "package model\nfunc CheckProofLock() {}\nfunc RunTLC() {}\n")
+	writeFixture(t, root, "models/gate_formal_arm64_test.go", formalSource("formal", "model", `
+import "testing"
+func TestFormal(t *testing.T) { verifyModel() }
+`))
+	writeFixture(t, root, "models/a_setup_arm64_test.go", formalSource("!linux", "model", `
+func verifyModel() { CheckProofLock(); RunTLC() }
+`))
+	writeFixture(t, root, "models/z_setup_linux_arm64_test.go", formalSource("", "model", `
+func verifyModel() { RunTLC() }
+`))
+
+	for _, target := range []struct {
+		goos string
+		want []string
+	}{
+		{goos: "linux", want: []string{"gate_formal_arm64_test.go", "z_setup_linux_arm64_test.go"}},
+		{goos: "darwin", want: []string{"a_setup_arm64_test.go", "gate_formal_arm64_test.go"}},
+	} {
+		ctx := build.Default
+		ctx.GOOS, ctx.GOARCH, ctx.BuildTags = target.goos, "arm64", []string{"formal"}
+		pkg, err := ctx.ImportDir(filepath.Join(root, "models"), 0)
+		if err != nil {
+			t.Fatalf("ImportDir(%s/arm64): %v", target.goos, err)
+		}
+		if !slices.Equal(pkg.TestGoFiles, target.want) {
+			t.Fatalf("ImportDir(%s/arm64) TestGoFiles = %v; want %v", target.goos, pkg.TestGoFiles, target.want)
+		}
+	}
+
+	got, err := formallock.CheckRepo(root)
+	assertViolations(t, got, err, "gate_formal_arm64_test.go", "TestFormal")
+}
+
+func TestCheckRepoIgnoresGoIgnoredTestFiles(t *testing.T) {
+	t.Parallel()
+	for _, draft := range []string{"_draft_test.go", ".draft_test.go"} {
+		t.Run(draft, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			writeFixture(t, root, "models/model.go", "package model\n")
+			writeFixture(t, root, "models/plain_test.go", `package model
+import "testing"
+func TestPlain(t *testing.T) {}
+`)
+			writeRawFixture(t, root, "models/"+draft, "package model\nfunc incomplete(\n")
+			got, err := formallock.CheckRepo(root)
+			if err != nil || len(got) != 0 {
+				t.Fatalf("CheckRepo = (%+v, %v); want no violations and no error", got, err)
+			}
+		})
+	}
 }
 
 func TestFormatViolations(t *testing.T) {
 	t.Parallel()
 	violation := formallock.Violation{File: "models/gate_test.go", Line: 73, Func: "TestGate_Uncached", Reason: "missing cache check"}
 	got := formallock.FormatViolations([]formallock.Violation{violation})
-	// PENDING_IMPL: diagnostics identify the file, line, function, and reason.
-	t.Skip("pending implementation in next worker")
 	for _, want := range []string{violation.File, "73", violation.Func, violation.Reason} {
 		if !strings.Contains(got, want) {
 			t.Errorf("FormatViolations = %q; missing %q", got, want)
@@ -110,8 +216,6 @@ func check() { VerifyCached() }
 func VerifyCached() {}
 `))
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: only the first test can reach the lock check.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "siblings_test.go", "TestGate_B_Uncached")
 }
 
@@ -130,8 +234,6 @@ func VerifyCached() {}
 func helper() { tlcrunner.Run() }
 `))
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: identical package, function, and helper names in separate directories do not mix.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "uncached_test.go", "TestGate_SharedName")
 }
 
@@ -146,8 +248,6 @@ func TestGate_BypassWithLog(t *testing.T) {
 }
 `))
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: a log and an unused constant are both insufficient.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "log_test.go", "TestGate_BypassWithLog")
 }
 
@@ -164,8 +264,6 @@ func h2(first bool) {
 `))
 	got, err := formallock.CheckRepo(root)
 	next, nextErr := formallock.CheckRepo(t.TempDir())
-	// PENDING_IMPL: revisit protection does not prevent finding TLC or contaminate later scans.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "recursion_test.go", "TestGate_MutualRecursion")
 	assertViolations(t, next, nextErr, "")
 }
@@ -186,8 +284,6 @@ func TestGate_Ignored(t *testing.T) { tlcrunner.Run() }
 `))
 	}
 	got, err := formallock.CheckRepo(root)
-	// PENDING_IMPL: follow two same-package edges across files without scanning ignored trees.
-	t.Skip("pending implementation in next worker")
 	assertViolations(t, got, err, "formal_test.go", "TestGate_ViaHelper")
 }
 
@@ -205,6 +301,12 @@ func writeFixture(t *testing.T, root, rel, src string) {
 	if _, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ParseComments); err != nil {
 		t.Fatalf("invalid Go fixture %s: %v", rel, err)
 	}
+	writeRawFixture(t, root, rel, src)
+}
+
+func writeRawFixture(t *testing.T, root, rel, src string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}

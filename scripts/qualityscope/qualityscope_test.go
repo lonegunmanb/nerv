@@ -23,8 +23,6 @@ func TestSelect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := qualityscope.Select(tc.changed)
-			// PENDING_IMPL: scope the diff and treat missing change information as full.
-			t.Skip("pending implementation in next worker")
 			assertSelection(t, got, tc.want)
 		})
 	}
@@ -39,8 +37,6 @@ func TestSelectTriggers(t *testing.T) {
 		t.Run("full/"+path, func(t *testing.T) {
 			t.Parallel()
 			got := qualityscope.Select([]string{path})
-			// PENDING_IMPL: shared gate and core changes rerun the full Go suite.
-			t.Skip("pending implementation in next worker")
 			if !got.Full || !got.NonDocChanged || got.RunFormalCheck {
 				t.Errorf("Select(%q) = %+v; want full non-doc scope without a formal trigger", path, got)
 			}
@@ -53,8 +49,6 @@ func TestSelectTriggers(t *testing.T) {
 		t.Run("formal/"+path, func(t *testing.T) {
 			t.Parallel()
 			got := qualityscope.Select([]string{path})
-			// PENDING_IMPL: formal changes independently trigger on-demand verification.
-			t.Skip("pending implementation in next worker")
 			if !got.RunFormalCheck || !got.NonDocChanged || got.Full || got.LintAll {
 				t.Errorf("Select(%q) = %+v; want incremental non-doc scope with a formal trigger", path, got)
 			}
@@ -83,8 +77,6 @@ func TestSelectMixedTriggers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := qualityscope.Select(tc.changed)
-			// PENDING_IMPL: accumulate all trigger flags and directories regardless of path order.
-			t.Skip("pending implementation in next worker")
 			assertSelection(t, got, want)
 		})
 	}
@@ -103,8 +95,6 @@ func TestIsDocOnly(t *testing.T) {
 		t.Run(tc.path, func(t *testing.T) {
 			t.Parallel()
 			got := qualityscope.IsDocOnly(tc.path)
-			// PENDING_IMPL: normalize separators and match the documented prefixes and suffix.
-			t.Skip("pending implementation in next worker")
 			if got != tc.want {
 				t.Errorf("IsDocOnly(%q) = %t; want %t", tc.path, got, tc.want)
 			}
@@ -130,8 +120,6 @@ func testOverlapPlanning(t *testing.T) {
 	t.Parallel()
 	present := qualityscope.PlanOverlapChecks(true)
 	absent := qualityscope.PlanOverlapChecks(false)
-	// PENDING_IMPL: formal lock and deadcode always run; hooks depend on availability.
-	t.Skip("pending implementation in next worker")
 	if want := (qualityscope.OverlapChecks{Deadcode: true, HooksPurity: true, FormalLock: true}); present != want {
 		t.Errorf("PlanOverlapChecks(true) = %+v; want %+v", present, want)
 	}
@@ -147,8 +135,6 @@ func testEnvironmentKeys(t *testing.T) {
 	original := slices.Clone(backing)
 	got := qualityscope.PureGoEnv(input)
 	fromNil := qualityscope.PureGoEnv(nil)
-	// PENDING_IMPL: canonicalize the key and never write into the caller's backing array.
-	t.Skip("pending implementation in next worker")
 	if !slices.Equal(backing, original) {
 		t.Fatalf("input backing array changed: %q; want %q", backing, original)
 	}
@@ -190,8 +176,6 @@ func testReverseGraph(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, fallback := qualityscope.ExpandReverseDeps(reverseGraph(), tc.seeds)
-			// PENDING_IMPL: return the sorted, deduplicated union of all seed closures despite the cycle.
-			t.Skip("pending implementation in next worker")
 			if fallback || !slices.Equal(got, tc.want) {
 				t.Errorf("ExpandReverseDeps with seeds %q = (%q, %t); want (%q, false)", tc.seeds, got, fallback, tc.want)
 			}
@@ -204,8 +188,6 @@ func testDeletedSeed(t *testing.T) {
 	pkgs := reverseGraph()
 	_, fallback := qualityscope.ExpandReverseDeps(pkgs, []string{"leaf", "deleted"})
 	got, nextFallback := qualityscope.ExpandReverseDeps(pkgs, []string{"unrelated"})
-	// PENDING_IMPL: missing seeds fail closed without polluting an independent request.
-	t.Skip("pending implementation in next worker")
 	if !fallback {
 		t.Error("a valid seed must not mask a deleted seed")
 	}
@@ -221,8 +203,6 @@ func testRawDiffPaths(t *testing.T) {
 		"tools/hookspurity/check.go", "tools/hookspurity/testdata/src/testdata/other.go",
 		"tools/hookspurity-extra/check.go", `./docs\notes.txt`,
 	})
-	// PENDING_IMPL: fixture paths share one owner without swallowing a neighboring package.
-	t.Skip("pending implementation in next worker")
 	assertSelection(t, got, qualityscope.Selection{NonDocChanged: true, AddDirs: []string{"tools/hookspurity", "tools/hookspurity-extra"}})
 }
 
