@@ -2,6 +2,7 @@ package spi
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/lonegunmanb/nerv/internal/protocol"
 )
@@ -16,7 +17,15 @@ type BlobRef struct {
 	ContentType string
 }
 
-func (BlobRef) Validate() error { return errPendingValidation }
+func (r BlobRef) Validate() error {
+	if err := ValidateDigest(r.Digest); err != nil {
+		return fmt.Errorf("spi: blob ref digest: %w", err)
+	}
+	if r.SizeBytes < 0 {
+		return fmt.Errorf("spi: blob size %d must not be negative", r.SizeBytes)
+	}
+	return nil
+}
 
 type BlobStore interface {
 	Put(ctx context.Context, data []byte, contentType string) (BlobRef, error)

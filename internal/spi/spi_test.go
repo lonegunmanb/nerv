@@ -83,8 +83,6 @@ func checkValidation[T interface{ Validate() error }](t *testing.T, fixture func
 			}
 			err := value.Validate()
 			t.Logf("validation result: %v", err)
-			// PENDING_IMPL: accept each valid DTO and reject each independently corrupted field.
-			t.Skip("pending implementation in next worker")
 			checkError(t, err, tc.invalid)
 		})
 	}
@@ -160,8 +158,6 @@ func TestRequireLocalSafe(t *testing.T) {
 		t.Parallel()
 		err := spi.RequireLocalSafe(spi.ExecutionPureNetworkIO)
 		t.Logf("local execution result: %v", err)
-		// PENDING_IMPL: lightweight network execution is the sole local allow case.
-		t.Skip("pending implementation in next worker")
 		checkError(t, err, false)
 	})
 	for _, tc := range []struct {
@@ -204,8 +200,6 @@ func TestValidateDigest(t *testing.T) {
 			err := spi.ValidateDigest(tc.digest)
 			protocolErr := protocol.ValidateDigest(tc.digest)
 			t.Logf("digest validation: SPI = %v, protocol = %v", err, protocolErr)
-			// PENDING_IMPL: the SPI accepts exactly the canonical protocol digest format.
-			t.Skip("pending implementation in next worker")
 			checkError(t, err, tc.invalid)
 			checkError(t, protocolErr, tc.invalid)
 		})
@@ -239,8 +233,6 @@ func testOffloadGate(t *testing.T) {
 		t.Fatalf("local action error = %v, want ErrNibRequired", err)
 	}
 	t.Logf("offload validation: collector = %v, action = %v", collectorErr, actionErr)
-	// PENDING_IMPL: a valid offload DTO is still forbidden on the local path.
-	t.Skip("pending implementation in next worker")
 	checkError(t, collectorErr, false)
 	checkError(t, actionErr, false)
 }
@@ -257,8 +249,6 @@ func testCausalCollision(t *testing.T) {
 	noProvider.Provider = "\u00a0"
 	missingProvider := noProvider.Validate()
 	t.Logf("validation with collisions: %v, missing operation = %v, missing provider = %v", allowed, missingOp, missingProvider)
-	// PENDING_IMPL: colliding raw IDs are valid, but never substitute across fields.
-	t.Skip("pending implementation in next worker")
 	checkError(t, allowed, false)
 	checkError(t, missingOp, true)
 	checkError(t, missingProvider, true)
@@ -320,8 +310,6 @@ func testActionReplay(t *testing.T) {
 	corrected := req.Validate()
 	replayed := req.Validate()
 	t.Logf("validation: rejected = %v, corrected = %v, replayed = %v", rejected, corrected, replayed)
-	// PENDING_IMPL: correcting a failed request allows the same operation ID and payload to be validated again.
-	t.Skip("pending implementation in next worker")
 	checkError(t, rejected, true)
 	checkError(t, corrected, false)
 	checkError(t, replayed, false)
@@ -341,8 +329,6 @@ func testHostileSPIWire(t *testing.T) {
 		req.Causal.AuthzEpoch = 1
 		repaired := req.Validate()
 		t.Logf("decoded action validation: malformed = %v, repaired = %v", rejected, repaired)
-		// PENDING_IMPL: Decode must not conceal an unset epoch, and a supplied epoch restores validity.
-		t.Skip("pending implementation in next worker")
 		checkError(t, rejected, true)
 		checkError(t, repaired, false)
 	})
@@ -357,8 +343,6 @@ func testHostileSPIWire(t *testing.T) {
 		ref.Digest = validDigest
 		repaired := ref.Validate()
 		t.Logf("decoded blob validation: malformed = %v, repaired = %v", rejected, repaired)
-		// PENDING_IMPL: blobs above the inline limit still require a canonical digest.
-		t.Skip("pending implementation in next worker")
 		checkError(t, rejected, true)
 		checkError(t, repaired, false)
 	})

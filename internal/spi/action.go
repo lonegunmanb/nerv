@@ -3,6 +3,7 @@ package spi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/protocol"
@@ -35,7 +36,30 @@ const (
 
 var ErrNibRequired = errors.New("spi: execution class requires nib adapter")
 
-func RequireLocalSafe(_ ExecutionClass) error { return ErrNibRequired }
+func RequireLocalSafe(exec ExecutionClass) error {
+	if exec == ExecutionPureNetworkIO {
+		return nil
+	}
+	return ErrNibRequired
+}
+
+func isValidExecutionClass(exec ExecutionClass) bool {
+	switch exec {
+	case ExecutionPureNetworkIO, ExecutionComplexOffload:
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidIdempotencyClass(class IdempotencyClass) bool {
+	switch class {
+	case IdempotencyIdempotent, IdempotencyReconcilable, IdempotencyNonReplayable:
+		return true
+	default:
+		return false
+	}
+}
 
 type ActionRequest struct {
 	Causal      protocol.CausalEnvelope
@@ -47,7 +71,27 @@ type ActionRequest struct {
 	PayloadJSON []byte
 }
 
-func (ActionRequest) Validate() error { return errPendingValidation }
+func (r ActionRequest) Validate() error {
+	if err := r.Causal.Validate(); err != nil {
+		return fmt.Errorf("spi: action request causal envelope: %w", err)
+	}
+	if err := requireNonBlank("provider", r.Provider); err != nil {
+		return err
+	}
+	if err := requireNonBlank("action type", r.ActionType); err != nil {
+		return err
+	}
+	if !isValidIdempotencyClass(r.Idempotency) {
+		return fmt.Errorf("spi: unknown idempotency class %q", r.Idempotency)
+	}
+	if !isValidExecutionClass(r.Execution) {
+		return fmt.Errorf("spi: unknown execution class %q", r.Execution)
+	}
+	if r.Timeout < 0 {
+		return fmt.Errorf("spi: timeout %s must not be negative", r.Timeout)
+	}
+	return nil
+}
 
 type ActionReceipt struct {
 	OperationID  string

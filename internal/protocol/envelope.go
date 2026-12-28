@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 var (
@@ -31,7 +32,39 @@ type OutboxEnvelope struct {
 	Payload         []byte
 }
 
-func (OutboxEnvelope) Validate() error { return errPendingValidation }
+func (o OutboxEnvelope) Validate() error {
+	if o.Seq == 0 {
+		return errors.New("protocol: outbox seq must be greater than zero")
+	}
+	if !isValidHandoffBoundary(o.Boundary) {
+		return fmt.Errorf("protocol: unknown handoff boundary %q", o.Boundary)
+	}
+	if o.AuthzEpoch == 0 {
+		return errors.New("protocol: outbox authz_epoch must be greater than zero")
+	}
+	for _, field := range []namedField{
+		{"source_actor_type", o.SourceActorType},
+		{"source_actor_id", o.SourceActorID},
+		{"target_actor_type", o.TargetActorType},
+		{"target_actor_id", o.TargetActorID},
+		{"target_method", o.TargetMethod},
+		{"operation_id", o.OperationID},
+	} {
+		if err := requireNonBlank(field.name, field.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isValidHandoffBoundary(boundary HandoffBoundary) bool {
+	switch boundary {
+	case BoundaryGateToReflex, BoundaryTimeoutToReflex, BoundaryActorToSelf:
+		return true
+	default:
+		return false
+	}
+}
 
 type WakeEnvelope struct {
 	TargetActorType string
@@ -41,7 +74,21 @@ type WakeEnvelope struct {
 	AuthzEpoch      uint64
 }
 
-func (WakeEnvelope) Validate() error { return errPendingValidation }
+func (w WakeEnvelope) Validate() error {
+	for _, field := range []namedField{
+		{"target_actor_type", w.TargetActorType},
+		{"target_actor_id", w.TargetActorID},
+		{"target_method", w.TargetMethod},
+	} {
+		if err := requireNonBlank(field.name, field.value); err != nil {
+			return err
+		}
+	}
+	if w.AuthzEpoch == 0 {
+		return errors.New("protocol: wake authz_epoch must be greater than zero")
+	}
+	return nil
+}
 
 type AckVerdict uint8
 

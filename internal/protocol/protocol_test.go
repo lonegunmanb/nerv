@@ -60,8 +60,6 @@ func checkValidation[T interface{ Validate() error }](t *testing.T, fixture func
 			}
 			err := value.Validate()
 			t.Logf("validation result: %v", err)
-			// PENDING_IMPL: only malformed contract values fail validation.
-			t.Skip("pending implementation in next worker")
 			checkError(t, err, tc.invalid)
 		})
 	}
@@ -120,16 +118,17 @@ func TestEffectiveEvidenceKey(t *testing.T) {
 		name           string
 		roots          []string
 		evidence, want string
+		wantErr        string
 		invalid        bool
 	}{
-		{"single root", []string{"root-2"}, "", "root-2", false},
-		{"blank explicit key falls back", []string{"root-2"}, " \t", "root-2", false},
-		{"no root", nil, "", "", true},
-		{"blank root", []string{"\t"}, "", "", true},
-		{"multiple roots without an explicit key", []string{"root-1", "root-2"}, "", "", true},
-		{"multiple roots with an explicit key", []string{"root-1", "root-2"}, "fold-8", "fold-8", false},
-		{"explicit key overrides a single root", []string{"root-2"}, "fold-8", "fold-8", false},
-		{"explicit key resolves independently of envelope validity", nil, "fold-8", "fold-8", false},
+		{"single root", []string{"root-2"}, "", "root-2", "", false},
+		{"blank explicit key falls back", []string{"root-2"}, " \t", "root-2", "", false},
+		{"no root", nil, "", "", "requires root_event_ids", true},
+		{"blank root", []string{"\t"}, "", "", "blank IDs", true},
+		{"multiple roots without an explicit key", []string{"root-1", "root-2"}, "", "", "multiple root_event_ids", true},
+		{"multiple roots with an explicit key", []string{"root-1", "root-2"}, "fold-8", "fold-8", "", false},
+		{"explicit key overrides a single root", []string{"root-2"}, "fold-8", "fold-8", "", false},
+		{"explicit key resolves independently of envelope validity", nil, "fold-8", "fold-8", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -137,9 +136,10 @@ func TestEffectiveEvidenceKey(t *testing.T) {
 			e.RootEventIDs, e.EvidenceKey = tc.roots, tc.evidence
 			got, err := e.EffectiveEvidenceKey()
 			t.Logf("evidence result: (%q, %v)", got, err)
-			// PENDING_IMPL: explicit evidence and lineage resolve without using EventID.
-			t.Skip("pending implementation in next worker")
 			checkError(t, err, tc.invalid)
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
 			if !tc.invalid && got != tc.want {
 				t.Fatalf("evidence key = %q, want %q", got, tc.want)
 			}
@@ -187,8 +187,6 @@ func TestOutboxBoundaryWireValues(t *testing.T) {
 				}
 				err := o.Validate()
 				t.Logf("validation result: %v", err)
-				// PENDING_IMPL: accept each persisted boundary literal.
-				t.Skip("pending implementation in next worker")
 				checkError(t, err, false)
 			})
 		})
@@ -249,8 +247,6 @@ func TestValidateDigest(t *testing.T) {
 			t.Parallel()
 			err := protocol.ValidateDigest(tc.digest)
 			t.Logf("digest validation result: %v", err)
-			// PENDING_IMPL: validate exact lowercase sha256 digest grammar.
-			t.Skip("pending implementation in next worker")
 			checkError(t, err, tc.invalid)
 		})
 	}
@@ -299,10 +295,6 @@ func TestLookupOutboxTransition(t *testing.T) {
 				t.Parallel()
 				next, directive := protocol.LookupOutboxTransition(row.state, verdict.value)
 				got, want := transition{next, directive}, row.want[i]
-				if want.directive != invalid {
-					// PENDING_IMPL: the full transition matrix is deterministic and terminal states are absorbing.
-					t.Skip("pending implementation in next worker")
-				}
 				if got != want {
 					t.Fatalf("transition = %+v, want %+v", got, want)
 				}
@@ -332,10 +324,6 @@ func TestClassifyAckVerdict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := protocol.ClassifyAckVerdict(tc.err)
-			if tc.want != protocol.AckRetryable {
-				// PENDING_IMPL: classify wrapped and joined sentinels by identity and priority.
-				t.Skip("pending implementation in next worker")
-			}
 			if got != tc.want {
 				t.Fatalf("verdict = %v, want %v", got, tc.want)
 			}
@@ -364,8 +352,6 @@ func testLateAckAfterCompletion(t *testing.T) {
 	terminal, drop := protocol.LookupOutboxTransition(first, protocol.ClassifyAckVerdict(stale))
 	replay, rejected := protocol.LookupOutboxTransition(terminal, protocol.ClassifyAckVerdict(nil))
 	t.Logf("transition results: (%v, %v), (%v, %v), (%v, %v)", first, retry, terminal, drop, replay, rejected)
-	// PENDING_IMPL: stale completion retires the retried item without allowing late success to advance it.
-	t.Skip("pending implementation in next worker")
 	if first != protocol.OutboxDispatched || retry != protocol.DirectiveRetry ||
 		terminal != protocol.OutboxAcked || drop != protocol.DirectiveDropStale ||
 		replay != protocol.OutboxAcked || rejected != protocol.DirectiveInvalid {
@@ -381,8 +367,6 @@ func testIdentityCollision(t *testing.T) {
 	leftKey, leftErr := left.EffectiveEvidenceKey()
 	rightKey, rightErr := right.EffectiveEvidenceKey()
 	t.Logf("evidence results: (%q, %v), (%q, %v)", leftKey, leftErr, rightKey, rightErr)
-	// PENDING_IMPL: overlapping raw IDs in different roles must not fold unrelated evidence.
-	t.Skip("pending implementation in next worker")
 	checkError(t, leftErr, false)
 	checkError(t, rightErr, false)
 	if leftKey != "lineage" || rightKey != "same" {
@@ -439,8 +423,6 @@ func testRejectedEventUnchanged(t *testing.T) {
 	sibling.EventID, sibling.RootEventIDs = "sibling-7", []string{"z"}
 	subsequent := sibling.Validate()
 	t.Logf("validation results: %v, %v, %v", first, repeat, subsequent)
-	// PENDING_IMPL: duplicate lineage is rejected on replay without poisoning a separate event.
-	t.Skip("pending implementation in next worker")
 	checkError(t, first, true)
 	checkError(t, repeat, true)
 	checkError(t, subsequent, false)
@@ -469,8 +451,6 @@ func testHostileProtocolWire(t *testing.T) {
 			}
 			err := event.Validate()
 			t.Logf("decoded event validation: %v", err)
-			// PENDING_IMPL: malformed decoded envelopes must fail even though the codec accepted them.
-			t.Skip("pending implementation in next worker")
 			checkError(t, err, tc.invalid)
 		})
 	}
@@ -483,8 +463,6 @@ func testHostileProtocolWire(t *testing.T) {
 		}
 		err := causal.Validate()
 		t.Logf("decoded causal validation: %v", err)
-		// PENDING_IMPL: the numeric snapshot cannot stand in for an authorization epoch.
-		t.Skip("pending implementation in next worker")
 		checkError(t, err, true)
 	})
 }
