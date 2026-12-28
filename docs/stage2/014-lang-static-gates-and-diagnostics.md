@@ -38,7 +38,7 @@
 
 ```go
 type ValidateOptions struct {
-	NibEnabled bool // false (默认): Step 1-3 零 nib 本地模式，对 task 与 ExecutionComplexOffload 严格 fail-closed
+	NibEnabled bool // false (默认): Step 1-6 零 nib 本地模式，对 task 与 ExecutionComplexOffload 严格 fail-closed
 }
 
 type ValidatedModule struct {

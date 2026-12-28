@@ -47,16 +47,17 @@
 
 ---
 
-## 六步递进实施路线图
+## 七步递进实施路线图
 
 | 阶段 | 核心交付范围 | 关键里程碑 |
 | :--- | :--- | :--- |
 | **Step 1** | 离线确定性内核、`golden` 编译器（`[NERV001]`–`[NERV007]`）、`GateActor`/`TimeoutActor`/`ReflexActor`、`specgen` + TLA+、`ReplayHarness` | 喂入 24 种乱序 JSONL 事件流运行 `nerv replay`，毫秒级断言状态收敛与动作序列（零网络、零 `nib`） |
 | **Step 2** | `LocalCollectorHost`、`LocalActionRunner`、`.nerv/watches/` 一次性神经托管归档、`nerv-provider-github` 与 `nerv-provider-sofa` | 首次真机打通 `GitHub Issue → nerv --dev → sofa Run` 单向接单与 2h 超时看门狗 |
 | **Step 3** | `nerv-provider-github` PR/Checks/Review 聚合轮询 + 携带 `expected_head_sha` 的 CAS `github_merge_pr` | 点亮完整无人值守软件工厂 1.0（`Issue 指令 → sofa PR → CI + 独立审查 + 标签 → 自动 Squash Merge`） |
-| **Step 4** | 独立模块 `adapters/nib/`（`NibCollectorHost`、`NibActionRunner`、`nerv-provider-nib`、`dedicated:nerv` 污点、沙箱 `task`） | 内核零改动切换至分布式 `nib` Worker 池 |
-| **Step 5** | Speed 1 异步 `judge` 池、`nerv-provider-typesafe`、`Constitution` 数据出境门禁与 `shadow` 影子评测 | 跑通野生 GitHub 新 Issue 自动语义分诊、低置信度安全刹车与 Skill 回复 |
-| **Step 6** | `NeuronActor` 弱信号积分、`Active`/`Dormant`/`Resolved` 生命周期、盲区蓄水池采样与 `erya`/`r42` 联动 | 7×24 突发信号驱动 `erya` 信念更新（含辟谣吸收）与按叙事冷却唤醒 `r42` 深研 |
+| **Step 4** | 观测 REST/WebSocket 控制面 + 内嵌 Vue 3 WebUI 驾驶舱（`internal/webui` `go:embed`，经 Google Stitch 设计定稿，零 `nib`） | 浏览器实时一览活跃/退役神经总数、正运行到一半的 `gate`/`timeout`/`reflex` 状态、`conflict`/人工裁决队列与实时事件流 |
+| **Step 5** | Speed 1 纯网络 API `judge` 异步池、`nerv-provider-typesafe`、`Constitution` 数据出境门禁与 `shadow` 影子评测（仍零 `nib`） | 跑通野生 GitHub 新 Issue 自动语义分诊、低置信度安全刹车打标与直接 API 分流 |
+| **Step 6** | `NeuronActor` 弱信号积分、`Active`/`Dormant`/`Resolved` 生命周期、盲区蓄水池采样与 `erya`/`r42` 联动（仍零 `nib`） | 7×24 突发信号驱动 `erya` 信念更新（含辟谣吸收）与按叙事冷却唤醒 `r42` 深研 |
+| **Step 7** | 独立模块 `adapters/nib/`（`NibCollectorHost`、`NibActionRunner`、`nerv-provider-nib`、`dedicated:nerv` 污点、`<= 120s` 沙箱 `task` 与本地 ML `judge`） | 最晚接入 `nib`：内核零改动切换至分布式 Worker 池，解锁沙箱 `task` 与 `nib_run_task` |
 
 ---
 

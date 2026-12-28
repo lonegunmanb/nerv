@@ -725,18 +725,19 @@ reflex "sofa_new_run" "start_slice_208" {
 | **`ReflexActor`** | 按 `OperationID` 幂等接收；撤权后零新外部动作发起但 100% 吸收在途回执；`non_replayable`（及默认 `nib_run_task`）Worker 失联必停于 `Unknown` 不盲目重放 |
 | **`NeuronActor`** | 惰性指数衰减在乱序逻辑时钟下的单调安全边界；`cooldown` 期间仅抑制指定 `emit` 动作、不丢弃并发到达的新证据血缘 |
 
-### 6.2 “零 nib 先行、三步点亮黑灯工厂”六步递进实施路线图
+### 6.2 “零 `nib` 先行、三步点亮黑灯工厂、七步递进演进”实施路线图
 
-前三个步骤 **100% 零 `nib` 依赖、零外部大模型依赖**，以最快速度闭环测试并将 `nerv` 连上 `sofa` 实现无人值守软件工厂；后三个步骤待 `nib` 稳定后按需挂载扩展：
+前六个步骤 **100% 零 `nib` 依赖**：前三步零大模型点亮无人值守软件工厂，第四步补齐单二进制内嵌 WebUI 观测驾驶舱，第五、六步接入纯网络 API `judge` 与 `neuron`/`erya`/`r42`，最后在第七步待 `nib` 完全稳定后挂载分布式沙箱执行适配器：
 
 | 步骤 | 核心交付范围 | 最快验证方式与里程碑产出 |
 | :--- | :--- | :--- |
 | **Step 1：离线确定性内核与 `ReplayHarness`（零网络、零 `nib`）** | `EventEnvelope`、SQLite 状态与 Outbox 存储、`LocalCASBlobStore`、基于 `golden` 的核心编译器（`signal`/`gate`/`timeout`/`reflex` + `nerv { retire }` 单元退役生命周期 + `rising/falling/changed` + `[NERV001]`–`[NERV007]`）、`GateActor` + `TimeoutActor` + `ReflexActor`（配 `FakeActionRunner`）及 `specgen` TLA+ 规约 | **第 1 阶段即可写 `.nerv.hcl` 跑测试**：执行 `nerv replay` 喂入模拟 Issue 与 PR 24 种乱序 JSONL 事件流，10ms 内在本地单测中断言状态收敛、超时报警与动作触发序列 |
-| **Step 2：单向接单闭环 `GitHub → nerv → sofa`（半自动工厂）** | `LocalCollectorHost`、`LocalActionRunner`（`<= 10s` API 超时保护）、`.nerv/watches/` 动态一次性神经托管与自动归档、`nerv-provider-github`（评论增量轮询 + 回帖 + Bot 双标记防回声）、`nerv-provider-sofa`（对接 `POST /api/v1/runs` 幂等 `run_id` + `envs` 注入，及 `GET /api/v1/runs/{run_id}` 状态轮询） | **首次真机连上 `sofa`**：在真实 GitHub Issue 评论 `@themachine 修复这个 bug`（或打标），`nerv --dev` 自动拉起唯一 `sofa` Run、回帖登记，并在超过 2h 未完成时自动回帖告警；杀进程重启零重发 |
+| **Step 2：单向接单闭环 `GitHub → nerv → sofa`（半自动工厂）** | `LocalCollectorHost`、`LocalActionRunner`（纯网络 API 保护）、`.nerv/watches/` 动态一次性神经托管与自动归档、`nerv-provider-github`（评论增量轮询 + 回帖 + Bot 双标记防回声）、`nerv-provider-sofa`（对接 `POST /api/v1/runs` 幂等 `run_id` + `envs` 注入，及 `GET /api/v1/runs/{run_id}` 状态轮询） | **首次真机连上 `sofa`**：在真实 GitHub Issue 评论 `@themachine 修复这个 bug`（或打标），`nerv --dev` 自动拉起唯一 `sofa` Run、回帖登记，并在超过 2h 未完成时自动回帖告警；杀进程重启零重发 |
 | **Step 3：双向全闭环 `sofa PR → CI & Review → CAS 自动合并`（无人值守工厂 1.0）** | `nerv-provider-github` 补齐 PR 状态、Checks 汇总与独立 Reviewer 结论聚合轮询，以及携带 `expected_head_sha` 原子条件提交（`409 Conflict` 自动退回重评）的 `reflex "github_merge_pr"` | **点亮完整无人值守软件工厂**：从 Issue 指令 → `sofa` 自动编码提 PR → `nerv` `gate` 盯住 CI 全绿 + 独立审查 `APPROVED` + `非关键路径` 标签 → 自动 Squash Merge 全程无人干预 |
-| **Step 4：挂载 `nib` 分布式执行适配器（待 `nib` 稳定后接入）** | 独立模块实现 `NibCollectorHost`、`NibActionRunner`、`nerv-provider-nib`（集群自省信号 + `nib_run_task` 容器逃生舱）、`dedicated:nerv` 污点调度与 `nib` `RecoveryPolicy` 扩展，同时解锁 `<= 120s` 沙箱只读 `task` | 内核零改动切换至分布式 `nib` Worker 池，通过 Worker 断网/杀容器故障注入下的幂等恢复与人工裁决验收 |
-| **Step 5：接入 Speed 1 `judge` 概率分诊与影子评测** | Speed 1 异步评估池、`nerv-provider-typesafe`（并行 `Noul`、`Choice`、`Score`）、三族 `Answer` 胶囊与五态结果信封、`Constitution` 数据出境门禁及 `shadow` 影子双跑框架 | 跑通野生 GitHub 新 Issue 自动语义分诊、低置信度安全刹车打标与高置信度加载 Skill 自动回复 |
-| **Step 6：接入 `neuron` 弱信号积分、`erya`/`r42` 联动与丘脑路由** | **`NeuronActor`**（正负双通道半格 + `EvidenceKey` 最小时间锚点指数折现）、观察目标 `Active/Dormant/Resolved` 生命周期、盲区蓄水池采样，以及多目标虚拟感官合并与亚毫秒混合路由 | 跑通 7×24 突发新闻驱动 `erya` 持续更图（含辟谣吸收）与防刷屏唤醒 `r42` 深研，完成万级休眠规则混部压测 |
+| **Step 4：内嵌 WebUI 观测驾驶舱与 REST/WS 控制面（仍零 `nib`）** | 只读/受控 REST + WebSocket 观测 API（全局神经清单、进行中 `gate` 实例与半格槽位/引脚/`conflict` 态、武装中的 `timeout` 倒计时、在途/`Reconciling`/`ManualReview` `reflex` 与历史回执、一键撤权/归档）+ 经 Google Stitch 设计定稿后内嵌至 `internal/webui`（`go:embed`）的 Vue 3 驾驶舱 | **`nerv server --dev` 开箱即看全局**：浏览器打开即一目了然看到当前活跃/退役神经总数、有多少 `gate`/`timeout`/`reflex` 正运行到一半及实时事件流，仍保持单二进制零外部依赖启动 |
+| **Step 5：接入 Speed 1 HTTP/gRPC API 型 `judge` 概率分诊与影子评测（仍零 `nib`）** | Speed 1 锁外异步评估池、`nerv-provider-typesafe`（纯网络 API 并行 `Noul`、`Choice`、`Score`）、三族 `Answer` 胶囊与五态结果信封、`Constitution` 数据出境门禁及 `shadow` 影子双跑框架（并在 WebUI 挂载影子对账面板） | 跑通野生 GitHub 新 Issue 自动语义分诊、低置信度安全刹车打标与高置信度直接 API 分流/路由（沙箱只读 `task` 延后至 Step 7 挂载 `nib` 解锁） |
+| **Step 6：接入 `neuron` 弱信号积分、`erya`/`r42` 联动与丘脑路由（仍零 `nib`）** | **`NeuronActor`**（正负双通道半格 + `EvidenceKey` 最小时间锚点指数折现）、观察目标 `Active/Dormant/Resolved` 生命周期、盲区蓄水池采样，以及多目标虚拟感官合并与亚毫秒混合路由（并在 WebUI 挂载脉冲电位与盲区巡检视图） | 跑通 7×24 突发新闻驱动 `erya` 持续更图（含辟谣吸收）与防刷屏唤醒 `r42` 深研，完成万级休眠规则混部压测 |
+| **Step 7：挂载 `nib` 分布式执行适配器（最晚接入，待 `nib` 完全稳定）** | 独立模块实现 `NibCollectorHost`、`NibActionRunner`、`nerv-provider-nib`（集群自省信号 + `nib_run_task` 容器逃生舱）、`dedicated:nerv` 污点调度与 `nib` `RecoveryPolicy` 扩展，同时解锁 `<= 120s` 沙箱只读 `task` 与本地 GPU/ONNX 推理型 `judge` | 内核零改动切换至分布式 `nib` Worker 池，通过 Worker 断网/杀容器故障注入下的幂等恢复、人工裁决与高置信度加载 Skill 回复验收 |
 
 ### 6.3 `nerv` 立项仓库初始化目录与质量门禁规范
 
@@ -749,5 +750,6 @@ reflex "sofa_new_run" "start_slice_208" {
 - `internal/actor/{gate,timeout,reflex,neuron}/`：`specgen` 同源双生成的纯确定性状态归约层（零 `time.Now()`、零网络 I/O）。
 - `internal/replay/`：`ReplayHarness` 独立单调逻辑时钟 `(SeqNo, LogicalNow)` JSONL 事件回放测试框架。
 - `pkg/plugin/`：第三方 `nerv-provider-*` 插件 SDK 与 `nerv-plugin-conformance` 测试套件。
-- `providers/{github,sofa}/`（Step 2–3 首批落地）及 `providers/{typesafe,r42,erya,nib}/`（Step 4–6 按需落地）。
-- `adapters/nib/`（Step 4 独立子包/子模块）：仅在此处依赖稳定后的 `nib/client`，实现 `NibCollectorHost` 与 `NibActionRunner`。
+- `internal/server/` & `web/` → `internal/webui/`（Step 4 落地）：只读/受控 REST + WebSocket 观测 API 与 `go:embed` 内嵌 Vue 3 驾驶舱。
+- `providers/{github,sofa}/`（Step 2–3 首批落地）、`providers/{typesafe,r42,erya}/`（Step 5–6 按需落地）及 `providers/nib/`（Step 7 随 `nib` 落地）。
+- `adapters/nib/`（Step 7 独立子包/子模块）：仅在最后一步依赖稳定后的 `nib/client`，实现 `NibCollectorHost` 与 `NibActionRunner`。

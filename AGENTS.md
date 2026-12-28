@@ -5,7 +5,7 @@ This repository implements **`nerv`** (`github.com/lonegunmanb/nerv`) — The Ma
 ## 1. Sources of Truth
 
 1. **Engineering Governance**: `.specify/memory/constitution.md` (binding principles and quality gates).
-2. **System Architecture & Six-Step Roadmap**: `docs/architecture/nerv-v2.3.md` (`4 + 3` primitives, Three-Speed isolation, zero-`nib` three-SPI core, `[NERV001]`–`[NERV007]` static compiler gates, and the six-step delivery roadmap).
+2. **System Architecture & Seven-Step Roadmap**: `docs/architecture/nerv-v2.3.md` (`4 + 3` primitives, Three-Speed isolation, zero-`nib` three-SPI core, `[NERV001]`–`[NERV007]` static compiler gates, and the seven-step delivery roadmap with Step 4 embedded WebUI cockpit and Step 7 `nib` adapter).
 3. **Active Feature Contracts**: `specs/<###-feature>/` (`spec.md`, `plan.md`, `research.md`, `data-model.md`, `contracts/`, `tasks.md`).
 
 ## 2. Pre-Task Investigation & Anti-Monolith Sizing (NON-NEGOTIABLE)
@@ -18,7 +18,7 @@ This repository implements **`nerv`** (`github.com/lonegunmanb/nerv`) — The Ma
 
 - **`cmd/` Contains ONLY `cmd/nerv`**: `cmd/nerv` is the sole user-facing shippable binary (`validate`, `plan`, `replay`, `watch`, `server --dev`).
 - **Internal Tooling Lives Under `tools/`**: Developer-only tools (`tools/specgen`, `tools/hookspurity`, `tools/slowtest`, `tools/formallock`, `tools/tla/tla2tools.jar`) MUST live under `tools/` and never ship under `cmd/`.
-- **Zero `nib` Coupling in Core & Strict Execution Offload to `nib`**: `cmd/`, `internal/`, `pkg/`, and `providers/` MUST NEVER import `nib` (enforced statically via `.golangci.yml` `depguard`); `nib` adapters live exclusively under `adapters/nib/` (Step 4+). Conversely, `nerv` itself MUST strictly restrict local execution to deterministic Speed 0 transitions and lightweight pure network HTTP/gRPC I/O (including continuous HTTP/gRPC polling and bounded API calls)—any complex, sandboxed, or heavy/long-running execution (shell/subprocess/container/heavy SDK/browser/local ML/`<= 120s` sandboxed `task`) MUST be offloaded to `nib` (and fail closed when no `nib` adapter is mounted, never executed locally inside `nerv`).
+- **Zero `nib` Coupling in Core & Strict Execution Offload to `nib`**: `cmd/`, `internal/`, `pkg/`, and `providers/` MUST NEVER import `nib` (enforced statically via `.golangci.yml` `depguard`); `nib` adapters live exclusively under `adapters/nib/` (Step 7, mounted last). Conversely, `nerv` itself MUST strictly restrict local execution to deterministic Speed 0 transitions and lightweight pure network HTTP/gRPC I/O (including continuous HTTP/gRPC polling and bounded API calls)—any complex, sandboxed, or heavy/long-running execution (shell/subprocess/container/heavy SDK/browser/local ML/`<= 120s` sandboxed `task`) MUST be offloaded to `nib` (and fail closed when no `nib` adapter is mounted, never executed locally inside `nerv`).
 
 ## 4. Spec-Driven Development (GitHub Spec Kit)
 

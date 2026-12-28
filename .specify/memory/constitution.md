@@ -19,8 +19,8 @@ Execution MUST be partitioned by operational nature across Speed 0 (deterministi
 The core `nerv` module (`go.mod`, `internal/spi/`, `internal/runtime/local/`, `internal/lang/`, `internal/actor/`, `internal/replay/`) MUST have zero compile-time import dependency on `nib`.
 - All runtime collection, action execution, and large-payload (`> 4 KiB`) Claim-Check offloading MUST depend exclusively on the three minimal standard-library SPIs: `CollectorHost`, `ActionRunner`, and `BlobStore`.
 - `nerv server --dev` MUST preserve single-binary, zero-external-dependency local startup using `LocalCollectorHost` (continuous lightweight HTTP/gRPC polling and streaming only), `LocalActionRunner` (lightweight pure network API reflexes with bounded per-request timeouts, strictly forbidding host shell, subprocess, or container execution), SQLite state/cursor/Outbox persistence, and `LocalCASBlobStore`.
-- **Fail-Closed Without `nib`**: When running in local zero-`nib` mode (Steps 1–3), any `.nerv.hcl` configuration requiring sandboxed `task` execution, `nib_run_task`, heavy/sandboxed collectors, or complex/compute-bound execution MUST fail closed at `nerv validate`/`plan`/runtime with an explicit diagnostic requiring the `nib` adapter—never silently degraded into local host execution.
-- Any `nib` distributed execution integration MUST be isolated in a separate adapter module (`adapters/nib/`) mounted only in Step 4+.
+- **Fail-Closed Without `nib`**: When running in local zero-`nib` mode (Steps 1–6), any `.nerv.hcl` configuration requiring sandboxed `task` execution, `nib_run_task`, heavy/sandboxed collectors, or complex/compute-bound execution (such as local GPU/ONNX `judge`) MUST fail closed at `nerv validate`/`plan`/runtime with an explicit diagnostic requiring the `nib` adapter—never silently degraded into local host execution.
+- Any `nib` distributed execution integration MUST be isolated in a separate adapter module (`adapters/nib/`) mounted last in Step 7.
 
 ### IV. Lattice Convergence & Static Compiler Gates (`[NERV001]`–`[NERV007]`)
 State convergence under arbitrary network reordering and duplicate delivery MUST be guaranteed mathematically by construction and enforced at compile time (`nerv validate` / `nerv plan`).
@@ -61,7 +61,7 @@ Codebase maintainability, zero-CGo portability, and fast deterministic verificat
 ## Technical Stack & Module Boundaries
 
 - **Language & Compiler**: Go (`github.com/lonegunmanb/nerv`) using `golden` for HCL `4 + 3` block registration, type checking, and `OverrideFunctions` (`rising`/`falling`/`changed`).
-- **Local Runtime (Steps 1–3)**: Single-binary `nerv --dev` backed by SQLite (state, cursors, Outbox) and `LocalCASBlobStore` (`.nerv/blobs/sha256/`).
+- **Local Runtime (Steps 1–6)**: Single-binary `nerv --dev` backed by SQLite (state, cursors, Outbox) and `LocalCASBlobStore` (`.nerv/blobs/sha256/`).
 - **Canonical Module Layout**:
   - `cmd/nerv/` — Sole user-facing CLI and daemon binary (`validate`, `plan`, `replay`, `watch add/list`, `server --dev`). No other binaries are permitted under `cmd/`.
   - `tools/` — Internal developer tooling (`tools/specgen`, `tools/hookspurity`, `tools/slowtest`, `tools/formallock`, `tools/tla/tla2tools.jar`), never shipped under `cmd/`.
@@ -72,9 +72,10 @@ Codebase maintainability, zero-CGo portability, and fast deterministic verificat
   - `internal/actor/{gate,timeout,reflex,neuron}/` — `specgen` dual-generated deterministic state reducers.
   - `internal/replay/` — `ReplayHarness` deterministic `(SeqNo, LogicalNow)` JSONL replay engine.
   - `pkg/plugin/` — Third-party `nerv-provider-*` plugin SDK and `nerv-plugin-conformance` suite.
-  - `providers/{github,sofa}/` (Steps 2–3) and `providers/{typesafe,r42,erya,nib}/` (Steps 4–6).
-  - `adapters/nib/` (Step 4+) — Isolated `nib/client` adapter implementing `NibCollectorHost` and `NibActionRunner`.
-- **Six-Step Delivery Alignment**: Steps 1–3 MUST deliver the zero-`nib`, zero-LLM unattended software factory (`ReplayHarness` kernel → `GitHub → nerv → sofa` → `sofa PR → CI & Review → CAS Merge`); Steps 4–6 layer `nib`, Speed 1 `judge`, and `neuron`/`erya`/`r42` incrementally without breaking core contracts.
+  - `internal/server/` & `web/` → `internal/webui/` (Step 4) — Observability REST/WebSocket control plane and `go:embed` Vue 3 cockpit showing active/retired nerves and in-flight `gate`/`timeout`/`reflex` state.
+  - `providers/{github,sofa}/` (Steps 2–3), `providers/{typesafe,r42,erya}/` (Steps 5–6), and `providers/nib/` (Step 7).
+  - `adapters/nib/` (Step 7) — Isolated `nib/client` adapter implementing `NibCollectorHost` and `NibActionRunner`.
+- **Seven-Step Delivery Alignment**: Steps 1–3 deliver the zero-`nib`, zero-LLM unattended software factory (`ReplayHarness` kernel → `GitHub → nerv → sofa` → `sofa PR → CI & Review → CAS Merge`); Step 4 adds the embedded WebUI cockpit & REST/WS observability control plane; Steps 5–6 layer Speed 1 HTTP/gRPC API `judge` and `neuron`/`erya`/`r42` while remaining 100% zero-`nib`; Step 7 mounts `adapters/nib/` last to unlock sandboxed `task`, `nib_run_task`, and local ML/GPU execution without breaking core contracts.
 
 ## Development Workflow & Quality Gates
 
@@ -83,7 +84,8 @@ Codebase maintainability, zero-CGo portability, and fast deterministic verificat
    - LF-normalized `gofmt`, `go vet`, `.golangci.yml` (`funlen <= 80`, `gocognit <= 30`, `no_cgo`, `no_nib_in_core`, `tmgocheck`), `tools/hookspurity`, `deadcode`, and `tools/formallock`.
    - Unit, contract, and `ReplayHarness` permutation tests pass with `tools/slowtest` single-test duration enforcement (`15s` default budget; full `-race` in CI / `--full` mode).
    - Core Actor state machine changes pass `specgen` drift check and on-demand TLC verification (`scripts/verify-tla.go`), skipping unchanged models in 0s via `verification/tla/generated/proofs.lock.json`.
-3. **Architecture Reference**: All specifications and implementation plans MUST stay aligned with [docs/architecture/nerv-v2.3.md](../../docs/architecture/nerv-v2.3.md); any intentional deviation MUST be documented and ratified via a Constitution or Architecture update first.
+3. **Google Stitch UI Design Gate**: Zero `web/` frontend implementation (Step 4+) may start until the UI screens and design system are designed and approved by the user with Google Stitch, and the REST/WS API surface is frozen first.
+4. **Architecture Reference**: All specifications and implementation plans MUST stay aligned with [docs/architecture/nerv-v2.3.md](../../docs/architecture/nerv-v2.3.md); any intentional deviation MUST be documented and ratified via a Constitution or Architecture update first.
 
 ## Governance
 
@@ -92,4 +94,4 @@ Codebase maintainability, zero-CGo portability, and fast deterministic verificat
 - **Amendment Procedure**: Changes to this Constitution MUST be proposed via `/speckit-constitution`, documented with a Sync Impact Report, and reviewed for consistency across active specs, plans, and templates.
 - **Versioning Policy**: Semantic versioning (`MAJOR.MINOR.PATCH`) applies to this document: `MAJOR` for backward-incompatible principle removals or redefinitions, `MINOR` for new principles or materially expanded mandatory guidance, and `PATCH` for clarifications and non-semantic refinements.
 
-**Version**: 1.2.1 | **Ratified**: 2026-12-28 | **Last Amended**: 2026-12-28
+**Version**: 1.3.0 | **Ratified**: 2026-12-28 | **Last Amended**: 2026-12-29

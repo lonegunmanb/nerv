@@ -47,16 +47,17 @@ While [sofa](https://github.com/lonegunmanb/sofa) (autonomous software factory),
 
 ---
 
-## Six-Step Delivery Roadmap
+## Seven-Step Delivery Roadmap
 
 | Step | Scope | Key Milestone |
 | :--- | :--- | :--- |
 | **Step 1** | Offline deterministic kernel, `golden` compiler (`[NERV001]`–`[NERV007]`), `GateActor`/`TimeoutActor`/`ReflexActor`, `specgen` + TLA+, `ReplayHarness` | Feed 24 out-of-order JSONL permutations into `nerv replay` and assert exact convergence in milliseconds (zero network, zero `nib`) |
 | **Step 2** | `LocalCollectorHost`, `LocalActionRunner`, `.nerv/watches/` auto-archiving, `nerv-provider-github` & `nerv-provider-sofa` | End-to-end `GitHub Issue → nerv --dev → sofa Run` with 2h SLA watchdog and crash-safe idempotency |
 | **Step 3** | `nerv-provider-github` PR/Checks/Review rollup + CAS `github_merge_pr` (`expected_head_sha`) | Full unattended software factory 1.0 (`Issue → sofa PR → CI + Review + Label → Squash Merge`) |
-| **Step 4** | Isolated `adapters/nib/` (`NibCollectorHost`, `NibActionRunner`, `nerv-provider-nib`, `dedicated:nerv` taints, `task`) | Zero-core-change cutover to distributed `nib` worker pools |
-| **Step 5** | Speed 1 async `judge` pool, `nerv-provider-typesafe`, `Constitution` egress gates, shadow evaluation | Automated wild-issue semantic triage with low-confidence safety braking |
-| **Step 6** | `NeuronActor` weak-signal integration, `Active`/`Dormant`/`Resolved` lifecycle, blind-spot reservoir sampling, `erya`/`r42` integration | 24×7 news/signal monitoring driving `erya` belief updates and cooldown-throttled `r42` research |
+| **Step 4** | Observability REST/WebSocket control plane + embedded Vue 3 WebUI (`internal/webui` `go:embed`, Stitch-designed, zero `nib`) | Live cockpit showing active/retired nerves, in-progress `gate`/`timeout`/`reflex` instances, conflicts, manual reviews & live events |
+| **Step 5** | Speed 1 HTTP/gRPC API `judge` pool, `nerv-provider-typesafe`, `Constitution` egress gates, shadow evaluation (zero `nib`) | Automated wild-issue semantic triage, low-confidence safety braking & direct API routing |
+| **Step 6** | `NeuronActor` weak-signal integration, `Active`/`Dormant`/`Resolved` lifecycle, blind-spot reservoir sampling, `erya`/`r42` integration (zero `nib`) | 24×7 news/signal monitoring driving `erya` belief updates and cooldown-throttled `r42` research |
+| **Step 7** | Isolated `adapters/nib/` (`NibCollectorHost`, `NibActionRunner`, `nerv-provider-nib`, `dedicated:nerv` taints, `<= 120s` sandboxed `task`, local ML `judge`) | Zero-core-change cutover to distributed `nib` worker pools, unlocking sandboxed `task` & `nib_run_task` |
 
 ---
 
