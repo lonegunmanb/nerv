@@ -1,0 +1,2 @@
+# Format: <pkg-rel-path> <TestName> # <reason>
+# Every exception must have a nonempty reason.
