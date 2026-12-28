@@ -30,16 +30,21 @@ func run(args []string, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	specPath := fs.String("spec", "", "path to actor spec Go file")
 	goOut := fs.String("go-out", "", "path to generated Go output")
+	tlaOut := fs.String("tla-out", "", "directory for generated TLA+ model and config")
 	pkg := fs.String("pkg", "", "override generated package name")
 	outPkgPath := fs.String("out-pkg-path", "", "import path of the output package")
 	check := fs.Bool("check", false, "check generated file for drift without writing")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if strings.TrimSpace(*specPath) == "" || strings.TrimSpace(*goOut) == "" {
-		return errors.New("specgen: --spec and --go-out are required")
+	if strings.TrimSpace(*specPath) == "" || (strings.TrimSpace(*goOut) == "" && strings.TrimSpace(*tlaOut) == "") {
+		return errors.New("specgen: --spec and at least one of --go-out or --tla-out are required")
 	}
-	restore, err := excludeGeneratedOutput(*specPath, *goOut)
+	restore := func() {}
+	var err error
+	if *goOut != "" {
+		restore, err = excludeGeneratedOutput(*specPath, *goOut)
+	}
 	if err != nil {
 		return fmt.Errorf("specgen: prepare load overlay: %w", err)
 	}
@@ -48,14 +53,41 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("specgen: load spec: %w", err)
 	}
-	src, err := specgen.GenerateGo(ir, specgen.GoGenOptions{PackageName: *pkg, OutPkgPath: *outPkgPath})
-	if err != nil {
-		return err
+	if *goOut != "" {
+		src, genErr := specgen.GenerateGo(ir, specgen.GoGenOptions{PackageName: *pkg, OutPkgPath: *outPkgPath})
+		if genErr != nil {
+			return genErr
+		}
+		if *check {
+			if driftErr := specgen.CheckDrift(*goOut, src); driftErr != nil {
+				return driftErr
+			}
+		} else if writeErr := writeFileAtomic(*goOut, src); writeErr != nil {
+			return writeErr
+		}
 	}
-	if *check {
-		return specgen.CheckDrift(*goOut, src)
+	if *tlaOut != "" {
+		tla, cfg, genErr := specgen.GenerateTLA(ir)
+		if genErr != nil {
+			return genErr
+		}
+		tlaPath := filepath.Join(*tlaOut, ir.ActorName+".tla")
+		cfgPath := filepath.Join(*tlaOut, ir.ActorName+".cfg")
+		if *check {
+			if driftErr := specgen.CheckDrift(tlaPath, tla); driftErr != nil {
+				return driftErr
+			}
+			return specgen.CheckDrift(cfgPath, cfg)
+		}
+		if mkdirErr := os.MkdirAll(*tlaOut, 0o755); mkdirErr != nil {
+			return mkdirErr
+		}
+		if writeErr := writeFileAtomic(tlaPath, tla); writeErr != nil {
+			return writeErr
+		}
+		return writeFileAtomic(cfgPath, cfg)
 	}
-	return writeFileAtomic(*goOut, src)
+	return nil
 }
 
 func excludeGeneratedOutput(specPath, outPath string) (func(), error) {
