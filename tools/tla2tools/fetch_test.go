@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,8 +36,6 @@ func TestResolveJarPath(t *testing.T) {
 	gotFallback := tla2tools.ResolveJarPath(fallback)
 	t.Setenv("TLA2TOOLS_JAR", override)
 	gotOverride := tla2tools.ResolveJarPath(fallback)
-	// PENDING_IMPL: The path override is returned verbatim; an empty override preserves the default.
-	pendingFetch(t)
 	if gotFallback != fallback || gotOverride != override {
 		t.Fatalf("ResolveJarPath: default = %q, override = %q", gotFallback, gotOverride)
 	}
@@ -49,8 +48,6 @@ func TestVerifyFileSHA256(t *testing.T) {
 	valid := tla2tools.VerifyFileSHA256(path, strings.ToUpper(jarSHA256(jarFixture)))
 	wrong := tla2tools.VerifyFileSHA256(path, jarSHA256(jarFixture+"!"))
 	missing := tla2tools.VerifyFileSHA256(path+".missing", jarSHA256(jarFixture))
-	// PENDING_IMPL: Accept the correct digest regardless of case; reject bad bytes and missing files.
-	pendingFetch(t)
 	if valid != nil || wrong == nil || missing == nil {
 		t.Fatalf("VerifyFileSHA256: valid = %v, mismatch = %v, missing = %v", valid, wrong, missing)
 	}
@@ -63,8 +60,6 @@ func TestEnsureWithChecksum_DownloadAndReuse(t *testing.T) {
 	assertJarAbsent(t, path)
 	digest := strings.ToUpper(jarSHA256(jarFixture))
 	err := tla2tools.EnsureWithChecksum(t.Context(), path, server.URL, digest, io.Discard)
-	// PENDING_IMPL: Create the parent, publish verified bytes and reuse the file with zero HTTP requests.
-	pendingFetch(t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +87,6 @@ func TestEnsureWithChecksum_ReplacesInvalidCachedJar(t *testing.T) {
 	writeJarFixture(t, path, "outdated JAR bytes")
 	digest := jarSHA256(jarFixture)
 	err := tla2tools.EnsureWithChecksum(t.Context(), path, server.URL, digest, io.Discard)
-	// PENDING_IMPL: Verified downloads replace an invalid cache entry and the repaired JAR is reused.
-	pendingFetch(t)
 	if err != nil || requests.Load() != 1 {
 		t.Fatalf("replacement: error = %v, requests = %d; want success after one request", err, requests.Load())
 	}
@@ -113,8 +106,6 @@ func TestEnsure_OverrideStillRequiresPinnedDigest(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tla2tools.jar")
 	err := tla2tools.Ensure(t.Context(), path, io.Discard)
-	// PENDING_IMPL: Ensure uses the URL override but does not trust bytes that fail the release pin.
-	pendingFetch(t)
 	if err == nil || requests.Load() != 1 {
 		t.Fatalf("Ensure: error = %v, requests = %d; want checksum rejection after one request", err, requests.Load())
 	}
@@ -150,8 +141,6 @@ func testPreinstalledAndDefaultPaths(t *testing.T) {
 	t.Setenv("TLA2TOOLS_JAR", path)
 	digest := jarSHA256(jarFixture)
 	err := tla2tools.EnsureWithChecksum(t.Context(), path, server.URL, digest, io.Discard)
-	// PENDING_IMPL: An invalid preinstalled JAR is never fetched or overwritten; the default remains usable.
-	pendingFetch(t)
 	if err == nil || requests.Load() != 0 {
 		t.Fatalf("invalid preinstalled path: error = %v, requests = %d", err, requests.Load())
 	}
@@ -176,8 +165,6 @@ func testMissingPreinstalledPath(t *testing.T) {
 	t.Setenv("TLA2TOOLS_JAR", path)
 	assertJarAbsent(t, filepath.Dir(path))
 	err := tla2tools.EnsureWithChecksum(t.Context(), path, server.URL, jarSHA256(jarFixture), io.Discard)
-	// PENDING_IMPL: Reject a missing preinstalled JAR without creating directories or making a request.
-	pendingFetch(t)
 	if err == nil || requests.Load() != 0 {
 		t.Fatalf("missing preinstalled path: error = %v, requests = %d", err, requests.Load())
 	}
@@ -204,8 +191,6 @@ func testFailedDownloadRollback(t *testing.T) {
 				writeJarFixture(t, path, tc.existing)
 			}
 			err := tla2tools.EnsureWithChecksum(t.Context(), path, server.URL, jarSHA256(jarFixture), io.Discard)
-			// PENDING_IMPL: A failed download leaves the previous bytes (if any) and no temporary files.
-			pendingFetch(t)
 			if err == nil || requests.Load() != 1 {
 				t.Fatalf("failed download: error = %v, requests = %d", err, requests.Load())
 			}
@@ -219,14 +204,128 @@ func testFailedDownloadRollback(t *testing.T) {
 	}
 }
 
-// Remove the pending guard when the fetch API stubs are replaced.
-var fetchImplementationPending = true
+func TestEnsureWithChecksum_PreinstalledPathAliases(t *testing.T) {
+	t.Run("existing_file_via_directory_alias", func(t *testing.T) {
+		t.Setenv(tla2tools.PathEnvVar, "")
+		server, requests := jarServer(t, http.StatusOK, jarFixture)
+		realDir := filepath.Join(t.TempDir(), "Tools")
+		if err := os.MkdirAll(realDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		canonical := filepath.Join(realDir, "tla2tools.jar")
+		const old = "invalid preinstalled JAR bytes"
+		writeJarFixture(t, canonical, old)
+		aliasPath := filepath.Join(aliasJarDirectory(t, realDir), filepath.Base(canonical))
+		t.Setenv(tla2tools.PathEnvVar, aliasPath)
+		err := tla2tools.EnsureWithChecksum(t.Context(), canonical, server.URL, jarSHA256(jarFixture), io.Discard)
+		if err == nil || requests.Load() != 0 {
+			t.Fatalf("aliased invalid preinstalled JAR: error = %v, requests = %d", err, requests.Load())
+		}
+		assertJarBytes(t, canonical, old)
+		assertJarDirectory(t, realDir, filepath.Base(canonical))
+	})
 
-func pendingFetch(t *testing.T) {
+	t.Run("missing_file_via_directory_alias", func(t *testing.T) {
+		t.Setenv(tla2tools.PathEnvVar, "")
+		server, requests := jarServer(t, http.StatusOK, jarFixture)
+		realDir := filepath.Join(t.TempDir(), "Tools")
+		if err := os.MkdirAll(realDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		canonical := filepath.Join(realDir, "missing-tla2tools.jar")
+		aliasPath := filepath.Join(aliasJarDirectory(t, realDir), filepath.Base(canonical))
+		t.Setenv(tla2tools.PathEnvVar, aliasPath)
+		err := tla2tools.EnsureWithChecksum(t.Context(), canonical, server.URL, jarSHA256(jarFixture), io.Discard)
+		if err == nil || requests.Load() != 0 {
+			t.Fatalf("aliased missing preinstalled JAR: error = %v, requests = %d", err, requests.Load())
+		}
+		assertJarDirectory(t, realDir, "")
+	})
+
+	t.Run("case_alias_existing", func(t *testing.T) {
+		if !caseInsensitiveFilesystem(t) {
+			return
+		}
+		t.Setenv(tla2tools.PathEnvVar, "")
+		server, requests := jarServer(t, http.StatusOK, jarFixture)
+		parent := t.TempDir()
+		realDir := filepath.Join(parent, "Tools")
+		if err := os.MkdirAll(realDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		canonical := filepath.Join(realDir, "TLA2Tools.jar")
+		const old = "invalid case-aliased preinstalled JAR"
+		writeJarFixture(t, canonical, old)
+		aliasPath := filepath.Join(parent, "tools", "tla2tools.jar")
+		if aliasPath == canonical {
+			t.Fatalf("case alias %q is lexically identical to %q", aliasPath, canonical)
+		}
+		t.Setenv(tla2tools.PathEnvVar, aliasPath)
+		err := tla2tools.EnsureWithChecksum(t.Context(), canonical, server.URL, jarSHA256(jarFixture), io.Discard)
+		if err == nil || requests.Load() != 0 {
+			t.Fatalf("case-aliased invalid preinstalled JAR: error = %v, requests = %d", err, requests.Load())
+		}
+		assertJarBytes(t, canonical, old)
+		assertJarDirectory(t, realDir, filepath.Base(canonical))
+	})
+
+	t.Run("case_alias_missing", func(t *testing.T) {
+		if !caseInsensitiveFilesystem(t) {
+			return
+		}
+		t.Setenv(tla2tools.PathEnvVar, "")
+		server, requests := jarServer(t, http.StatusOK, jarFixture)
+		parent := t.TempDir()
+		realDir := filepath.Join(parent, "Tools")
+		if err := os.MkdirAll(realDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		canonical := filepath.Join(realDir, "TLA2Tools.jar")
+		aliasPath := filepath.Join(parent, "tools", "tla2tools.jar")
+		t.Setenv(tla2tools.PathEnvVar, aliasPath)
+		err := tla2tools.EnsureWithChecksum(t.Context(), canonical, server.URL, jarSHA256(jarFixture), io.Discard)
+		if err == nil || requests.Load() != 0 {
+			t.Fatalf("case-aliased missing preinstalled JAR: error = %v, requests = %d", err, requests.Load())
+		}
+		assertJarDirectory(t, realDir, "")
+	})
+}
+
+func aliasJarDirectory(t *testing.T, realDir string) string {
 	t.Helper()
-	if fetchImplementationPending {
-		t.Skip("pending implementation in next worker")
+	realInfo, err := os.Stat(realDir)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		parent := filepath.Dir(realDir)
+		base := filepath.Base(realDir)
+		altBase := strings.ToUpper(base)
+		if altBase == base {
+			altBase = strings.ToLower(base)
+		}
+		altDir := filepath.Join(parent, altBase)
+		if altDir != realDir {
+			if aliasInfo, statErr := os.Stat(altDir); statErr == nil && os.SameFile(realInfo, aliasInfo) {
+				return altDir
+			}
+		}
+	}
+	linkDir := filepath.Join(t.TempDir(), "jar directory alias")
+	if err := os.Symlink(realDir, linkDir); err == nil {
+		return linkDir
+	}
+	t.Fatalf("cannot create a symlink or case alias for %q", realDir)
+	return ""
+}
+
+func caseInsensitiveFilesystem(t *testing.T) bool {
+	t.Helper()
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "CaseProbe")
+	writeJarFixture(t, probe, "probe")
+	_, err := os.Stat(filepath.Join(dir, "caseprobe"))
+	return err == nil
 }
 
 func jarSHA256(body string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(body))) }
