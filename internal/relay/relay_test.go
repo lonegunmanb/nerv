@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -20,9 +19,6 @@ import (
 )
 
 const ackMethod = "AckOutbox"
-
-// Set NERV_RELAY_TEST_PENDING=1 to run the red-first assertions before removing the guards.
-func runPendingRelayTests() bool { return os.Getenv("NERV_RELAY_TEST_PENDING") == "1" }
 
 type callerKey struct{}
 
@@ -155,10 +151,7 @@ func TestRelay_TurnReentry(t *testing.T) {
 			ctx, leave := enter(t.Context(), "A", "1")
 			defer leave()
 			_, err := locked.InvokeActor(ctx, tc.target, "1", "Apply", []byte(`{}`))
-			// PENDING_IMPL: reject reentry without invoking the held actor.
-			if !runPendingRelayTests() {
-				t.Skip("pending implementation in next worker")
-			}
+			// reject reentry without invoking the held actor.
 			if !errors.Is(err, relay.ErrReentrantTurnDeadlock) {
 				t.Fatalf("reentry error = %v, want ErrReentrantTurnDeadlock", err)
 			}
@@ -195,10 +188,7 @@ func TestRelay_OutboxVerdicts(t *testing.T) {
 				}}
 				start := time.Now()
 				got, err := relay.NewRelayBus(spy, relay.BusOptions{}).HandleOutbox(t.Context(), env)
-				// PENDING_IMPL: classify the target error and send an exact JSON ack using default RPC timeouts.
-				if !runPendingRelayTests() {
-					t.Skip("pending implementation in next worker")
-				}
+				// classify the target error and send an exact JSON ack using default RPC timeouts.
 				if err != nil || got != tc.verdict {
 					t.Fatalf("HandleOutbox = (%v, %v), want (%v, nil)", got, err, tc.verdict)
 				}
@@ -224,10 +214,7 @@ func TestRelay_NilInvoker(t *testing.T) {
 	bus := relay.NewInMemoryBus(nil, relay.BusOptions{})
 	defer bus.Close()
 	outboxErr, wakeErr := bus.PublishOutbox(ctx, msg), bus.PublishWake(ctx, signal)
-	// PENDING_IMPL: each invocation entrypoint rejects a nil invoker.
-	if !runPendingRelayTests() {
-		t.Skip("pending implementation in next worker")
-	}
+	// each invocation entrypoint rejects a nil invoker.
 	for i, err := range []error{invokeErr, handleErr, outboxErr, wakeErr} {
 		if !errors.Is(err, relay.ErrNilInvoker) {
 			t.Errorf("entrypoint %d: error = %v, want ErrNilInvoker", i, err)
@@ -272,10 +259,7 @@ func TestRelay_PerKeyFIFO(t *testing.T) {
 		close(gate)
 		synctest.Wait()
 		calls := spy.snapshot()
-		// PENDING_IMPL: serialize target and ack as a pair per actor, regardless of method.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// serialize target and ack as a pair per actor, regardless of method.
 		requireNoErrors(t, append(sendErrors, otherErr)...)
 		requireCount(t, blocked, 4)
 		requireStep(t, blocked[0], head)
@@ -350,10 +334,7 @@ func testWakeSingleFlight(t *testing.T) {
 		fresh.Reason = "new turn"
 		freshErr := w.Trigger(ctx, fresh)
 		synctest.Wait()
-		// PENDING_IMPL: one in-flight RPC, one latest pending RPC, then the key becomes idle again.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// one in-flight RPC, one latest pending RPC, then the key becomes idle again.
 		requireNoErrors(t, append(burstErrors[:], firstErr, latestErr, freshErr)...)
 		requireCount(t, blocked, 1)
 		requireCount(t, drained, 2)
@@ -382,10 +363,7 @@ func TestRelay_WakeDelay(t *testing.T) {
 		// Advance the bubble's virtual clock to the default wake deadline.
 		<-time.After(10 * time.Millisecond)
 		synctest.Wait()
-		// PENDING_IMPL: the default wake timer gates invocation and sets the step deadline.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// the default wake timer gates invocation and sets the step deadline.
 		requireNoErrors(t, err)
 		requireCount(t, before, 0)
 		calls := spy.snapshot()
@@ -409,6 +387,7 @@ func TestRelay_Adversarial(t *testing.T) {
 		t.Run("turn_context", testAsyncTurnContext)
 		t.Run("self_wake_turn_context", testSelfWakeTurnContext)
 		t.Run("close_waits_for_workers", testCloseWaitsForWorkers)
+		t.Run("close_releases_outbox", testCloseReleasesOutbox)
 		t.Run("concurrent_close_joins_workers", testConcurrentCloseJoinsWorkers)
 		t.Run("close_interrupts_wake_delay", testCloseInterruptsWakeDelay)
 		t.Run("concurrent_publish_and_close", testConcurrentClose)
@@ -451,10 +430,7 @@ func testAsyncTurnContext(t *testing.T) {
 				asyncErr := bus.PublishOutbox(turnCtx, env)
 				synctest.Wait()
 				calls := spy.snapshot()
-				// PENDING_IMPL: direct RPCs retain the held turn; queued target and ack RPCs do not.
-				if !runPendingRelayTests() {
-					t.Skip("pending implementation in next worker")
-				}
+				// direct RPCs retain the held turn; queued target and ack RPCs do not.
 				if !errors.Is(syncErr, relay.ErrReentrantTurnDeadlock) {
 					t.Fatalf("synchronous relay error = %v, want ErrReentrantTurnDeadlock", syncErr)
 				}
@@ -496,10 +472,7 @@ func testSelfWakeTurnContext(t *testing.T) {
 
 		publishErr := bus.PublishWake(turnCtx, signal)
 		synctest.Wait()
-		// PENDING_IMPL: an async self-wake can reach the held actor from a clean, live context.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// an async self-wake can reach the held actor from a clean, live context.
 		requireNoErrors(t, publishErr)
 		calls := spy.snapshot()
 		requireCount(t, calls, 1)
@@ -532,10 +505,7 @@ func testTurnKeys(t *testing.T) {
 	_, originalErr := locked.InvokeActor(ctx, "a/b", "c", "StillHeld", nil)
 	_, reenterErr := locked.InvokeActor(ctx, "a", "b/c", "Apply", nil)
 	_, siblingErr := locked.InvokeActor(ctx, "a", "b/c", "SiblingBranch", nil)
-	// PENDING_IMPL: delimiter collision does not alias keys or mutate the parent chain.
-	if !runPendingRelayTests() {
-		t.Skip("pending implementation in next worker")
-	}
+	// delimiter collision does not alias keys or mutate the parent chain.
 	requireNoErrors(t, distinctErr, siblingErr)
 	if !errors.Is(originalErr, relay.ErrReentrantTurnDeadlock) || !errors.Is(reenterErr, relay.ErrReentrantTurnDeadlock) {
 		t.Fatalf("original/reentry errors = %v, %v; want ErrReentrantTurnDeadlock for both", originalErr, reenterErr)
@@ -579,10 +549,7 @@ func testOutboxKeysAndQuota(t *testing.T) {
 		close(gate)
 		synctest.Wait()
 		calls := spy.snapshot()
-		// PENDING_IMPL: only the saturated key rejects work and overflow never reaches the sink.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// only the saturated key rejects work and overflow never reaches the sink.
 		requireNoErrors(t, headErr, queuedErr, peerErr)
 		if !nonBlocking || !errors.Is(fullErr, relay.ErrQueueFull) {
 			t.Fatalf("saturated publish: returned while full=%v, error=%v, want ErrQueueFull", nonBlocking, fullErr)
@@ -621,10 +588,7 @@ func testWakeKeys(t *testing.T) {
 		blocked := spy.snapshot()
 		close(gate)
 		synctest.Wait()
-		// PENDING_IMPL: all three tuple fields contribute to the wake key without delimiter collisions.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// all three tuple fields contribute to the wake key without delimiter collisions.
 		requireNoErrors(t, errs...)
 		requireCount(t, blocked, 1+len(siblings))
 		requireWake(t, blocked[0], first)
@@ -655,10 +619,7 @@ func testAckSurvivesCancel(t *testing.T) {
 		start := time.Now()
 		bus := relay.NewRelayBus(spy, relay.BusOptions{StepRPCTimeout: 200 * time.Millisecond, AckRPCTimeout: 2 * time.Second})
 		verdict, err := bus.HandleOutbox(ctx, env)
-		// PENDING_IMPL: cancellation reaches the target, but the live ack retains values and returns its own failure.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// cancellation reaches the target, but the live ack retains values and returns its own failure.
 		if !errors.Is(ctx.Err(), context.Canceled) || verdict != protocol.AckRetryable || !errors.Is(err, ackFailure) {
 			t.Fatalf("HandleOutbox = (%v, %v), caller error = %v; want (retryable, ack write failed), caller canceled", verdict, err, ctx.Err())
 		}
@@ -694,10 +655,7 @@ func testAckBudgetAfterStepTimeout(t *testing.T) {
 		start := time.Now()
 		verdict, err := bus.HandleOutbox(t.Context(), env)
 		returned := time.Now()
-		// PENDING_IMPL: the target expires first; the source then gets a full, independent ack timeout.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// the target expires first; the source then gets a full, independent ack timeout.
 		if verdict != protocol.AckRetryable || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("HandleOutbox = (%v, %v), want (AckRetryable, DeadlineExceeded)", verdict, err)
 		}
@@ -745,10 +703,7 @@ func testEnqueueCopiesPayload(t *testing.T) {
 		cancel()
 		close(gate)
 		synctest.Wait()
-		// PENDING_IMPL: queued data is copied at admission and independent of subsequent caller cancellation.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// queued data is copied at admission and independent of subsequent caller cancellation.
 		requireNoErrors(t, headErr, queuedErr)
 		requireCount(t, blocked, 1)
 		calls := spy.snapshot()
@@ -796,10 +751,7 @@ func testPublisherWireBoundary(t *testing.T) {
 		wakeErr := publisher.PublishWake(ctx, signal)
 		<-time.After(10 * time.Millisecond)
 		synctest.Wait()
-		// PENDING_IMPL: bad inputs never cross the seam, and valid RPC bytes preserve values exactly.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// bad inputs never cross the seam, and valid RPC bytes preserve values exactly.
 		if invalidRelayErr == nil || verdict != protocol.AckPoisonPill || invalidOutboxErr == nil || invalidWakeErr == nil {
 			t.Fatalf("invalid inputs: direct=(%v, %v), outbox=%v, wake=%v; want validation failures", verdict, invalidRelayErr, invalidOutboxErr, invalidWakeErr)
 		}
@@ -863,10 +815,7 @@ func testCloseWaitsForWorkers(t *testing.T) {
 		rejectedOutbox := bus.PublishOutbox(ctx, msg)
 		rejectedWake := bus.PublishWake(ctx, signal)
 		synctest.Wait()
-		// PENDING_IMPL: shutdown preempts a full queue, cancels and joins active workers, and rejects new work.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// shutdown preempts a full queue, cancels and joins active workers, and rejects new work.
 		requireNoErrors(t, headErr, wakeErr, queuedErr, pendingErr)
 		requireCount(t, started, 2)
 		if returnedEarly || !returned || sawCancel[msg.TargetMethod] != 1 || sawCancel[signal.TargetMethod] != 1 {
@@ -879,6 +828,92 @@ func testCloseWaitsForWorkers(t *testing.T) {
 		requireCount(t, calls, 3)
 		requireAck(t, calls[2], msg, protocol.AckRetryable)
 	})
+}
+
+func testCloseReleasesOutbox(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		const queueCapacity = 3
+		head := outbox(t, 1, "B", "1")
+		queued := make([]protocol.OutboxEnvelope, 0, queueCapacity)
+		for seq := uint64(2); seq <= 4; seq++ {
+			env := outbox(t, seq, "B", "1")
+			env.SourceActorID = fmt.Sprintf("source-%d", seq)
+			queued = append(queued, env)
+		}
+
+		release := make(chan struct{})
+		targetCanceled := make(chan struct{}, queueCapacity+1)
+		ackCompleted := make(chan struct{}, queueCapacity+1)
+		spy := &rpcSpy{respond: func(ctx context.Context, call rpcCall) error {
+			if call.method == ackMethod {
+				ackCompleted <- struct{}{}
+				return nil
+			}
+			<-ctx.Done()
+			targetCanceled <- struct{}{}
+			<-release
+			return ctx.Err()
+		}}
+		bus := relay.NewInMemoryBus(spy, relay.BusOptions{QueueCapacity: queueCapacity, DisableWakeWait: true})
+		defer bus.Close()
+
+		requireNoErrors(t, bus.PublishOutbox(ctx, head))
+		synctest.Wait()
+		for _, env := range queued {
+			requireNoErrors(t, bus.PublishOutbox(ctx, env))
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			bus.Close()
+			close(closeDone)
+		}()
+		synctest.Wait()
+		if isClosed(closeDone) {
+			t.Fatal("Close returned before joining the in-flight outbox worker")
+		}
+		close(release)
+		synctest.Wait()
+		if !isClosed(closeDone) {
+			t.Fatal("Close did not return after the outbox worker exited")
+		}
+
+		select {
+		case <-targetCanceled:
+		default:
+			t.Error("parked outbox target was not canceled by Close")
+		}
+		select {
+		case <-ackCompleted:
+		default:
+			t.Error("parked outbox ack did not complete before Close returned")
+		}
+
+		calls := spy.snapshot()
+		requireCount(t, calls, 2)
+		requireStep(t, calls[0], head)
+		requireAck(t, calls[1], head, protocol.AckRetryable)
+		requireNoOutboxQueues(t, bus)
+
+		rejected := bus.PublishOutbox(ctx, outbox(t, 5, "B", "1"))
+		if !errors.Is(rejected, relay.ErrBusClosed) {
+			t.Fatalf("PublishOutbox after Close = %v, want ErrBusClosed", rejected)
+		}
+		requireNoOutboxQueues(t, bus)
+	})
+}
+
+func requireNoOutboxQueues(t *testing.T, bus *relay.InMemoryBus) {
+	t.Helper()
+	queues := reflect.ValueOf(bus).Elem().FieldByName("queues")
+	if !queues.IsValid() || queues.Kind() != reflect.Map {
+		t.Fatal("InMemoryBus.queues is not a map")
+	}
+	if queues.Len() != 0 {
+		t.Fatalf("closed bus retains %d outbox queues", queues.Len())
+	}
 }
 
 func isClosed(done <-chan struct{}) bool {
@@ -946,10 +981,7 @@ func testConcurrentCloseJoinsWorkers(t *testing.T) {
 				firstDone, secondDone := isClosed(first), isClosed(second)
 				rejected := publish()
 
-				// PENDING_IMPL: both Close callers wait for the same in-flight RPC to finish cleanup.
-				if !runPendingRelayTests() {
-					t.Skip("pending implementation in next worker")
-				}
+				// both Close callers wait for the same in-flight RPC to finish cleanup.
 				requireNoErrors(t, admitErr)
 				requireCount(t, active, 1)
 				if active[0].err != nil || !errors.Is(cancelErr, context.Canceled) {
@@ -1082,10 +1114,7 @@ func testCloseInterruptsWakeDelay(t *testing.T) {
 		rejected := w.Trigger(t.Context(), signal)
 		<-time.After(delay + time.Second)
 		synctest.Wait()
-		// PENDING_IMPL: Close interrupts the timer, joins any pre-return attempt, and prevents later RPCs.
-		if !runPendingRelayTests() {
-			t.Skip("pending implementation in next worker")
-		}
+		// Close interrupts the timer, joins any pre-return attempt, and prevents later RPCs.
 		requireNoErrors(t, admitErr)
 		if elapsed >= delay {
 			t.Errorf("Close returned after +%s, want before the original wake delay of %s", elapsed, delay)
@@ -1124,10 +1153,7 @@ func testConcurrentClose(t *testing.T) {
 			}
 			errs := raceClose(bus.Close, publish)
 			outboxErr, wakeErr := bus.PublishOutbox(ctx, msg), bus.PublishWake(ctx, signal)
-			// PENDING_IMPL: cold worker registration races with repeated Close without panic or deadlock.
-			if !runPendingRelayTests() {
-				t.Skip("pending implementation in next worker")
-			}
+			// cold worker registration races with repeated Close without panic or deadlock.
 			requireCloseRace(t, errs, outboxErr, wakeErr)
 		})
 	})
@@ -1148,10 +1174,7 @@ func testConcurrentClose(t *testing.T) {
 			})
 			closedErr := w.Trigger(ctx, signal)
 			synctest.Wait()
-			// PENDING_IMPL: wake registration races with Close and all later triggers are rejected.
-			if !runPendingRelayTests() {
-				t.Skip("pending implementation in next worker")
-			}
+			// wake registration races with Close and all later triggers are rejected.
 			requireNoErrors(t, firstErr)
 			requireCloseRace(t, errs, closedErr)
 		})
