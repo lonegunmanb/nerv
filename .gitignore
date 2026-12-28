@@ -33,3 +33,5 @@ go.work.sum
 # .idea/
 # .vscode/
 .cache/
+
+tools/tla/tla2tools.jar
