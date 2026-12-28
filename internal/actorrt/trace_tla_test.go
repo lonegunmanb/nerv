@@ -41,8 +41,6 @@ func TestTransitionTraceConcurrentNDJSON(t *testing.T) {
 	}
 	close(start)
 	group.Wait()
-	// PENDING_IMPL: every concurrent emit writes one intact, unique NDJSON record.
-	t.Skip("pending implementation in next worker")
 	seqs := readTraceLines(t, out.Bytes())
 	equal(t, "record count", len(seqs), workers*perWorker)
 	counts := make(map[uint64]int)
@@ -67,8 +65,6 @@ func TestTransitionTraceEnvironmentFile(t *testing.T) {
 	actorrt.EmitTransitionTrace(traceFixture(2))
 	raw, err := os.ReadFile(path)
 	t.Logf("file trace bytes=%d read error=%v", len(raw), err)
-	// PENDING_IMPL: appends close each file before returning and respect path replacement.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "read trace file", err)
 	equal(t, "appended sequence order", readTraceLines(t, raw), []uint64{1, 2})
 	archived := filepath.Join(dir, "archived.ndjson")

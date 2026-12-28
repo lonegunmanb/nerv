@@ -208,10 +208,12 @@ func TestActorRuntime_Adversarial(t *testing.T) {
 	t.Run("PoisonAckWithoutDeadLetterHook", testPoisonAckWithoutDeadLetterHook)
 	t.Run("IsolatedActorsAndColdRestart", testHarnessIsolation)
 	t.Run("SkipUnchangedSave", testSkipUnchangedSave)
+	t.Run("FailedFlushReloadRecovery", testFailedFlushReloadRecovery)
 	t.Run("ScheduleBeforeDelivery", testScheduleBeforeDelivery)
 	t.Run("SaveAtomicRollback", testSaveRollback)
 	t.Run("EnqueueOutboxNoPollution", testEnqueue)
 	t.Run("MemHarnessStagedAndCommitted", testMemState)
+	t.Run("ColdRestartDiscardsStaging", testColdRestartDiscardsStaging)
 	t.Run("SeqAppendSpareCapacity", testSeqAppend)
 }
 
@@ -251,8 +253,6 @@ func testSaveRollback(t *testing.T) {
 			}
 			err := rt.SaveAtomic(turn, next)
 			t.Logf("load: control=%q exists=%t err=%v; save: %v", loaded.Control, exists, loadErr, err)
-			// PENDING_IMPL: failed writes flush without losing context values or poisoning the baseline.
-			t.Skip("pending implementation in next worker")
 			requireOK(t, "load baseline", loadErr)
 			equal(t, "baseline exists", exists, true)
 			equal(t, "loaded baseline", loaded, old)
@@ -279,6 +279,92 @@ func testSaveRollback(t *testing.T) {
 	}
 }
 
+type transientFlushState struct {
+	*actorrt.MemStateManager
+	flushFault  error
+	failFlushes int
+}
+
+func (s *transientFlushState) Flush(ctx context.Context) error {
+	if s.failFlushes > 0 {
+		s.failFlushes--
+		return s.flushFault
+	}
+	return s.MemStateManager.Flush(ctx)
+}
+
+func testFailedFlushReloadRecovery(t *testing.T) {
+	t.Parallel()
+	old := fixture()
+	old.Control = "old"
+	old.Outbox = nil
+	next := fixture()
+	next.Control = "new"
+	next.Outbox = nil
+
+	t.Run("load_recovers_staging_before_retry", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		sm := &transientFlushState{MemStateManager: &actorrt.MemStateManager{}}
+		rt := actorrt.NewRuntime(config{State: sm, SkipUnchangedSave: true})
+		requireOK(t, "commit old", rt.SaveAtomic(ctx, old))
+		saveFault := errors.New("commit unavailable")
+		sm.FailNextSave(saveFault)
+		sm.flushFault = errors.New("cache invalidation unavailable")
+		sm.failFlushes = 1
+		requireError(t, "failed write preserves original error", rt.SaveAtomic(ctx, next), saveFault)
+		recovered, exists, err := rt.Load(ctx)
+		requireOK(t, "recovery load", err)
+		equal(t, "recovery load exists", exists, true)
+		equal(t, "recovery load must not expose staged value", recovered.Control, old.Control)
+		requireOK(t, "retry save after recovery", rt.SaveAtomic(ctx, next))
+		requireOK(t, "explicitly discard staging", sm.MemStateManager.Flush(ctx))
+		durable, exists, err := rt.Load(ctx)
+		requireOK(t, "durable load", err)
+		equal(t, "durable exists", exists, true)
+		equal(t, "durable control", durable.Control, next.Control)
+	})
+
+	t.Run("direct_retry_cannot_skip", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		sm := &transientFlushState{MemStateManager: &actorrt.MemStateManager{}}
+		rt := actorrt.NewRuntime(config{State: sm, SkipUnchangedSave: true})
+		requireOK(t, "commit old", rt.SaveAtomic(ctx, old))
+		saveFault := errors.New("commit unavailable")
+		sm.FailNextSave(saveFault)
+		sm.flushFault = errors.New("cache invalidation unavailable")
+		sm.failFlushes = 1
+		requireError(t, "failed write", rt.SaveAtomic(ctx, next), saveFault)
+		requireOK(t, "direct retry must write", rt.SaveAtomic(ctx, next))
+		requireOK(t, "explicitly discard staging", sm.MemStateManager.Flush(ctx))
+		durable, exists, err := rt.Load(ctx)
+		requireOK(t, "durable load", err)
+		equal(t, "durable exists", exists, true)
+		equal(t, "durable control", durable.Control, next.Control)
+	})
+
+	t.Run("failed_recovery_load_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		sm := &transientFlushState{MemStateManager: &actorrt.MemStateManager{}}
+		rt := actorrt.NewRuntime(config{State: sm, SkipUnchangedSave: true})
+		requireOK(t, "commit old", rt.SaveAtomic(ctx, old))
+		saveFault := errors.New("commit unavailable")
+		flushFault := errors.New("cache invalidation unavailable")
+		sm.FailNextSave(saveFault)
+		sm.flushFault = flushFault
+		sm.failFlushes = 2
+		requireError(t, "failed write", rt.SaveAtomic(ctx, next), saveFault)
+		_, _, err := rt.Load(ctx)
+		requireError(t, "failed recovery load", err, flushFault)
+		recovered, exists, err := rt.Load(ctx)
+		requireOK(t, "second recovery load", err)
+		equal(t, "second recovery load exists", exists, true)
+		equal(t, "second recovery load must not expose staged value", recovered.Control, old.Control)
+	})
+}
+
 func testSkipUnchangedSave(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -293,8 +379,6 @@ func testSkipUnchangedSave(t *testing.T) {
 	unchanged.Outbox = []protocol.OutboxEnvelope{}
 	saveErr := rt.SaveAtomic(ctx, unchanged)
 	t.Logf("load: control=%q exists=%t err=%v; save: %v", loaded.Control, exists, loadErr, saveErr)
-	// PENDING_IMPL: loaded null and an empty slice compare equal; an absent state resets the baseline.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "initial load", loadErr)
 	equal(t, "original exists", exists, true)
 	equal(t, "loaded domain", loaded.Domain, original.Domain)
@@ -413,8 +497,6 @@ func testScheduleBeforeDelivery(t *testing.T) {
 			}
 			err := actorrt.NewRuntime(cfg).FlushHeadOutbox(t.Context(), env)
 			t.Logf("delivery: calls=%v err=%v", spy.calls, err)
-			// PENDING_IMPL: pre-schedule before either transport and retain the reminder on failure.
-			t.Skip("pending implementation in next worker")
 			if row.missingTransport {
 				if err == nil {
 					t.Error("delivery without a transport returned nil")
@@ -498,8 +580,6 @@ func testAckMatrix(t *testing.T) {
 				rt := actorrt.NewRuntime(cfg)
 				moved, err := rt.AckOutbox(t.Context(), row.seq, verdict.value)
 				t.Logf("ack: advanced=%t effects=%v err=%v", moved, spy.calls, err)
-				// PENDING_IMPL: only a matching head may write, reschedule, cancel, or notify.
-				t.Skip("pending implementation in next worker")
 				advances := row.head && verdict.advances
 				requireOK(t, "ack", err)
 				equal(t, "advanced", moved, advances)
@@ -597,8 +677,6 @@ func testAckEffectsAndFailures(t *testing.T) {
 			})
 			advanced, err := rt.AckOutbox(t.Context(), 7, row.verdict)
 			t.Logf("ack: advanced=%t effects=%v err=%v", advanced, spy.calls, err)
-			// PENDING_IMPL: failed pre-commit operations differ from failed post-commit cleanup.
-			t.Skip("pending implementation in next worker")
 			equal(t, "ack advanced", advanced, row.advanced)
 			switch {
 			case row.verdict == protocol.AckVerdict(255):
@@ -653,8 +731,6 @@ func testAckWithoutReminders(t *testing.T) {
 	t.Logf("flush: sent=%d err=%v; retry: advanced=%t committed bytes=%d writes=%d err=%v",
 		sentByFlush, flushErr, retried, len(committedAfterRetry), writesBeforeOK, retryErr)
 	t.Logf("AckOK: advanced=%t err=%v effects=%v", advanced, ackErr, spy.calls)
-	// PENDING_IMPL: flush and both Ack paths work without a reminder scheduler.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "flush without reminders", flushErr)
 	equal(t, "messages sent by flush", sentByFlush, 1)
 	requireOK(t, "retryable Ack without reminders", retryErr)
@@ -678,8 +754,6 @@ func testPoisonAckWithoutDeadLetterHook(t *testing.T) {
 	rt := actorrt.NewRuntime(config{ActorType: "gate", ActorID: "source", State: s, Publisher: spy, Reminders: spy})
 	advanced, err := rt.AckOutbox(t.Context(), 7, protocol.AckPoisonPill)
 	t.Logf("poison Ack: advanced=%t err=%v effects=%v", advanced, err, spy.calls)
-	// PENDING_IMPL: poison Ack advances to the next head when no dead-letter hook is installed.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "poison Ack without hook", err)
 	equal(t, "poison Ack advanced", advanced, true)
 	env.Outbox = env.Outbox[1:]
@@ -702,8 +776,6 @@ func testEnqueue(t *testing.T) {
 		}
 		badErr := rt.EnqueueOutbox(&env, bad)
 		t.Logf("invalid enqueue: err=%v next sequence=%d", badErr, env.NextOutboxSeq)
-		// PENDING_IMPL: invalid messages change neither the sequence counter nor the queue.
-		t.Skip("pending implementation in next worker")
 		if badErr == nil {
 			t.Error("invalid enqueue returned nil")
 		}
@@ -722,8 +794,6 @@ func testEnqueue(t *testing.T) {
 			good.Seq = row.seq
 			err := rt.EnqueueOutbox(&env, good)
 			t.Logf("enqueue: err=%v next sequence=%d", err, env.NextOutboxSeq)
-			// PENDING_IMPL: enqueue assigns sequence before validation and copies the payload.
-			t.Skip("pending implementation in next worker")
 			requireOK(t, "enqueue valid message", err)
 			good.Payload[0] = '!'
 			equal(t, "queued envelope and owned payload", env, fixture(7, 8))
@@ -750,8 +820,6 @@ func testMemStateLayers(t *testing.T) {
 	var got map[string][]int
 	getErr := sm.Get(ctx, key, &got)
 	t.Logf("contains=(%t, %v), set=%v, get=%v", missing, missingErr, setErr, getErr)
-	// PENDING_IMPL: staged writes and deletes shadow the commit and are independently flushed.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "contains empty key", missingErr)
 	equal(t, "empty key exists", missing, false)
 	requireOK(t, "stage initial value", setErr)
@@ -812,8 +880,6 @@ func testMemStateRuntimeRollback(t *testing.T) {
 	sm.FailNextSave(fault)
 	saveErr := rt.SaveAtomic(ctx, next)
 	t.Logf("seed set=%v save=%v; baseline load=%v; faulted save=%v", setErr, initErr, loadErr, saveErr)
-	// PENDING_IMPL: SaveAtomic explicitly flushes the real harness cache, preserving the commit.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "seed state", setErr)
 	requireOK(t, "commit seed", initErr)
 	requireOK(t, "read committed baseline", loadErr)
@@ -842,8 +908,6 @@ func testMemStateCancellation(t *testing.T) {
 		sm.Save(ctx), sm.Flush(ctx), sm.Remove(ctx, key),
 	}
 	t.Logf("canceled operations: %v", errs)
-	// PENDING_IMPL: every operation checks cancellation and a Get fault is consumed once.
-	t.Skip("pending implementation in next worker")
 	for i, err := range errs {
 		requireError(t, fmt.Sprintf("canceled operation %d", i), err, context.Canceled)
 	}
@@ -900,8 +964,6 @@ func testHarnessIsolation(t *testing.T) {
 		})
 	}
 	group.Wait()
-	// PENDING_IMPL: actor slots retain committed state when cached instances are replaced.
-	t.Skip("pending implementation in next worker")
 	stores := make(map[*actorrt.MemStateManager]string)
 	for i, r := range results {
 		requireOK(t, "save "+ids[i], r.saveErr)
@@ -930,6 +992,70 @@ func testHarnessIsolation(t *testing.T) {
 	}
 }
 
+func testColdRestartDiscardsStaging(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, sm *actorrt.MemStateManager)
+	}{
+		{
+			name: "staged_update",
+			mutate: func(t *testing.T, sm *actorrt.MemStateManager) {
+				ctx := t.Context()
+				updated := fixture(1)
+				updated.Control = "staged-update"
+				requireOK(t, "stage update", sm.Set(ctx, actorrt.KeyActorEnvelope, updated))
+				fault := errors.New("update commit failed")
+				sm.FailNextSave(fault)
+				requireError(t, "failed update save", sm.Save(ctx), fault)
+				var visible envelope
+				requireOK(t, "staged update visible", sm.Get(ctx, actorrt.KeyActorEnvelope, &visible))
+				equal(t, "staged update visible", visible.Control, updated.Control)
+			},
+		},
+		{
+			name: "staged_remove",
+			mutate: func(t *testing.T, sm *actorrt.MemStateManager) {
+				ctx := t.Context()
+				requireOK(t, "stage remove", sm.Remove(ctx, actorrt.KeyActorEnvelope))
+				fault := errors.New("remove commit failed")
+				sm.FailNextSave(fault)
+				requireError(t, "failed remove save", sm.Save(ctx), fault)
+				exists, err := sm.Contains(ctx, actorrt.KeyActorEnvelope)
+				requireOK(t, "tombstone visible contains", err)
+				equal(t, "tombstone hides committed key", exists, false)
+				var visible envelope
+				requireError(t, "tombstone visible get", sm.Get(ctx, actorrt.KeyActorEnvelope, &visible), actorrt.ErrStateNotFound)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			harness := actorrt.NewMemHarness(func(actorID string, sm *actorrt.MemStateManager) *harnessActor {
+				return &harnessActor{id: actorID, rt: actorrt.NewRuntime(config{ActorID: actorID, State: sm})}
+			})
+			committed := fixture(1)
+			first := harness.GetOrCreate("cold")
+			requireOK(t, "commit initial envelope", first.rt.SaveAtomic(ctx, committed))
+			sm := harness.State("cold")
+			tc.mutate(t, sm)
+			harness.DropCache("cold")
+			second := harness.GetOrCreate("cold")
+			if second == first {
+				t.Fatal("DropCache must replace the actor instance")
+			}
+			if harness.State("cold") != sm {
+				t.Fatal("DropCache must preserve the actor state manager")
+			}
+			recovered, exists, err := second.rt.Load(ctx)
+			requireOK(t, "cold load after eviction", err)
+			equal(t, "cold load exists", exists, true)
+			equal(t, "cold load restores original state and outbox", recovered, committed)
+		})
+	}
+}
+
 func testSeqAppend(t *testing.T) {
 	t.Parallel()
 	backing := []int{1, 2, 99}
@@ -939,8 +1065,6 @@ func testSeqAppend(t *testing.T) {
 	}
 	appended := actorrt.SeqAppend(input, 3)
 	t.Logf("appended=%v, original backing=%v", appended, backing)
-	// PENDING_IMPL: append must allocate via a full slice expression even with spare capacity.
-	t.Skip("pending implementation in next worker")
 	if !reflect.DeepEqual(appended, []int{1, 2, 3}) {
 		t.Fatalf("append result = %v, want [1 2 3]", appended)
 	}
@@ -955,8 +1079,6 @@ func TestMemReminderScheduler(t *testing.T) {
 	var reminders actorrt.MemReminderScheduler
 	first := reminders.Schedule(ctx, "gate", "same", "ack", time.Second)
 	t.Logf("initial reminder schedule: %v", first)
-	// PENDING_IMPL: reminder faults are one-shot and do not block subsequent operations.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "first schedule", first)
 	equal(t, "first schedule count", reminders.ScheduledCount, 1)
 	fault := errors.New("reminder unavailable")
@@ -998,8 +1120,6 @@ func testClones(t *testing.T) {
 	fast := fastDomain{Data: []int{2, 3}, NonJSON: make(chan int)}
 	viaFast, fastErr := actorrt.CloneDomain(fast)
 	t.Logf("JSON clone=(%v, %v); typed clone=(%v, %v)", viaJSON, cloneErr, viaFast.Data, fastErr)
-	// PENDING_IMPL: deep JSON clone isolates nested data, and CloneDomain honors the typed fast path.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "clone via JSON", cloneErr)
 	equal(t, "JSON clone value", viaJSON, in)
 	for _, values := range viaJSON.Values {
@@ -1021,8 +1141,6 @@ func testCloneDomainFallback(t *testing.T) {
 	got, err := actorrt.CloneDomain(in)
 	_, badErr := actorrt.CloneViaJSON(make(chan int))
 	t.Logf("plain clone=(%v, %v); unsupported clone error=%v", got, err, badErr)
-	// PENDING_IMPL: plain domains use JSON cloning and marshal errors propagate.
-	t.Skip("pending implementation in next worker")
 	requireOK(t, "clone plain domain", err)
 	equal(t, "cloned domain", got, in)
 	for key := range got.Values {
@@ -1053,8 +1171,6 @@ func testSets(t *testing.T) {
 	present, absent := actorrt.SetHas(in, 3), actorrt.SetHas(in, 4)
 	first, empty := actorrt.SetPeek(in), actorrt.SetPeek([]int(nil))
 	t.Logf("set results: add=%v dedup=%v del=%v membership=(%t,%t) peek=(%d,%d)", added, dedup, removed, present, absent, first, empty)
-	// PENDING_IMPL: sets are ordered, unique, and derived without rewriting their input.
-	t.Skip("pending implementation in next worker")
 	wantInput := []int{1, 3, 5}
 	mutateSliceResult(t, "added in order", added, []int{1, 2, 3, 5}, 0, 99)
 	equal(t, "input after mutating add result", in, wantInput)
@@ -1078,8 +1194,6 @@ func testSequences(t *testing.T) {
 	prepended := actorrt.SeqPrepend("start", prependInput)
 	removed := actorrt.SeqRemove(removeInput, "a")
 	t.Logf("sequence results: head=%q tail=%v membership=(%t,%t) prepend=%v remove=%v", head, tail, present, absent, prepended, removed)
-	// PENDING_IMPL: sequence transforms preserve ordering and remove only the first match.
-	t.Skip("pending implementation in next worker")
 	equal(t, "head", head, "a")
 	equal(t, "present", present, true)
 	equal(t, "absent", absent, false)
@@ -1102,8 +1216,6 @@ func testMaps(t *testing.T) {
 	del := actorrt.MapDel(in, "z")
 	present, absent := actorrt.MapGet(in, "é"), actorrt.MapGet(in, "missing")
 	t.Logf("map results: keys=%v set=%v del=%v lookup=(%d,%d)", keys, set, del, present, absent)
-	// PENDING_IMPL: traversal is deterministic and map mutations operate on separate maps.
-	t.Skip("pending implementation in next worker")
 	equal(t, "sorted keys", keys, []string{"a", "z", "é"})
 	equal(t, "set result", set, map[string]int{"z": 3, "é": 7, "a": 9})
 	equal(t, "delete result", del, map[string]int{"é": 7, "a": 1})
