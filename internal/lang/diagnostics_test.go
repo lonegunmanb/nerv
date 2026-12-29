@@ -185,8 +185,6 @@ func TestValidateModule_Examples(t *testing.T) {
 			requireKernelClean(t, ds)
 			requireKernelClean(t, lang.CheckTypeAndAnswerGates(sym, baseline.Nerv, baseline.External, baseline.Kernel, baseline.Locals))
 			got, diags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{NibEnabled: tc.nib})
-			// PENDING_IMPL: the unified entry point assembles the module and leaves valid HCL diagnostic-free.
-			t.Skip("pending implementation in next worker")
 			requireKernelClean(t, diags)
 			assertDiagnosticsModule(t, got, loaded, tc.counts)
 			if got.Symbols == nil || len(got.Providers) != len(baseline.Providers) || len(got.Locals) != len(baseline.Locals) {
@@ -312,6 +310,59 @@ func TestCheckStaticGates_Offload(t *testing.T) {
 	})
 }
 
+func TestValidateModule_PartialOffloadDiagnostics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, src string
+		nib       bool
+		want      []string
+		absent    []string
+	}{
+		{
+			name: "task in local mode",
+			src:  `task "fixture_read" "broken" { timeout = "121s" }`,
+			want: []string{"Missing on expression", "[NERV005] Nib adapter required", "[NERV005] Task timeout exceeds 120s"},
+		},
+		{
+			name:   "task in adapter mode",
+			src:    `task "fixture_read" "broken" { timeout = "121s" }`,
+			nib:    true,
+			want:   []string{"Missing on expression", "[NERV005] Task timeout exceeds 120s"},
+			absent: []string{"[NERV005] Nib adapter required"},
+		},
+		{
+			name: "offload reflex in local mode",
+			src:  `reflex "nib_run_task" "broken" {}`,
+			want: []string{"Missing on expression", "[NERV005] Nib adapter required"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, diags := lang.ValidateModule(loadDiagnosticsHCL(t, tc.src), diagnosticsRegistry(t), lang.ValidateOptions{NibEnabled: tc.nib})
+			for _, summary := range tc.want {
+				if got := countDiagnosticSummary(diags, summary); got != 1 {
+					t.Errorf("summary %q appeared %d times, want 1: %s", summary, got, lang.FormatDiagnostics(diags))
+				}
+			}
+			for _, summary := range tc.absent {
+				if got := countDiagnosticSummary(diags, summary); got != 0 {
+					t.Errorf("summary %q appeared %d times, want 0: %s", summary, got, lang.FormatDiagnostics(diags))
+				}
+			}
+		})
+	}
+}
+
+func countDiagnosticSummary(diags hcl.Diagnostics, summary string) int {
+	count := 0
+	for _, diag := range diags {
+		if diag != nil && diag.Summary == summary {
+			count++
+		}
+	}
+	return count
+}
+
 func TestCheckStaticGates_TaskSchemaTimeout(t *testing.T) {
 	t.Parallel()
 	// A registry rejects this schema up front. Exercise the public gate
@@ -323,8 +374,6 @@ func TestCheckStaticGates_TaskSchemaTimeout(t *testing.T) {
 	}
 	mod.External.Tasks[0].Schema.MaxTimeout = 121 * time.Second
 	diags := lang.CheckStaticGates(mod, lang.ValidateOptions{NibEnabled: true})
-	// PENDING_IMPL: an oversized schema timeout is rejected when timeout is omitted.
-	t.Skip("pending implementation in next worker")
 	requireDiagnosticsGate(t, diags, "[NERV005]", false)
 }
 
@@ -402,6 +451,94 @@ func TestCheckStaticGates_StructuredCredentialFields(t *testing.T) {
 	}
 }
 
+func TestValidateModule_SecretRefScope(t *testing.T) {
+	t.Parallel()
+	const local = `locals { secret_scope = "redact_only" }` + "\n"
+	for _, tc := range []struct {
+		name, src, code string
+	}{
+		{"literal scope", diagnosticsEvent + diagnosticsOffload, ""},
+		{"omitted scope", diagnosticsEvent + strings.Replace(diagnosticsOffload, `, scope = "redact_only"`, "", 1), ""},
+		{"dynamic scope", diagnosticsEvent + local + strings.Replace(diagnosticsOffload, `scope = "redact_only"`, `scope = local.secret_scope`, 1), "[NERV006]"},
+		{"parenthesized dynamic scope", diagnosticsEvent + local + strings.Replace(diagnosticsOffload, `scope = "redact_only"`, `scope = (local.secret_scope)`, 1), "[NERV006]"},
+		{"blank scope", diagnosticsEvent + strings.Replace(diagnosticsOffload, `scope = "redact_only"`, `scope = " "`, 1), "[NERV006]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, diags := lang.ValidateModule(loadDiagnosticsHCL(t, tc.src), diagnosticsRegistry(t), lang.ValidateOptions{NibEnabled: true})
+			requireDiagnosticsGate(t, diags, tc.code, false)
+		})
+	}
+}
+
+func TestValidateModule_SecretRefParentheses(t *testing.T) {
+	t.Parallel()
+	grouped := diagnosticsEvent + strings.Replace(diagnosticsOffload,
+		`name = "customs_token", source = "CUSTOMS_API_KEY"`,
+		`name = ("customs_token"), source = (("CUSTOMS_API_KEY"))`, 1)
+	_, diags := lang.ValidateModule(loadDiagnosticsHCL(t, grouped), diagnosticsRegistry(t), lang.ValidateOptions{NibEnabled: true})
+	requireKernelClean(t, diags)
+
+	for _, tc := range []struct {
+		name, fields, locals string
+	}{
+		{"parenthesized blank name", `name = (" "), source = "CUSTOMS_API_KEY"`, ""},
+		{"parenthesized local source", `name = "customs_token", source = (local.api_key)`, `locals { api_key = "fixture" }` + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			src := diagnosticsEvent + tc.locals + strings.Replace(diagnosticsOffload,
+				`name = "customs_token", source = "CUSTOMS_API_KEY"`, tc.fields, 1)
+			_, diags := lang.ValidateModule(loadDiagnosticsHCL(t, src), diagnosticsRegistry(t), lang.ValidateOptions{NibEnabled: true})
+			requireDiagnosticsGate(t, diags, "[NERV006]", false)
+		})
+	}
+}
+
+func TestCheckStaticGates_DecodedSecretMarkerScan(t *testing.T) {
+	t.Parallel()
+	providerLoaded := loadDiagnosticsHCL(t, `provider "github" { header = "Bearer ghp_fixture" }`)
+	providers, diags := lang.DecodeProviderBlocks(providerLoaded.Blocks)
+	requireKernelClean(t, diags)
+	decodedOnly := lang.CheckStaticGates(lang.ValidatedModule{Providers: providers}, lang.ValidateOptions{})
+	requireDiagnosticsGate(t, decodedOnly, "[NERV006]", false)
+	withLoaded := lang.CheckStaticGates(lang.ValidatedModule{Loaded: providerLoaded, Providers: providers}, lang.ValidateOptions{})
+	requireDiagnosticsGate(t, withLoaded, "[NERV006]", false)
+
+	signalLoaded := loadDiagnosticsHCL(t, `signal "fixture_event" "incoming" { label = "Bearer ghp_fixture" }`)
+	signalProviders, diags := lang.DecodeProviderBlocks(signalLoaded.Blocks)
+	requireKernelClean(t, diags)
+	ext, diags := lang.DecodeExternalBlocks(signalLoaded.Blocks, signalProviders, diagnosticsRegistry(t))
+	requireKernelClean(t, diags)
+	extOnly := lang.CheckStaticGates(lang.ValidatedModule{External: ext}, lang.ValidateOptions{})
+	requireDiagnosticsGate(t, extOnly, "[NERV006]", false)
+	extWithLoaded := lang.CheckStaticGates(lang.ValidatedModule{Loaded: signalLoaded, Providers: signalProviders, External: ext}, lang.ValidateOptions{})
+	requireDiagnosticsGate(t, extWithLoaded, "[NERV006]", false)
+}
+
+func TestValidateModule_SecretDiagnosticOverlap(t *testing.T) {
+	t.Parallel()
+	_, diags := lang.ValidateModule(loadDiagnosticsHCL(t, `provider "github" { token = "ghp_fixture" }`), diagnosticsRegistry(t), lang.ValidateOptions{})
+	requireDiagnosticsGate(t, diags, "[NERV006]", false)
+
+	src := `provider "github" {
+  token  = "ghp_fixture"
+  header = "Bearer ghp_other"
+}`
+	_, diags = lang.ValidateModule(loadDiagnosticsHCL(t, src), diagnosticsRegistry(t), lang.ValidateOptions{})
+	if len(diags) != 2 {
+		t.Fatalf("diagnostics = %v, want one [NERV006] per field", diags)
+	}
+	for i, diag := range diags {
+		if diag.Severity != hcl.DiagError || !strings.HasPrefix(diag.Summary, "[NERV006]") {
+			t.Fatalf("diagnostic %d = %v, want [NERV006]", i, diag)
+		}
+	}
+	if diags[0].Subject == nil || diags[1].Subject == nil || *diags[0].Subject == *diags[1].Subject {
+		t.Fatalf("expected distinct diagnostic locations, got %v and %v", diags[0].Subject, diags[1].Subject)
+	}
+}
+
 func TestCheckStaticGates_Merge(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, expr, code string }{
@@ -409,6 +546,14 @@ func TestCheckStaticGates_Merge(t *testing.T) {
 		{"conditional overwrite", `on.sync.ready ? on.sync.title : ""`, "[NERV007]"},
 		{"unknown function", "coalesce(on.sync.title)", "[NERV007]"},
 		{"zero arguments", "max()", "[NERV007]"},
+		{"expanded empty tuple for latest", "latest_by_revision(on.sync.seq, []...)", "[NERV007]"},
+		{"expanded three arguments for latest", "latest_by_revision(on.sync.seq, [on.sync.title, on.sync.head_sha]...)", "[NERV007]"},
+		{"expanded empty tuple for max", "max([]...)", "[NERV007]"},
+		{"expanded cross slot latest", "latest_by_revision([on.pr.seq, on.ci.head_sha]...)", "[NERV007]"},
+		{"expanded static tuple for latest", "latest_by_revision([on.sync.seq, on.sync.title]...)", ""},
+		{"expanded static tuple for max", "max([on.sync.seq, on.sync.title]...)", ""},
+		{"unverifiable expansion", "max(local.items...)", "[NERV007]"},
+		{"plain latest", "latest_by_revision(on.sync.seq, on.sync.title)", ""},
 		{"one argument to latest", "latest_by_revision(on.sync.seq)", "[NERV007]"},
 		{"three arguments to latest", "latest_by_revision(on.sync.seq, on.sync.title, 0)", "[NERV007]"},
 		{"constant revision", "latest_by_revision(1, on.sync.title)", "[NERV007]"},
@@ -454,15 +599,13 @@ func checkDiagnosticsGateCase(t *testing.T, tc diagnosticsGateCase) {
 		literalStart = strings.Index(tc.src, quoted)
 	}
 	diags := lang.CheckStaticGates(mod, lang.ValidateOptions{NibEnabled: tc.nib})
-	// PENDING_IMPL: exactly the named gate rejects this fixture, or all gates accept it.
-	t.Skip("pending implementation in next worker")
 	requireDiagnosticsGate(t, diags, tc.code, tc.wantsAdapter)
 	if tc.literal != "" {
 		subject := diags[0].Subject
 		literalEnd := literalStart + len(tc.literal) + 2
 		// HCL ranges for the literal node and the quoted expression differ by the quotes.
-		if subject == nil || !(subject.Start.Byte == literalStart && subject.End.Byte == literalEnd ||
-			subject.Start.Byte == literalStart+1 && subject.End.Byte == literalEnd-1) {
+		if subject == nil || ((subject.Start.Byte != literalStart || subject.End.Byte != literalEnd) &&
+			(subject.Start.Byte != literalStart+1 || subject.End.Byte != literalEnd-1)) {
 			t.Errorf("%s subject = %v, want the %q literal", tc.code, subject, tc.literal)
 		}
 	}
@@ -525,8 +668,6 @@ reflex "fixture_act" "invalid_answer" {
 		return strings.Compare(a.Summary, b.Summary)
 	})
 	got, diags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
-	// PENDING_IMPL: clean decoding combines the static and predecessor diagnostics in source order.
-	t.Skip("pending implementation in next worker")
 	if got.Symbols == nil || len(diags) != len(baseline)+1 {
 		t.Fatalf("unified validation diagnostics = %v, want [NERV001] and %v with a symbol table", diags, baseline)
 	}
@@ -570,8 +711,6 @@ func diagnosticsSiblingProbe(t *testing.T) {
 		}
 	}
 	_, disabled := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
-	// PENDING_IMPL: opting in has no effect on a later validation with default options.
-	t.Skip("pending implementation in next worker")
 	requireDiagnosticsGate(t, rejected, "[NERV005]", true)
 	requireKernelClean(t, enabled)
 	requireDiagnosticsGate(t, disabled, "[NERV005]", true)
@@ -604,8 +743,6 @@ locals { incoming = "disk-full" }
 	}
 	opts := lang.ValidateOptions{NibEnabled: true}
 	good, bad := lang.CheckStaticGates(bound, opts), lang.CheckStaticGates(unbound, opts)
-	// PENDING_IMPL: the pinned aliased provider cannot satisfy a judge bound to the unpinned default.
-	t.Skip("pending implementation in next worker")
 	requireKernelClean(t, good)
 	requireDiagnosticsGate(t, bad, "[NERV001]", false)
 	if *bad[0].Subject != unbound.External.Judges[0].Range {
@@ -638,8 +775,6 @@ z.nerv.hcl:1:1: Last file: file`
 	if !slices.Equal(input, before) {
 		t.Fatal("formatter sorted the caller's diagnostic slice in place")
 	}
-	// PENDING_IMPL: formatting is nil-subject safe, complete and sorted independently of input order.
-	t.Skip("pending implementation in next worker")
 	if strings.TrimSuffix(got, "\n") != want {
 		t.Fatalf("formatted diagnostics:\n%s\nwant:\n%s", got, want)
 	}
@@ -679,8 +814,6 @@ provider "typesafe" { model = "jev-latest" }
 	withoutRegistry, noRegDiags := lang.ValidateModule(loaded, nil, opts)
 	withoutOn, noOnDiags := lang.ValidateModule(loaded, reg, opts)
 	recovered, recoveredDiags := lang.ValidateModule(loadDiagnosticsHCL(t, diagnosticsEvent+diagnosticsReadTask), reg, opts)
-	// PENDING_IMPL: decode errors keep usable static findings and do not poison a later valid call.
-	t.Skip("pending implementation in next worker")
 	assertDiagnosticsPartial(t, withoutRegistry, noRegDiags, "Missing schema registry")
 	assertDiagnosticsPartial(t, withoutOn, noOnDiags, "Missing on expression")
 	requireKernelClean(t, recoveredDiags)
@@ -741,8 +874,6 @@ provider "fixture" { model = "jev-latest" }
 		t.Fatalf("fixture did not reproduce the unresolved signal in the type gate: %v", typeDiags)
 	}
 	mod, diags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
-	// PENDING_IMPL: an unknown block stops the predecessor checks but still allows static findings.
-	t.Skip("pending implementation in next worker")
 	if mod.Symbols != nil || len(diags) != 2 {
 		t.Fatalf("unknown block yielded symbols = %t and diagnostics = %v, want no symbols and only two errors", mod.Symbols != nil, diags)
 	}
@@ -777,8 +908,6 @@ locals {
 	mod, clean := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
 	unknown := loadDiagnosticsHCL(t, `mystery "unsupported" {}`)
 	_, rejected := lang.ValidateModule(unknown, reg, lang.ValidateOptions{})
-	// PENDING_IMPL: the default compiler path accepts native Golden blocks and rejects unknown kinds.
-	t.Skip("pending implementation in next worker")
 	requireKernelClean(t, clean)
 	assertDiagnosticsModule(t, mod, loaded, [6]int{1, 0, 0, 1, 0, 2})
 	if len(mod.Locals) != 2 || mod.Symbols == nil {
@@ -806,7 +935,43 @@ func TestCheckStaticGates_MissingDecodedExpressions(t *testing.T) {
 		Neurons:  []lang.NeuronBlock{{Inputs: []lang.NeuronInput{{}}, Emits: []lang.NeuronEmit{{}}}},
 	}
 	diags := lang.CheckStaticGates(mod, lang.ValidateOptions{NibEnabled: true})
-	// PENDING_IMPL: absent fields in partial DTOs do not mask a real purity violation.
-	t.Skip("pending implementation in next worker")
 	requireDiagnosticsGate(t, diags, "[NERV004]", false)
+}
+
+func TestValidateModule_NilRegistrySubjectless(t *testing.T) {
+	t.Parallel()
+	loaded := loadDiagnosticsHCL(t, diagnosticsEvent)
+	mod, diags := lang.ValidateModule(loaded, nil, lang.ValidateOptions{})
+	if mod.Symbols != nil {
+		t.Fatal("nil registry must skip symbol table assembly")
+	}
+	if len(diags) != 1 || diags[0].Subject != nil || !strings.HasPrefix(diags[0].Summary, "Missing schema registry") {
+		t.Fatalf("nil registry diagnostics = %v, want one subjectless Missing schema registry error", diags)
+	}
+	before := slices.Clone(diags)
+	formatted := lang.FormatDiagnostics(diags)
+	if !strings.HasPrefix(formatted, "<unknown>:0:0: Missing schema registry:") {
+		t.Fatalf("formatted diagnostics = %q, want <unknown>:0:0 prefix", formatted)
+	}
+	if !slices.Equal(diags, before) {
+		t.Fatal("FormatDiagnostics mutated the caller's diagnostics slice")
+	}
+	for range 8 {
+		_, again := lang.ValidateModule(loaded, nil, lang.ValidateOptions{})
+		if !reflect.DeepEqual(again, diags) || lang.FormatDiagnostics(again) != formatted {
+			t.Fatalf("nil registry diagnostics changed across runs: %v vs %v", again, diags)
+		}
+	}
+
+	withModel := loadDiagnosticsHCL(t, `provider "typesafe" { model = "jev-latest" }`+"\n"+diagnosticsEvent)
+	otherMod, otherDiags := lang.ValidateModule(withModel, nil, lang.ValidateOptions{})
+	if otherMod.Symbols != nil ||
+		!slices.ContainsFunc(otherDiags, func(d *hcl.Diagnostic) bool {
+			return d.Subject == nil && strings.HasPrefix(d.Summary, "Missing schema registry")
+		}) ||
+		!slices.ContainsFunc(otherDiags, func(d *hcl.Diagnostic) bool {
+			return strings.HasPrefix(d.Summary, "[NERV001]")
+		}) {
+		t.Fatalf("nil registry lost static findings or built symbols: %v", otherDiags)
+	}
 }
