@@ -30,48 +30,103 @@ func TestOverrideFunctions(t *testing.T) {
 	if _, ok := funcs["jsonencode"]; !ok {
 		t.Fatal("golden evaluation context lost its standard functions")
 	}
-	// PENDING_IMPL: Register all seven built-ins with their cty signatures.
-	runPendingFunctionsAssertions(t, func() {
-		cases := []struct {
-			name string
-			args []cty.Type
-			want cty.Type
-		}{
-			{"rising", []cty.Type{cty.Bool}, cty.Bool},
-			{"falling", []cty.Type{cty.Bool}, cty.Bool},
-			{"changed", []cty.Type{cty.String}, cty.NilType},
-			{"prob_above", []cty.Type{cty.NilType, cty.Number}, cty.Bool},
-			{"band_noul", []cty.Type{cty.NilType, cty.Number, cty.Number}, cty.String},
-			{"match_answer", []cty.Type{cty.NilType, cty.EmptyObject, cty.Object(map[string]cty.Type{
-				"uncertain": cty.String, "yes": cty.Number, "no": cty.EmptyObject,
-			})}, cty.DynamicPseudoType},
-			{"score_above", []cty.Type{cty.NilType, cty.Number}, cty.Bool},
-		}
-		if len(overrides) != len(cases) {
-			t.Errorf("got %d overrides, want %d", len(overrides), len(cases))
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				registered, ok := overrides[tc.name]
-				if !ok || registered == (function.Function{}) || funcs[tc.name] != registered {
-					t.Fatalf("%s is missing from overrides or the golden evaluation context", tc.name)
+	cases := []struct {
+		name string
+		args []cty.Type
+		want cty.Type
+	}{
+		{"rising", []cty.Type{cty.Bool}, cty.Bool},
+		{"falling", []cty.Type{cty.Bool}, cty.Bool},
+		{"changed", []cty.Type{cty.String}, cty.String},
+		{"prob_above", []cty.Type{cty.NilType, cty.Number}, cty.Bool},
+		{"band_noul", []cty.Type{cty.NilType, cty.Number, cty.Number}, cty.String},
+		{"match_answer", []cty.Type{cty.NilType, cty.EmptyObject, cty.Object(map[string]cty.Type{
+			"uncertain": cty.String, "yes": cty.Number, "no": cty.EmptyObject,
+		})}, cty.DynamicPseudoType},
+		{"score_above", []cty.Type{cty.NilType, cty.Number}, cty.Bool},
+	}
+	if len(overrides) != len(cases) {
+		t.Errorf("got %d overrides, want %d", len(overrides), len(cases))
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			registered, ok := overrides[tc.name]
+			if !ok || registered == (function.Function{}) || funcs[tc.name] != registered {
+				t.Fatalf("%s is missing from overrides or the golden evaluation context", tc.name)
+			}
+			requireBuiltinSignature(t, tc.name, registered, tc.args, tc.want)
+			if tc.name == "changed" {
+				for _, input := range []cty.Type{cty.Number, cty.Object(map[string]cty.Type{"revision": cty.Number})} {
+					requireBuiltinSignature(t, tc.name, registered, []cty.Type{input}, input)
 				}
-				requireBuiltinSignature(t, tc.name, registered, tc.args, tc.want)
-				if tc.name == "changed" {
-					for _, input := range []cty.Type{cty.Number, cty.Object(map[string]cty.Type{"revision": cty.Number})} {
-						requireBuiltinSignature(t, tc.name, registered, []cty.Type{input}, tc.want)
-					}
-				}
-			})
-		}
-	})
+			}
+		})
+	}
 }
 
-// runPendingFunctionsAssertions lets the fixture setup run while the stubs are in place.
-func runPendingFunctionsAssertions(t *testing.T, assert func()) {
-	t.Helper()
-	t.Skip("pending implementation in next worker")
-	assert()
+func TestOverrideFunctions_Runtime(t *testing.T) {
+	t.Parallel()
+	overrides := lang.OverrideFunctions()
+	call := func(t *testing.T, name string, args ...cty.Value) cty.Value {
+		t.Helper()
+		got, err := overrides[name].Call(args)
+		if err != nil {
+			t.Fatalf("%s(%v) returned error: %v", name, args, err)
+		}
+		return got
+	}
+	cases := []struct {
+		name string
+		args []cty.Value
+		want cty.Value
+	}{
+		{"rising", []cty.Value{cty.True}, cty.True},
+		{"falling", []cty.Value{cty.False}, cty.False},
+		{"changed", []cty.Value{cty.StringVal("abc")}, cty.StringVal("abc")},
+		{"changed", []cty.Value{cty.NullVal(cty.String)}, cty.NullVal(cty.String)},
+		{"prob_above", []cty.Value{cty.NumberFloatVal(0.8), cty.NumberFloatVal(0.7)}, cty.True},
+		{"prob_above", []cty.Value{cty.NumberFloatVal(0.5), cty.NumberFloatVal(0.7)}, cty.False},
+		{"band_noul", []cty.Value{cty.NumberFloatVal(0.2), cty.NumberFloatVal(0.3), cty.NumberFloatVal(0.7)}, cty.StringVal("no")},
+		{"band_noul", []cty.Value{cty.NumberFloatVal(0.5), cty.NumberFloatVal(0.3), cty.NumberFloatVal(0.7)}, cty.StringVal("uncertain")},
+		{"band_noul", []cty.Value{cty.NumberFloatVal(0.8), cty.NumberFloatVal(0.3), cty.NumberFloatVal(0.7)}, cty.StringVal("yes")},
+		{"score_above", []cty.Value{cty.NumberFloatVal(2), cty.NumberFloatVal(1.5)}, cty.True},
+		{"score_above", []cty.Value{cty.NumberFloatVal(-2), cty.NumberFloatVal(1.5)}, cty.False},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := call(t, tc.name, tc.args...); !got.RawEquals(tc.want) {
+				t.Errorf("%s(%v) = %#v, want %#v", tc.name, tc.args, got, tc.want)
+			}
+		})
+	}
+	casesValue := cty.ObjectVal(map[string]cty.Value{
+		"uncertain": cty.StringVal("review"),
+		"accepted":  cty.StringVal("yes"),
+	})
+	opts := cty.ObjectVal(map[string]cty.Value{"min_prob": cty.NumberFloatVal(0.7)})
+	matchCases := []struct {
+		name string
+		args []cty.Value
+		want cty.Value
+	}{
+		{"class_match", []cty.Value{cty.StringVal("accepted"), cty.EmptyObjectVal, casesValue}, cty.StringVal("yes")},
+		{"class_fallback", []cty.Value{cty.StringVal("other"), cty.EmptyObjectVal, casesValue}, cty.StringVal("review")},
+		{"min_prob_fallback", []cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"class": cty.StringVal("accepted"), "prob": cty.NumberFloatVal(0.5),
+		}), opts, casesValue}, cty.StringVal("review")},
+		{"min_prob_pass", []cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"class": cty.StringVal("accepted"), "prob": cty.NumberFloatVal(0.9),
+		}), opts, casesValue}, cty.StringVal("yes")},
+	}
+	for _, tc := range matchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := call(t, "match_answer", tc.args...); !got.RawEquals(tc.want) {
+				t.Errorf("match_answer(%v) = %#v, want %#v", tc.args, got, tc.want)
+			}
+		})
+	}
 }
 
 func requireBuiltinSignature(t *testing.T, name string, fn function.Function, args []cty.Type, want cty.Type) {
@@ -92,7 +147,7 @@ func requireBuiltinSignature(t *testing.T, name string, fn function.Function, ar
 		}
 	}
 	got, err := fn.ReturnType(actualArgs)
-	if err != nil || want != cty.NilType && !got.Equals(want) {
+	if err != nil || !got.Equals(want) {
 		t.Errorf("%s(%v) return type = %#v, err = %v; want %#v", name, actualArgs, got, err, want)
 	}
 }
@@ -126,7 +181,7 @@ gate "pr_auto_merge" {
 func functionsRegistry(t *testing.T) *lang.SchemaRegistry {
 	t.Helper()
 	reg := lang.NewSchemaRegistry()
-	for _, typ := range []string{"fixture_a", "fixture_b", "fixture_carrier", "fixture_warehouse"} {
+	for _, typ := range []string{"fixture_a", "fixture_b", "fixture_carrier", "fixture_warehouse", "fixture_extra"} {
 		sig := externalSchema(lang.KindSignal, "fixture", typ)
 		sig.Outputs = map[string]cty.Type{
 			"id": cty.String, "head_sha": cty.String, "rev": cty.Number, "ready": cty.Bool,
@@ -135,7 +190,7 @@ func functionsRegistry(t *testing.T) *lang.SchemaRegistry {
 		registerExternalSchema(t, reg, sig)
 	}
 	judge := externalSchema(lang.KindJudge, "fixture", "fixture_classify")
-	judge.Outputs = map[string]cty.Type{"prob": cty.Number, "class": cty.String, "score": cty.Number}
+	judge.Outputs = map[string]cty.Type{"prob": cty.Number, "class": cty.String, "score": cty.Number, "label": cty.String}
 	judge.OutputAnswers = map[string]lang.AnswerKind{"prob": lang.AnswerProb, "class": lang.AnswerClass, "score": lang.AnswerScore}
 	registerExternalSchema(t, reg, judge)
 	task := externalSchema(lang.KindTask, "fixture", "fixture_read")
@@ -222,17 +277,14 @@ func runGateCase(t *testing.T, tc gateCase, code, subject string) {
 			target = functionsSubjectRange(t, functionsBase+tc.src, subject)
 		}
 		ds := loadFunctionsFixture(t, tc.src, tc.symbolError).check()
-		// PENDING_IMPL: Accept the legal fixture or report the slice's exact gate code.
-		runPendingFunctionsAssertions(t, func() {
-			if code == "" {
-				requireKernelClean(t, ds)
-				return
-			}
-			requireGateCode(t, ds, code)
-			if subject != "" && !hasGateDiagnosticIn(ds, target) {
-				t.Errorf("expected %s at %q, got %v", code, subject, ds)
-			}
-		})
+		if code == "" {
+			requireKernelClean(t, ds)
+			return
+		}
+		requireGateCode(t, ds, code)
+		if subject != "" && !hasGateDiagnosticIn(ds, target) {
+			t.Errorf("expected %s at %q, got %v", code, subject, ds)
+		}
 	})
 }
 
@@ -279,6 +331,7 @@ locals {
 }
 ` + reflexFunctionsSource(signalA, "  when = score_above(local.score_alias_again, 2)")},
 		{name: "supplier_order_four_slot_merge", src: supplierOrderFunctionsSource},
+		{name: "supplier_order_derived_and_downstream", src: supplierOrderDerivedFunctionsSource},
 	}, "")
 }
 
@@ -312,6 +365,81 @@ gate "supplier_order" {
     )
   }
   derived { ready = true }
+}
+`
+
+const supplierOrderDerivedFunctionsSource = `
+signal "fixture_carrier" "feed" {}
+signal "fixture_warehouse" "feed" {}
+gate "supplier_order" {
+  key_by = string
+  on "delay_mail" {
+    from = signal.fixture_a.x
+    key  = self.event.id
+  }
+  on "reship_mail" {
+    from = signal.fixture_b.x
+    key  = self.event.id
+  }
+  on "carrier_track" {
+    from = signal.fixture_carrier.feed
+    key  = self.event.id
+  }
+  on "warehouse_grn" {
+    from = signal.fixture_warehouse.feed
+    key  = self.event.id
+  }
+  merge {
+    delay_at       = max_time(on.delay_mail.head_sha)
+    reship_at      = max_time(on.reship_mail.head_sha)
+    waybill_at     = max_time(on.carrier_track.head_sha)
+    receipt_at     = max_time(on.warehouse_grn.head_sha)
+    carrier_status = latest_by_revision(on.carrier_track.rev, on.carrier_track.head_sha)
+    evidence_refs  = set_union(
+      on.delay_mail.artifact_ref,
+      on.reship_mail.artifact_ref,
+      on.carrier_track.artifact_ref,
+      on.warehouse_grn.artifact_ref,
+    )
+  }
+  derived {
+    latest_incident_at = max_time(delay_at, reship_at)
+    is_open            = latest_incident_at != null && (receipt_at == null || receipt_at < latest_incident_at)
+    has_reship_waybill = reship_at != null && waybill_at != null && waybill_at >= reship_at
+    awaiting_waybill   = is_open && reship_at != null && !has_reship_waybill
+    transit_blocked    = is_open && carrier_status == "exception"
+    resolved           = latest_incident_at != null && receipt_at != null && receipt_at >= latest_incident_at
+  }
+  gc {
+    when     = resolved
+    idle_for = "30d"
+  }
+}
+timeout "missing_waybill" {
+  while = gate.supplier_order.awaiting_waybill
+  after = "24h"
+}
+reflex "fixture_act" "supplier_followup" {
+  on = rising(gate.supplier_order.transit_blocked)
+  payload = {
+    order    = self.key
+    evidence = gate.supplier_order.evidence_refs
+  }
+  require {
+    condition = gate.supplier_order.transit_blocked
+    unchanged = [gate.supplier_order.carrier_status, gate.supplier_order.receipt_at]
+  }
+}
+reflex "fixture_act" "missing_waybill_alert" {
+  on = timeout.missing_waybill.expired
+  payload = {
+    order    = self.key
+    evidence = gate.supplier_order.evidence_refs
+  }
+  require {
+    condition = gate.supplier_order.awaiting_waybill
+    unchanged = [gate.supplier_order.waybill_at, gate.supplier_order.receipt_at]
+  }
 }
 `
 
@@ -482,6 +610,23 @@ gate "compare" {
 	}
 	runGatePair(t, "unconsumed_derived_pin",
 		derived(sameSignalComparison), derived(crossSignalComparison), nerv002, crossSignalComparison)
+
+	derivedWithRawSignal := func(expr string) string {
+		return fmt.Sprintf(`
+gate "compare_raw" {
+  key_by = string
+  on "feed" {
+    from = signal.fixture_a.x
+    key  = self.event.id
+  }
+  merge { revision = max(on.feed.rev) }
+  derived { same_revision = %s }
+}
+`, expr)
+	}
+	runGatePair(t, "derived_merge_pin_plus_raw_signal",
+		derivedWithRawSignal("revision == "+signalA+".rev"),
+		derivedWithRawSignal("revision == "+signalB+".rev"), nerv002, "revision == "+signalB+".rev")
 }
 
 func TestLangGates002CrossSignalOwners(t *testing.T) {
@@ -558,6 +703,18 @@ func TestLangGates003CapsuleEscape(t *testing.T) {
 			"  payload = local.score_chain * 2")},
 		{name: "wrong_capsule_argument_position", src: reflexFunctionsSource(signalA,
 			`  payload = match_answer(`+judgeAnswer+`class, {}, { uncertain = `+judgeAnswer+`class, yes = "yes" })`)},
+		{name: "dynamic_answer_index", src: reflexFunctionsSource(signalA,
+			"  when = judge.fixture_classify.answers[self.event.id]")},
+		{name: "static_answer_index", src: reflexFunctionsSource(signalA,
+			`  when = judge.fixture_classify.answers["prob"]`)},
+		{name: "dynamic_self_result_index", src: reflexFunctionsSource(judgeAnswer+"completed",
+			"  when = self.result[self.event.id]")},
+		{name: "static_self_result_index", src: reflexFunctionsSource(judgeAnswer+"completed",
+			`  when = self.result["prob"]`)},
+		{name: "local_answers_static_index", src: localAnswersAlias + reflexFunctionsSource(signalA,
+			`  when = local.answers["prob"]`)},
+		{name: "local_answers_dynamic_index", src: localAnswersAlias + reflexFunctionsSource(signalA,
+			"  when = local.answers[self.event.id]")},
 	}, nerv003)
 }
 
@@ -568,6 +725,10 @@ locals {
   score_alias = judge.fixture_classify.answers.score
   score_chain = local.score_alias
 }
+`
+
+const localAnswersAlias = `
+locals { answers = judge.fixture_classify.answers }
 `
 
 func TestLangGates003CapsuleScopes(t *testing.T) {
@@ -603,6 +764,13 @@ func TestLangGates003MatchMinProb(t *testing.T) {
 	runGatePair(t, "optional_min_prob", matchAnswerFunctionsSource("{}"),
 		matchAnswerFunctionsSource("{ min_prob = "+quoted+" }"), nerv003, "")
 	runGateCase(t, gateCase{name: "numeric_zero", src: matchAnswerFunctionsSource("{ min_prob = 0 }")}, "", "")
+	runGateCase(t, gateCase{name: "numeric_fraction", src: matchAnswerFunctionsSource("{ min_prob = 0.7 }")}, "", "")
+
+	localOpts := func(opts string) string {
+		return "\nlocals { match_opts = " + opts + " }\n" + reflexFunctionsSource(signalA,
+			`  payload = match_answer(`+judgeAnswer+`class, local.match_opts, { "uncertain" = {}, yes = 1, no = "deny" })`)
+	}
+	runGatePair(t, "local_opts", localOpts("{ min_prob = 0.7 }"), localOpts("{ min_prob = 1.2 }"), nerv003, "")
 }
 
 func matchAnswerFunctionsSource(opts string) string {
@@ -625,6 +793,7 @@ func TestLangGates003UnpackValidation(t *testing.T) {
 		{"prob_threshold_above_one", "prob_above(" + prob + ", 1.1)", ""},
 		{"prob_threshold_string", `prob_above(` + prob + `, "0.5")`, ""},
 		{"prob_threshold_dynamic", "prob_above(" + prob + ", self.event.rev)", ""},
+		{"prob_threshold_nan", "prob_above(" + prob + ", 0 / 0)", ""},
 		{"band_noul_class", "band_noul(" + class + ", 0, 1)", ""},
 		{"band_noul_score", "band_noul(" + score + ", 0, 1)", ""},
 		{"band_equal_bounds", "band_noul(" + prob + ", 0.5, 0.5)", ""},
@@ -632,6 +801,7 @@ func TestLangGates003UnpackValidation(t *testing.T) {
 		{"band_low_below_zero", "band_noul(" + prob + ", -0.1, 0.5)", ""},
 		{"band_high_above_one", "band_noul(" + prob + ", 0.5, 1.2)", ""},
 		{"band_dynamic_bound", "band_noul(" + prob + ", 0.5, self.event.rev)", ""},
+		{"band_nan_bound", "band_noul(" + prob + ", 0 / 0, 1)", ""},
 		{"match_answer_prob", "match_answer(" + prob + ", {}, " + cases + ")", ""},
 		{"match_answer_score", "match_answer(" + score + ", {}, " + cases + ")", ""},
 		{"match_missing_uncertain", `match_answer(` + class + `, {}, { accepted = "yes" })`, ""},
@@ -639,12 +809,16 @@ func TestLangGates003UnpackValidation(t *testing.T) {
 		{"match_computed_uncertain_key", `match_answer(` + class + `, {}, { (local.key) = "review" })`,
 			`locals { key = "uncertain" }` + "\n"},
 		{"match_opts_not_object", "match_answer(" + class + ", [], " + cases + ")", ""},
+		{"match_opts_local_not_object", "match_answer(" + class + ", local.match_opts, " + cases + ")", "locals { match_opts = [] }\n"},
 		{"match_min_prob_above_one", "match_answer(" + class + ", { min_prob = 1.2 }, " + cases + ")", ""},
 		{"match_min_prob_below_zero", "match_answer(" + class + ", { min_prob = -0.1 }, " + cases + ")", ""},
 		{"match_min_prob_dynamic", "match_answer(" + class + ", { min_prob = self.event.rev }, " + cases + ")", ""},
+		{"match_min_prob_nan", "match_answer(" + class + ", { min_prob = 0 / 0 }, " + cases + ")", ""},
+		{"dynamic_answer_index_unpack", "prob_above(judge.fixture_classify.answers[self.event.id], 0.5)", ""},
 		{"score_above_prob", "score_above(" + prob + ", 0.5)", ""},
 		{"score_above_class", "score_above(" + class + ", 0.5)", ""},
 		{"score_threshold_nonfinite", "score_above(" + score + ", 1 / 0)", ""},
+		{"score_threshold_nan", "score_above(" + score + ", 0 / 0)", ""},
 		{"score_threshold_dynamic", "score_above(" + score + ", self.event.rev)", ""},
 		{"score_threshold_nonnumeric", `score_above(` + score + `, "2")`, ""},
 	}
@@ -674,21 +848,18 @@ func testFunctionsSiblingConfigs(t *testing.T) {
 	first, second := lang.OverrideFunctions(), lang.OverrideFunctions()
 	cfg := lang.NewBaseConfig(t.Context(), ".", first)
 	baseline := cfg.EmptyEvalContext().Functions
-	// PENDING_IMPL: A caller can mutate one registry without affecting others or golden.
-	runPendingFunctionsAssertions(t, func() {
-		delete(first, "changed")
-		first["probe_only"] = baseline["changed"]
-		for label, funcs := range map[string]map[string]function.Function{
-			"sibling": second, "new": lang.OverrideFunctions(), "golden": cfg.EmptyEvalContext().Functions,
-		} {
-			if fn, ok := funcs["changed"]; !ok || fn == (function.Function{}) {
-				t.Errorf("%s registry lost changed after mutating another map", label)
-			}
-			if _, ok := funcs["probe_only"]; ok {
-				t.Errorf("%s registry gained the caller-only entry", label)
-			}
+	delete(first, "changed")
+	first["probe_only"] = baseline["changed"]
+	for label, funcs := range map[string]map[string]function.Function{
+		"sibling": second, "new": lang.OverrideFunctions(), "golden": cfg.EmptyEvalContext().Functions,
+	} {
+		if fn, ok := funcs["changed"]; !ok || fn == (function.Function{}) {
+			t.Errorf("%s registry lost changed after mutating another map", label)
 		}
-	})
+		if _, ok := funcs["probe_only"]; ok {
+			t.Errorf("%s registry gained the caller-only entry", label)
+		}
+	}
 }
 
 func testFunctionsCollidingSignalNames(t *testing.T) {
@@ -705,11 +876,8 @@ locals { x = signal.fixture_a.x.rev > 0 }
 		t.Fatalf("local.x sources = %v, want %s", badType.SourceSignals, signalB)
 	}
 	badDS, goodDS := bad.check(), good.check()
-	// PENDING_IMPL: Equal terminal names cannot collapse distinct signal identities.
-	runPendingFunctionsAssertions(t, func() {
-		requireGateCode(t, badDS, nerv002)
-		requireKernelClean(t, goodDS)
-	})
+	requireGateCode(t, badDS, nerv002)
+	requireKernelClean(t, goodDS)
 }
 
 func testFunctionsDiagnosticOrder(t *testing.T) {
@@ -732,27 +900,24 @@ reflex "fixture_act" "alpha" {
 	f.ext.Reflexes = slices.Clone(f.ext.Reflexes)
 	slices.Reverse(f.ext.Reflexes)
 	reordered := f.check()
-	// PENDING_IMPL: Every offending field has an error and input order cannot reorder errors.
-	runPendingFunctionsAssertions(t, func() {
-		requireGateCode(t, first, nerv003)
-		requireGateCode(t, reordered, nerv003)
-		for _, block := range f.ext.Reflexes {
-			for name, expr := range block.Attrs {
-				if !hasGateDiagnosticIn(first, expr.Range()) {
-					t.Errorf("missing %s diagnostic on %s.%s", nerv003, block.Address(), name)
-				}
+	requireGateCode(t, first, nerv003)
+	requireGateCode(t, reordered, nerv003)
+	for _, block := range f.ext.Reflexes {
+		for name, expr := range block.Attrs {
+			if !hasGateDiagnosticIn(first, expr.Range()) {
+				t.Errorf("missing %s diagnostic on %s.%s", nerv003, block.Address(), name)
 			}
 		}
-		want := functionsDiagnosticKeys(first)
-		for range 12 {
-			if got := functionsDiagnosticKeys(f.check()); !slices.Equal(got, want) {
-				t.Fatalf("diagnostics changed after reordering or repeating a check:\ngot  %q\nwant %q", got, want)
-			}
+	}
+	want := functionsDiagnosticKeys(first)
+	for range 12 {
+		if got := functionsDiagnosticKeys(f.check()); !slices.Equal(got, want) {
+			t.Fatalf("diagnostics changed after reordering or repeating a check:\ngot  %q\nwant %q", got, want)
 		}
-		if got := functionsDiagnosticKeys(reordered); !slices.Equal(got, want) {
-			t.Fatalf("first reordered check = %q, want %q", got, want)
-		}
-	})
+	}
+	if got := functionsDiagnosticKeys(reordered); !slices.Equal(got, want) {
+		t.Fatalf("first reordered check = %q, want %q", got, want)
+	}
 }
 
 func hasGateDiagnosticIn(ds hcl.Diagnostics, r hcl.Range) bool {
@@ -779,12 +944,9 @@ func testFunctionsRecheckAfterError(t *testing.T) {
 	good := loadFunctionsFixture(t, reflexFunctionsSource(on, "  when = prob_above(self.result.prob, 0.8)"), "")
 	bad := loadFunctionsFixture(t, reflexFunctionsSource(on, "  when = prob_above(self.result.class, 0.8)"), "")
 	before, rejected, after := good.check(), bad.check(), good.check()
-	// PENDING_IMPL: Rechecking the legal module after rejection produces no stale diagnostic.
-	runPendingFunctionsAssertions(t, func() {
-		requireKernelClean(t, before)
-		requireGateCode(t, rejected, nerv003)
-		requireKernelClean(t, after)
-	})
+	requireKernelClean(t, before)
+	requireGateCode(t, rejected, nerv003)
+	requireKernelClean(t, after)
 }
 
 func testFunctionsMergeExemptionBoundary(t *testing.T) {
@@ -809,17 +971,344 @@ func testFunctionsMergeExemptionBoundary(t *testing.T) {
 	target := functionsSubjectRange(t, functionsBase+crossSrc, crossSignalComparison)
 	withCrossSignal := loadFunctionsFixture(t, crossSrc, "")
 	mergeDS, crossDS := f.check(), withCrossSignal.check()
-	// PENDING_IMPL: The merge is clean; the standalone local comparison is not.
-	runPendingFunctionsAssertions(t, func() {
-		requireKernelClean(t, mergeDS)
-		requireGateCode(t, crossDS, nerv002)
-		if !hasGateDiagnosticIn(crossDS, target) {
-			t.Errorf("expected %s for the local comparison, got %v", nerv002, crossDS)
+	requireKernelClean(t, mergeDS)
+	requireGateCode(t, crossDS, nerv002)
+	if !hasGateDiagnosticIn(crossDS, target) {
+		t.Errorf("expected %s for the local comparison, got %v", nerv002, crossDS)
+	}
+	for _, d := range crossDS {
+		if d.Subject != nil && d.Subject.Start.Byte < len(functionsBase+supplierOrderFunctionsSource) {
+			t.Errorf("diagnostic escaped the offending local: %v", d)
 		}
-		for _, d := range crossDS {
-			if d.Subject != nil && d.Subject.Start.Byte < len(functionsBase+supplierOrderFunctionsSource) {
-				t.Errorf("diagnostic escaped the offending local: %v", d)
+	}
+}
+
+func TestLangGatesQCAnswerObjectEscapes(t *testing.T) {
+	t.Parallel()
+	runGateCases(t, []gateCase{
+		{name: "self_result_json", src: reflexFunctionsSource(judgeAnswer+"completed", "  payload = jsonencode(self.result)")},
+		{name: "local_alias_json", src: localAnswersAlias + reflexFunctionsSource(signalA, "  payload = jsonencode(local.answers)")},
+	}, nerv003)
+	runGateCase(t, gateCase{
+		name: "unpacked_object_json",
+		src:  reflexFunctionsSource(judgeAnswer+"completed", "  payload = jsonencode({ prob = prob_above(self.result.prob, 0.5) })"),
+	}, "", "")
+	runGateCases(t, []gateCase{
+		{name: "ordinary_field_attr", src: reflexFunctionsSource(judgeAnswer+"completed", "  payload = jsonencode(self.result.label)")},
+		{name: "ordinary_field_index", src: reflexFunctionsSource(judgeAnswer+"completed", `  payload = jsonencode(self.result["label"])`)},
+		{name: "local_alias_ordinary_index", src: localAnswersAlias + reflexFunctionsSource(signalA, `  payload = jsonencode(local.answers["label"])`)},
+	}, "")
+}
+
+func TestLangGatesQCNestedCapsuleEscapes(t *testing.T) {
+	t.Parallel()
+	const rawProb = judgeAnswer + "prob"
+	runGateCases(t, []gateCase{
+		{name: "selector_inside_unpack", src: reflexFunctionsSource(signalA,
+			"  when = prob_above(latest_by_revision(self.event.rev, "+rawProb+"), 0.5)")},
+		{name: "selector_inside_local", src: "\nlocals { picked = latest_by_revision(1, " + rawProb + ") }\n" +
+			reflexFunctionsSource(signalA, "  when = prob_above(local.picked, 0.5)")},
+		{name: "capsule_inside_projection", src: reflexFunctionsSource(signalA,
+			"  when = prob_above(({ p = "+rawProb+" }).p, 0.5)")},
+	}, nerv003)
+	runGateCase(t, gateCase{name: "direct_alias_unpacked", src: "\nlocals { prob_alias = " + rawProb + " }\n" +
+		reflexFunctionsSource(signalA, "  when = prob_above(local.prob_alias, 0.5)")}, "", "")
+}
+
+func TestLangGatesQCPersistentEventConversions(t *testing.T) {
+	t.Parallel()
+	runGateCases(t, []gateCase{
+		{name: "timeout_tobool_event", src: functionsWhile("gate.pr.ready && tobool(signal.fixture_a.x.ready)")},
+		{name: "gc_tobool_event", src: functionsGC("tobool(signal.fixture_a.x.ready)")},
+		{name: "require_tobool_event", src: reflexFunctionsSource(signalA, "  require { condition = tobool(self.event.ready) }")},
+	}, nerv002)
+	runGateCases(t, []gateCase{
+		{name: "timeout_tobool_bound_gate", src: functionsWhile("gate.pr.ready && tobool(gate.pr.ready)")},
+		{name: "gc_tobool_bound_gate", src: functionsGC("tobool(ready)")},
+		{name: "require_tobool_bound_gate", src: reflexFunctionsSource("rising(gate.pr.ready)", "  require { condition = tobool(gate.pr.ready) }")},
+	}, "")
+}
+
+func TestLangGatesQCEdgeLoopScope(t *testing.T) {
+	t.Parallel()
+	runGatePair(t, "edge_loop_scope",
+		reflexFunctionsSource(signalA, "  payload = [for flag in [true] : flag]"),
+		reflexFunctionsSource(signalA, "  payload = [for flag in [true] : rising(flag)]"),
+		nerv002, "rising(flag)")
+}
+
+func TestLangGatesQCFixedAritySpread(t *testing.T) {
+	t.Parallel()
+	runGatePair(t, "edge_spread",
+		reflexFunctionsSource("rising(gate.pr.ready)", ""),
+		reflexFunctionsSource("rising(gate.pr.ready...)", ""),
+		nerv002, "rising(gate.pr.ready...)")
+	unpack := func(spread string) string {
+		return reflexFunctionsSource(signalA, "  payload = match_answer("+judgeAnswer+"class, {}, { uncertain = 0 }"+spread+")")
+	}
+	runGatePair(t, "unpack_spread", unpack(""), unpack("..."), nerv003, "")
+}
+
+func TestLangGatesQCMergePinProvenance(t *testing.T) {
+	t.Parallel()
+	runGateCase(t, gateCase{name: "merged_record_projections", src: `
+gate "paired" {
+  key_by = string
+  on "left" {
+    from = signal.fixture_a.x
+    key  = self.event.id
+  }
+  on "right" {
+    from = signal.fixture_b.x
+    key  = self.event.id
+  }
+  merge {
+    left_snapshot  = latest_by_revision(on.left.rev, { id = on.left.id })
+    right_snapshot = latest_by_revision(on.right.rev, { id = on.right.id })
+  }
+  derived { ready = left_snapshot.id == right_snapshot.id }
+}
+`}, "", "")
+	runGateCase(t, gateCase{name: "derived_raw_join", src: `
+gate "direct_feeds" {
+  key_by = string
+  on "feed" {
+    from = signal.fixture_a.x
+    key  = self.event.id
+  }
+  merge { revision = max(on.feed.rev) }
+  derived {
+    left  = signal.fixture_a.x.rev
+    right = signal.fixture_b.x.rev
+    same  = left == right
+  }
+}
+`}, nerv002, "left == right")
+}
+
+func TestLangGatesQCMergeReceiptProvenance(t *testing.T) {
+	t.Parallel()
+	runGateCase(t, gateCase{name: "task_and_reflex_receipts", src: supplierOrderDerivedFunctionsSource + `
+signal "fixture_extra" "feed" {}
+task "fixture_read" "supplier_lookup" {
+  on = rising(gate.supplier_order.transit_blocked)
+}
+reflex "fixture_act" "after_lookup" {
+  on = task.fixture_read.supplier_lookup.succeeded
+}
+reflex "fixture_act" "after_followup" {
+  on = reflex.fixture_act.supplier_followup.succeeded
+}
+`}, "", "")
+	runGateCase(t, gateCase{name: "receipt_with_raw_signal", src: supplierOrderDerivedFunctionsSource + `
+signal "fixture_extra" "feed" {}
+task "fixture_read" "supplier_lookup" {
+  on = rising(gate.supplier_order.transit_blocked)
+}
+reflex "fixture_act" "after_lookup" {
+  on      = task.fixture_read.supplier_lookup.succeeded
+  payload = signal.fixture_extra.feed.id
+}
+`}, nerv002, "")
+}
+
+func TestLangGatesQCSignalAttributes(t *testing.T) {
+	t.Parallel()
+	const template = functionsBase + `
+signal "fixture_configurable" "test" { filter = %s }
+`
+	cases := []struct {
+		name string
+		expr string
+		code string
+	}{
+		{name: "cross_signal_join", expr: signalA + ".rev == " + signalB + ".rev", code: nerv002},
+		{name: "raw_capsule", expr: judgeAnswer + "prob", code: nerv003},
+		{name: "static_bool", expr: "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := functionsRegistry(t)
+			schema := externalSchema(lang.KindSignal, "fixture", "fixture_configurable")
+			schema.Attributes["filter"] = lang.AttrSchema{Name: "filter", Type: cty.DynamicPseudoType}
+			registerExternalSchema(t, reg, schema)
+			loaded, ds, err := lang.LoadSourceBytes(functionsFilename, []byte(fmt.Sprintf(template, tc.expr)))
+			requireLoaded(t, ds, err)
+			ext, ds := lang.DecodeExternalBlocks(loaded.Blocks, nil, reg)
+			requireKernelClean(t, ds)
+			kern, ds := lang.DecodeKernelBlocks(loaded.Blocks)
+			requireKernelClean(t, ds)
+			sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+			requireKernelClean(t, ds)
+			diags := lang.CheckTypeAndAnswerGates(sym, nil, ext, kern, nil)
+			if tc.code == "" {
+				requireKernelClean(t, diags)
+				return
 			}
-		}
+			requireGateCode(t, diags, tc.code)
+		})
+	}
+}
+
+func TestLangGatesQCMatchOptsObject(t *testing.T) {
+	t.Parallel()
+	runGateCase(t, gateCase{
+		name: "constant_conditional_opts",
+		src:  matchAnswerFunctionsSource("true ? { min_prob = 0.7 } : { min_prob = 0.8 }"),
+	}, "", "")
+	runGateCase(t, gateCase{
+		name: "constant_conditional_opts_out_of_range",
+		src:  matchAnswerFunctionsSource("true ? { min_prob = 1.2 } : { min_prob = 0.8 }"),
+	}, nerv003, "")
+	runGateCase(t, gateCase{
+		name: "conditional_cases_invalid",
+		src: reflexFunctionsSource(signalA,
+			`  payload = match_answer(`+judgeAnswer+`class, {}, true ? { uncertain = "review" } : { uncertain = "review" })`),
+	}, nerv003, "")
+}
+
+func TestMatchAnswerMissingConfidence(t *testing.T) {
+	t.Parallel()
+	ctx := lang.NewBaseConfig(t.Context(), ".", lang.OverrideFunctions()).EmptyEvalContext()
+	cases := cty.ObjectVal(map[string]cty.Value{
+		"accepted":  cty.StringVal("send"),
+		"uncertain": cty.StringVal("review"),
 	})
+	opts := cty.ObjectVal(map[string]cty.Value{"min_prob": cty.NumberFloatVal(0.7)})
+	tests := []struct {
+		name string
+		args []cty.Value
+		want cty.Value
+	}{
+		{"bare_string_missing_confidence", []cty.Value{cty.StringVal("accepted"), opts, cases}, cty.StringVal("review")},
+		{"class_null_confidence", []cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"class": cty.StringVal("accepted"), "prob": cty.NullVal(cty.Number),
+		}), opts, cases}, cty.StringVal("review")},
+		{"class_unknown_confidence", []cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"class": cty.StringVal("accepted"), "prob": cty.UnknownVal(cty.Number),
+		}), opts, cases}, cty.StringVal("review")},
+		{"confidence_at_threshold", []cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"class": cty.StringVal("accepted"), "prob": cty.NumberFloatVal(0.7),
+		}), opts, cases}, cty.StringVal("send")},
+		{"confidence_above_threshold", []cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"class": cty.StringVal("accepted"), "prob": cty.NumberFloatVal(0.9),
+		}), opts, cases}, cty.StringVal("send")},
+		{"bare_string_without_min_prob", []cty.Value{cty.StringVal("accepted"), cty.EmptyObjectVal, cases}, cty.StringVal("send")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ctx.Functions["match_answer"].Call(tc.args)
+			if err != nil || !got.RawEquals(tc.want) {
+				t.Fatalf("match_answer(%v) = %#v, %v; want %#v", tc.args, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLangGatesQCStaticThresholds(t *testing.T) {
+	t.Parallel()
+	runGateCases(t, []gateCase{
+		{name: "pure_numeric_function", src: reflexFunctionsSource(signalA,
+			"  when = prob_above("+judgeAnswer+"prob, max(0.5, 0.7))")},
+		{name: "constant_local", src: "\nlocals { min_confidence = 0.7 }\n" +
+			reflexFunctionsSource(signalA, "  when = prob_above("+judgeAnswer+"prob, local.min_confidence)")},
+		{name: "constant_local_expression", src: "\nlocals {\n  base = 0.7\n  min_confidence = max(0.5, local.base)\n}\n" +
+			reflexFunctionsSource(signalA, "  when = prob_above("+judgeAnswer+"prob, local.min_confidence)")},
+	}, "")
+	runGateCases(t, []gateCase{
+		{name: "runtime_derived_local", src: "\nlocals { min_confidence = " + signalA + ".rev }\n" +
+			reflexFunctionsSource(signalA, "  when = prob_above("+judgeAnswer+"prob, local.min_confidence)")},
+		{name: "out_of_range_constant", src: reflexFunctionsSource(signalA,
+			"  when = prob_above("+judgeAnswer+"prob, 1.2)")},
+		{name: "nonfinite_expression", src: reflexFunctionsSource(signalA,
+			"  when = prob_above("+judgeAnswer+"prob, 0 / 0)")},
+	}, nerv003)
+}
+
+func TestLangGatesQCRound2IndexedMergeProvenance(t *testing.T) {
+	t.Parallel()
+	runGateCase(t, gateCase{
+		name: "indexed_merge_current_key",
+		src: supplierOrderDerivedFunctionsSource + reflexFunctionsSource(
+			"rising(gate.supplier_order.transit_blocked)",
+			"  payload = gate.supplier_order[self.key].evidence_refs"),
+	}, "", "")
+	runGateCase(t, gateCase{
+		name: "indexed_merge_unrelated_key",
+		src: supplierOrderDerivedFunctionsSource + `
+signal "fixture_extra" "feed" {}
+` + reflexFunctionsSource(
+			"rising(gate.supplier_order.transit_blocked)",
+			"  payload = gate.supplier_order[signal.fixture_extra.feed.id].evidence_refs"),
+	}, nerv002, "gate.supplier_order[signal.fixture_extra.feed.id].evidence_refs")
+}
+
+func TestLangGatesQCRound2DirectAnswerProjection(t *testing.T) {
+	t.Parallel()
+	runGateCases(t, []gateCase{
+		{name: "parenthesized_projection", src: reflexFunctionsSource(judgeAnswer+"completed",
+			"  when = prob_above((self.result).prob, 0.7)")},
+		{name: "static_index_projection", src: reflexFunctionsSource(judgeAnswer+"completed",
+			`  when = prob_above(self.result["prob"], 0.7)`)},
+		{name: "static_template_index_projection", src: reflexFunctionsSource(judgeAnswer+"completed",
+			`  when = prob_above(self.result["pr${"ob"}"], 0.7)`)},
+		{name: "parenthesized_ordinary_field", src: reflexFunctionsSource(judgeAnswer+"completed",
+			"  payload = jsonencode((self.result).label)")},
+	}, "")
+	runGateCases(t, []gateCase{
+		{name: "selector_inside_unpack", src: reflexFunctionsSource(signalA,
+			"  when = prob_above(latest_by_revision(self.event.rev, "+judgeAnswer+"prob), 0.5)")},
+		{name: "inline_object_projection", src: reflexFunctionsSource(signalA,
+			"  when = prob_above(({ p = "+judgeAnswer+"prob }).p, 0.5)")},
+	}, nerv003)
+}
+
+func TestLangGatesQCRound2MatchOptsDynamicFields(t *testing.T) {
+	t.Parallel()
+	const localOptions = `
+locals { routing = { min_prob = 0.7, revision = signal.fixture_a.x.rev } }
+`
+	runGateCases(t, []gateCase{
+		{name: "literal_dynamic_revision", src: matchAnswerFunctionsSource("{ min_prob = 0.7, revision = self.event.rev }")},
+		{name: "local_dynamic_revision", src: localOptions + matchAnswerFunctionsSource("local.routing")},
+	}, "")
+	runGateCases(t, []gateCase{
+		{name: "literal_runtime_min_prob", src: matchAnswerFunctionsSource("{ min_prob = self.event.rev }")},
+		{name: "local_runtime_min_prob", src: "\nlocals { routing = { min_prob = signal.fixture_a.x.rev } }\n" +
+			matchAnswerFunctionsSource("local.routing")},
+	}, nerv003)
+}
+
+func TestLangGatesQCRound3ConditionalMatchMinProb(t *testing.T) {
+	t.Parallel()
+	const runtimeOpts = `self.event.ready ? { min_prob = 0.7 } : { min_prob = 0.9 }`
+	runGateCase(t, gateCase{
+		name: "runtime_selected_min_prob",
+		src:  matchAnswerFunctionsSource(runtimeOpts),
+	}, nerv003, runtimeOpts)
+	runGateCases(t, []gateCase{
+		{name: "static_condition_selects_branch", src: matchAnswerFunctionsSource("true ? { min_prob = 0.7 } : { min_prob = 0.9 }")},
+		{name: "fixed_min_prob_dynamic_revision", src: matchAnswerFunctionsSource("{ min_prob = 0.7, revision = self.event.rev }")},
+		{name: "same_threshold_across_runtime_branches", src: matchAnswerFunctionsSource("self.event.ready ? { min_prob = 0.7 } : { min_prob = 0.7 }")},
+		{name: "equivalent_threshold_expressions", src: matchAnswerFunctionsSource("self.event.ready ? { min_prob = max(0.5, 0.7) } : { min_prob = 0.7 }")},
+		{name: "both_branches_omit_min_prob", src: matchAnswerFunctionsSource("self.event.ready ? { revision = self.event.rev } : { revision = self.event.rev }")},
+	}, "")
+	runGateCase(t, gateCase{
+		name: "threshold_presence_differs",
+		src:  matchAnswerFunctionsSource("self.event.ready ? { min_prob = 0.7 } : {}"),
+	}, nerv003, "")
+	localBranches := func(left, right string) string {
+		return "\nlocals {\n  left = " + left + "\n  right = " + right + "\n}\n" +
+			matchAnswerFunctionsSource("self.event.ready ? local.left : local.right")
+	}
+	runGateCase(t, gateCase{
+		name: "local_alias_branches_differ",
+		src:  localBranches("{ min_prob = 0.7 }", "{ min_prob = 0.9 }"),
+	}, nerv003, "self.event.ready ? local.left : local.right")
+	runGateCase(t, gateCase{
+		name: "local_alias_branches_match",
+		src:  localBranches("{ min_prob = 0.7 }", "{ min_prob = 0.7 }"),
+	}, "", "")
 }
