@@ -1,0 +1,6 @@
+version: v2.16.0
+destination: ./.cache/gcl
+name: nerv-golangci-lint
+plugins:
+  - module: github.com/lonegunmanb/tmgocheck
+    version: latest
