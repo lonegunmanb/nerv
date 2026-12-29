@@ -43,7 +43,6 @@ func TestParseDuration(t *testing.T) {
 		t.Run("accept/"+tc.raw, func(t *testing.T) {
 			t.Parallel()
 			got, err := lang.ParseDuration(tc.raw)
-			pendingKernel(t, got, err) // PENDING_IMPL: accepted durations return the exact nanosecond count.
 			if err != nil || got != tc.want {
 				t.Fatalf("ParseDuration(%q) = (%d ns, %v); want (%d ns, nil)", tc.raw, got, err, tc.want)
 			}
@@ -59,18 +58,11 @@ func TestParseDuration(t *testing.T) {
 		t.Run(fmt.Sprintf("reject/%q", raw), func(t *testing.T) {
 			t.Parallel()
 			got, err := lang.ParseDuration(raw)
-			pendingKernel(t, got, err) // PENDING_IMPL: invalid grammar and overflow both return an error.
 			if err == nil {
 				t.Fatalf("ParseDuration(%q) accepted as %v", raw, got)
 			}
 		})
 	}
-}
-
-func pendingKernel(t *testing.T, stubOutput ...any) {
-	t.Helper()
-	t.Log("stub output:", stubOutput)
-	t.Skip("pending implementation in next worker")
 }
 
 const kernelFilename = "kernel.nerv.hcl"
@@ -111,7 +103,6 @@ func TestDecodeKernelBlocks_ArchitectureExamples(t *testing.T) {
 				}
 			}
 			got, diags := lang.DecodeKernelBlocks(blocks)
-			pendingKernel(t, got, diags) // PENDING_IMPL: all architecture kernel blocks decode with their typed fields and original expressions.
 			requireKernelClean(t, diags)
 			tc.check(t, tc.src, got)
 		})
@@ -534,6 +525,8 @@ func TestKernelBlocks_Adversarial(t *testing.T) {
 	t.Parallel()
 	t.Run("shared names", adversarialKernelSharedNames)
 	t.Run("duplicate addresses", adversarialKernelDuplicateAddresses)
+	t.Run("duplicate address with invalid body", adversarialKernelDuplicateInvalidBody)
+	t.Run("grouped static literals", adversarialKernelGroupedLiterals)
 	t.Run("gate rejections", adversarialGateRejections)
 	t.Run("timeout rejections", adversarialTimeoutRejections)
 	t.Run("neuron rejections", adversarialNeuronRejections)
@@ -664,14 +657,12 @@ func runKernelRejections(t *testing.T, base string, rows []kernelRejection) {
 			src := strings.Replace(base, row.before, row.after, 1)
 			blocks := loadKernelHCL(t, src, 1)
 			_, diags := lang.DecodeKernelBlocks(blocks)
-			pendingKernel(t, diags) // PENDING_IMPL: an error identifies the specific violated rule.
 			requireKernelError(t, diags, row.token)
 		})
 	}
 }
 
-func requireKernelError(t *testing.T, diags hcl.Diagnostics, terms string) {
-	t.Helper()
+func findKernelError(diags hcl.Diagnostics, terms string) *hcl.Diagnostic {
 	for _, d := range diags {
 		if d.Severity != hcl.DiagError {
 			continue
@@ -680,10 +671,45 @@ func requireKernelError(t *testing.T, diags hcl.Diagnostics, terms string) {
 			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.'
 		})
 		if kernelDiagnosticMatches(words, terms) {
-			return
+			return d
 		}
 	}
+	return nil
+}
+
+func requireKernelError(t *testing.T, diags hcl.Diagnostics, terms string) {
+	t.Helper()
+	if findKernelError(diags, terms) != nil {
+		return
+	}
 	t.Fatalf("want an error mentioning %q; got %q", terms, kernelDiagnosticSequence(diags))
+}
+
+func requireKernelErrorInBlock(t *testing.T, diags hcl.Diagnostics, terms string, block *golden.HclBlock) {
+	t.Helper()
+	d := findKernelError(diags, terms)
+	if d == nil {
+		t.Fatalf("want an error mentioning %q; got %q", terms, kernelDiagnosticSequence(diags))
+	}
+	if d.Subject == nil {
+		t.Fatalf("diagnostic %q has no subject", terms)
+	}
+	start := block.TypeRange.Start.Byte
+	end := block.CloseBraceRange.End.Byte
+	if d.Subject.Start.Byte < start || d.Subject.Start.Byte >= end {
+		t.Fatalf("diagnostic %q subject = %v; want within block [%d,%d)", terms, d.Subject, start, end)
+	}
+}
+
+func requireKernelErrorAtBlockStart(t *testing.T, diags hcl.Diagnostics, terms string, block *golden.HclBlock) {
+	t.Helper()
+	d := findKernelError(diags, terms)
+	if d == nil {
+		t.Fatalf("want an error mentioning %q; got %q", terms, kernelDiagnosticSequence(diags))
+	}
+	if d.Subject == nil || d.Subject.Start.Byte != block.TypeRange.Start.Byte {
+		t.Fatalf("diagnostic %q subject = %v; want block start %v", terms, d.Subject, block.TypeRange.Start)
+	}
 }
 
 // Terms separated by & must occur in the same error; | permits alternate wording.
@@ -713,7 +739,6 @@ func adversarialKernelDuplicateAddresses(t *testing.T) {
 				t.Fatal("duplicate addresses did not reach the decoder")
 			}
 			_, diags := lang.DecodeKernelBlocks(blocks)
-			pendingKernel(t, diags) // PENDING_IMPL: duplicate addresses are diagnosed within each kind.
 			requireKernelError(t, diags, tc.kind+".dup")
 		})
 	}
@@ -729,7 +754,6 @@ func adversarialKernelSharedNames(t *testing.T) {
 		}
 	}
 	got, diags := lang.DecodeKernelBlocks(blocks)
-	pendingKernel(t, got, diags) // PENDING_IMPL: identical raw names in disjoint namespaces decode independently.
 	requireKernelClean(t, diags)
 	requireKernelCounts(t, got, 1, 1, 1)
 	requireGateIdentity(t, src, got.Gates[0], "dup", lang.KeyTypeString, "entry")
@@ -774,7 +798,6 @@ func adversarialKernelDiagnosticOrder(t *testing.T) {
 				}
 			}
 			_, first := lang.DecodeKernelBlocks(blocks)
-			pendingKernel(t, first) // PENDING_IMPL: sorted errors are complete and stable over repeat decodes.
 			requireKernelErrorOrder(t, first, tc.keys)
 			want := kernelDiagnosticSequence(first)
 			for run := range 40 {
@@ -821,7 +844,6 @@ func adversarialKernelReload(t *testing.T) {
 	_, badDiags := lang.DecodeKernelBlocks(badBlocks)
 	goodBlocks := loadKernelHCL(t, valid, 2)
 	got, goodDiags := lang.DecodeKernelBlocks(goodBlocks)
-	pendingKernel(t, badDiags, got, goodDiags) // PENDING_IMPL: a failed decode leaves no address or field state in subsequent decodes.
 	requireKernelError(t, badDiags, "after")
 	requireKernelClean(t, goodDiags)
 	requireKernelCounts(t, got, 1, 1, 0)
@@ -902,7 +924,6 @@ func adversarialKernelGoldenMeta(t *testing.T) {
 	got, diags := lang.DecodeKernelBlocks(blocks)
 	requireKernelSiblingHeaders(t, blocks)
 	repeated, repeatedDiags := lang.DecodeKernelBlocks(blocks)
-	pendingKernel(t, got, diags, repeated, repeatedDiags) // PENDING_IMPL: metadata is accepted and stays out of payloads across sibling decodes.
 	checkKernelMetaDecode(t, got, diags)
 	checkKernelMetaDecode(t, repeated, repeatedDiags)
 }
@@ -955,4 +976,115 @@ func checkKernelMetaDecode(t *testing.T, got lang.KernelBlocks, diags hcl.Diagno
 	requireKernelExpr(t, kernelMetaFixture, n.Inputs[1].ScoreExpr, "-1")
 	requireKernelAttrs(t, n.Emits[0].Attrs, "résumé")
 	requireKernelExpr(t, kernelMetaFixture, n.Emits[0].Attrs["résumé"], "self.event.title")
+}
+
+func adversarialKernelDuplicateInvalidBody(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kind, base, validAttr, invalidAttr, field string
+	}{
+		{"gate", basicGateHCL, "key_by = string", "key_by = bool", "key_by"},
+		{"timeout", basicTimeoutHCL, `after = "1d"`, `after = "0s"`, "after"},
+		{"neuron", basicNeuronHCL, "threshold = 1.25", "threshold = 0", "threshold"},
+	} {
+		for _, order := range []struct {
+			name         string
+			invalidFirst bool
+		}{
+			{"valid-first", false},
+			{"invalid-first", true},
+		} {
+			t.Run(tc.kind+"/"+order.name, func(t *testing.T) {
+				t.Parallel()
+				invalid := strings.Replace(tc.base, tc.validAttr, tc.invalidAttr, 1)
+				if invalid == tc.base {
+					t.Fatalf("fixture edit %q -> %q did not change source", tc.validAttr, tc.invalidAttr)
+				}
+				src := tc.base + invalid
+				invalidBlockIndex := 1
+				if order.invalidFirst {
+					src = invalid + tc.base
+					invalidBlockIndex = 0
+				}
+				blocks := loadKernelHCL(t, src, 2)
+				if blocks[0].Type != tc.kind || blocks[1].Type != tc.kind {
+					t.Fatalf("loaded block types = %q, %q; want both %q", blocks[0].Type, blocks[1].Type, tc.kind)
+				}
+				got, diags := lang.DecodeKernelBlocks(blocks)
+				requireKernelErrorInBlock(t, diags, tc.field, blocks[invalidBlockIndex])
+				requireKernelErrorAtBlockStart(t, diags, tc.kind+".dup", blocks[1])
+				if order.invalidFirst {
+					requireKernelCounts(t, got, 0, 0, 0)
+					return
+				}
+				switch tc.kind {
+				case "gate":
+					requireKernelCounts(t, got, 1, 0, 0)
+				case "timeout":
+					requireKernelCounts(t, got, 0, 1, 0)
+				case "neuron":
+					requireKernelCounts(t, got, 0, 0, 1)
+				}
+			})
+		}
+	}
+}
+
+func adversarialKernelGroupedLiterals(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, base, before, after string
+		want                      time.Duration
+		get                       func(lang.KernelBlocks) time.Duration
+	}{
+		{"after", basicTimeoutHCL, `after = "1d"`, `after = ("1d")`, 24 * time.Hour,
+			func(got lang.KernelBlocks) time.Duration { return got.Timeouts[0].After }},
+		{"repeat_every", basicTimeoutHCL, `repeat_every = "2h"`, `repeat_every = ("2h")`, 2 * time.Hour,
+			func(got lang.KernelBlocks) time.Duration { return got.Timeouts[0].RepeatEvery }},
+		{"idle_for", basicGateHCL, `idle_for = "1d"`, `idle_for = ("1d")`, 24 * time.Hour,
+			func(got lang.KernelBlocks) time.Duration { return got.Gates[0].GC.IdleFor }},
+		{"decay", basicNeuronHCL, `decay = "1h"`, `decay = ("1h")`, time.Hour,
+			func(got lang.KernelBlocks) time.Duration { return got.Neurons[0].Decay }},
+		{"cooldown object", basicNeuronHCL, `{ mute_for = "2h" }`, `({ mute_for = "2h" })`, 2 * time.Hour,
+			func(got lang.KernelBlocks) time.Duration { return got.Neurons[0].Cooldown }},
+		{"mute_for", basicNeuronHCL, `{ mute_for = "2h" }`, `{ mute_for = (("2h")) }`, 2 * time.Hour,
+			func(got lang.KernelBlocks) time.Duration { return got.Neurons[0].Cooldown }},
+	} {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if strings.Count(tc.base, tc.before) != 1 {
+				t.Fatalf("fixture %q occurs %d times; want 1", tc.before, strings.Count(tc.base, tc.before))
+			}
+			src := strings.Replace(tc.base, tc.before, tc.after, 1)
+			got, diags := lang.DecodeKernelBlocks(loadKernelHCL(t, src, 1))
+			requireKernelClean(t, diags)
+			if d := tc.get(got); d != tc.want {
+				t.Fatalf("%s = %v; want %v", tc.name, d, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, base, before, after, token string
+	}{
+		{"timeout after variable", basicTimeoutHCL, `after = "1d"`, `after = (var.interval)`, "after"},
+		{"timeout after non-string", basicTimeoutHCL, `after = "1d"`, `after = (1)`, "after"},
+		{"timeout repeat variable", basicTimeoutHCL, `repeat_every = "2h"`, `repeat_every = (var.interval)`, "repeat_every"},
+		{"gate idle_for variable", basicGateHCL, `idle_for = "1d"`, `idle_for = (var.retention)`, "idle_for"},
+		{"neuron decay variable", basicNeuronHCL, `decay = "1h"`, `decay = (var.decay)`, "decay"},
+		{"neuron cooldown variable", basicNeuronHCL, `{ mute_for = "2h" }`, `(var.cooldown)`, "cooldown"},
+		{"neuron cooldown conditional", basicNeuronHCL, `{ mute_for = "2h" }`, `(true ? { mute_for = "2h" } : { mute_for = "1h" })`, "cooldown"},
+		{"neuron mute_for variable", basicNeuronHCL, `{ mute_for = "2h" }`, `{ mute_for = (var.interval) }`, "mute_for"},
+		{"neuron mute_for non-string", basicNeuronHCL, `{ mute_for = "2h" }`, `{ mute_for = (2) }`, "mute_for"},
+	} {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if strings.Count(tc.base, tc.before) != 1 {
+				t.Fatalf("fixture %q occurs %d times; want 1", tc.before, strings.Count(tc.base, tc.before))
+			}
+			src := strings.Replace(tc.base, tc.before, tc.after, 1)
+			_, diags := lang.DecodeKernelBlocks(loadKernelHCL(t, src, 1))
+			requireKernelError(t, diags, tc.token)
+		})
+	}
 }
