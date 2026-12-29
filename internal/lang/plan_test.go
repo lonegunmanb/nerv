@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/zclconf/go-cty/cty"
@@ -36,17 +38,8 @@ func TestPlan_Adversarial(t *testing.T) {
 	t.Run("invalid archives", testPlanInvalidArchives)
 }
 
-func skipPendingPlan(t *testing.T, err error) {
-	t.Helper()
-	if err != nil && err.Error() == "lang: plan implementation pending" {
-		// PENDING_IMPL: enable these assertions when the Slice 015 entry point is implemented.
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func requireCompiledPlan(t *testing.T, plan *lang.CompiledPlan, diags hcl.Diagnostics, err error) {
 	t.Helper()
-	skipPendingPlan(t, err)
 	requireLoaded(t, diags, err)
 	if plan == nil || plan.FormatVersion != lang.PlanFormatVersion || plan.PlanRevision == "" {
 		t.Fatalf("expected a versioned, revisioned plan, got %#v", plan)
@@ -201,7 +194,6 @@ locals {
 				t.Fatalf("expected the existing symbol resolver to detect the cycle, got %v", baseline)
 			}
 			plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
-			skipPendingPlan(t, err)
 			if err != nil || plan != nil || !diags.HasErrors() || !strings.Contains(strings.ToLower(lang.FormatDiagnostics(diags)), "cycl") {
 				t.Fatalf("expected cycle diagnostics and no plan, got plan=%v, diagnostics=%v, err=%v", plan, diags, err)
 			}
@@ -214,7 +206,6 @@ locals {
 		_, diags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
 		requireDiagnosticsGate(t, diags, "[NERV006]", false)
 		plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
-		skipPendingPlan(t, err)
 		if plan != nil || err != nil {
 			t.Fatalf("compile must report the static gate with no plan or Go error, got plan=%v, err=%v", plan, err)
 		}
@@ -276,7 +267,6 @@ func TestPlan_Revision(t *testing.T) {
 	t.Run("nil plan", func(t *testing.T) {
 		t.Parallel()
 		revision, err := lang.ComputePlanRevision(nil)
-		skipPendingPlan(t, err)
 		if err == nil || revision != "" {
 			t.Fatalf("nil plan: revision=%q, err=%v", revision, err)
 		}
@@ -290,8 +280,6 @@ func TestPlan_Revision(t *testing.T) {
 		before := planJSON(t, &plan)
 		got, err := lang.ComputePlanRevision(&plan)
 		gotNil, nilErr := lang.ComputePlanRevision(&nilTasks)
-		skipPendingPlan(t, err)
-		skipPendingPlan(t, nilErr)
 		if err != nil || got != want || nilErr != nil || gotNil != wantNil || gotNil == got {
 			t.Fatalf("empty tasks: (%q, %v), want %q; nil tasks: (%q, %v), want %q", got, err, want, gotNil, nilErr, wantNil)
 		}
@@ -328,7 +316,6 @@ func testPlanRoundTrip(t *testing.T) {
 		t.Fatalf("empty tasks encoded as %q, want []", fields["tasks"])
 	}
 	loaded, err := lang.LoadPlan(path)
-	skipPendingPlan(t, err)
 	if err != nil || !reflect.DeepEqual(loaded, &plan) {
 		t.Fatalf("round trip got %+v, err=%v; want %+v", loaded, err, &plan)
 	}
@@ -342,7 +329,6 @@ func testPlanInvalidArchives(t *testing.T) {
 		t.Parallel()
 		file := writeSource(t, t.TempDir(), "valid.nervplan", valid)
 		got, err := lang.LoadPlan(file.Path)
-		skipPendingPlan(t, err)
 		if err != nil || !reflect.DeepEqual(got, &fixture) {
 			t.Fatalf("valid compact archive: plan=%+v, err=%v; want %+v", got, err, &fixture)
 		}
@@ -367,7 +353,6 @@ func testPlanInvalidArchives(t *testing.T) {
 			}
 			file := writeSource(t, t.TempDir(), "invalid.nervplan", tc.raw)
 			got, err := lang.LoadPlan(file.Path)
-			skipPendingPlan(t, err)
 			if got != nil || err == nil || (tc.corrupted && !errors.Is(err, lang.ErrPlanCorrupted)) {
 				t.Fatalf("invalid archive accepted or misclassified: plan=%+v, err=%v", got, err)
 			}
@@ -391,7 +376,6 @@ func testPlanWriteFailures(t *testing.T) {
 				dir := filepath.Join(root, "must stay absent")
 				requirePlanAbsent(t, dir)
 				err := lang.WritePlan(filepath.Join(dir, "fixture.nervplan"), tc.plan)
-				skipPendingPlan(t, err)
 				if err == nil || (tc.plan == &dirty && !errors.Is(err, lang.ErrPlanCorrupted)) {
 					t.Fatalf("expected input rejection, got %v", err)
 				}
@@ -406,7 +390,6 @@ func testPlanWriteFailures(t *testing.T) {
 		parent := writeSource(t, root, "blocked", "existing contents")
 		plan, _ := planArchiveFixture(t, planCanonicalFixture)
 		err := lang.WritePlan(filepath.Join(parent.Path, "fixture.nervplan"), &plan)
-		skipPendingPlan(t, err)
 		if err == nil || errors.Is(err, lang.ErrPlanCorrupted) {
 			t.Fatalf("expected filesystem error, got %v", err)
 		}
@@ -425,7 +408,6 @@ func testPlanWriteFailures(t *testing.T) {
 		marker := writeSource(t, path, "keep", "existing destination")
 		plan, _ := planArchiveFixture(t, planCanonicalFixture)
 		err := lang.WritePlan(path, &plan)
-		skipPendingPlan(t, err)
 		if err == nil || errors.Is(err, lang.ErrPlanCorrupted) {
 			t.Fatalf("expected destination error, got %v", err)
 		}
@@ -440,7 +422,6 @@ func testPlanWriteFailures(t *testing.T) {
 func requirePlanWrite(t *testing.T, path string, plan *lang.CompiledPlan) {
 	t.Helper()
 	err := lang.WritePlan(path, plan)
-	skipPendingPlan(t, err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +471,6 @@ reflex "fixture_act" "b" {
 	_, diags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
 	requireKernelClean(t, diags)
 	plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
-	skipPendingPlan(t, err)
 	text := strings.ToLower(lang.FormatDiagnostics(diags))
 	if err != nil || plan != nil || !diags.HasErrors() || !strings.Contains(text, "cycl") ||
 		!strings.Contains(text, "reflex.fixture_act.a") || !strings.Contains(text, "reflex.fixture_act.b") {
@@ -524,4 +504,259 @@ func TestPlan_CollectionFieldsAreNotOmitted(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPlan_GoldenMetadata(t *testing.T) {
+	t.Parallel()
+	reg := diagnosticsRegistry(t)
+	t.Run("explicit dependency", func(t *testing.T) {
+		t.Parallel()
+		loaded := loadDiagnosticsHCL(t, diagnosticsEvent+`
+signal "fixture_event" "downstream" {
+  label = "child"
+  depends_on = [signal.fixture_event.incoming]
+}
+`)
+		_, diags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
+		requireKernelClean(t, diags)
+		plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
+		requireCompiledPlan(t, plan, diags, err)
+		requirePlanEdge(t, plan, lang.PlanEdge{From: "signal.fixture_event.incoming", To: "signal.fixture_event.downstream", Kind: "state"})
+	})
+	t.Run("failed precondition", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Replace(diagnosticsChain, `reflex "sofa_new_run" "start_slice_208" {`, `reflex "sofa_new_run" "start_slice_208" {
+  precondition {
+    condition = false
+    error_message = "deployment has not been approved"
+  }`, 1)
+		loaded := loadDiagnosticsHCL(t, src)
+		_, baseline := lang.ValidateModule(loaded, reg, lang.ValidateOptions{})
+		requireKernelClean(t, baseline)
+		plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
+		if plan != nil && len(plan.Reflexes) != 0 {
+			t.Fatalf("disabled reflex present in executable plan: %+v", plan.Reflexes[0])
+		}
+		if plan == nil && !diags.HasErrors() && err == nil {
+			t.Fatal("missing diagnostic for rejected compilation")
+		}
+	})
+	t.Run("satisfied precondition", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Replace(diagnosticsChain, `reflex "sofa_new_run" "start_slice_208" {`, `reflex "sofa_new_run" "start_slice_208" {
+  precondition {
+    condition = true
+    error_message = "must be ready"
+  }`, 1)
+		loaded := loadDiagnosticsHCL(t, src)
+		plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
+		requireCompiledPlan(t, plan, diags, err)
+		if len(plan.Reflexes) != 1 {
+			t.Fatalf("satisfied precondition dropped reflex: %+v", plan.Reflexes)
+		}
+	})
+	t.Run("dynamic precondition is rejected", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Replace(diagnosticsChain, `reflex "sofa_new_run" "start_slice_208" {`, `reflex "sofa_new_run" "start_slice_208" {
+  precondition {
+    condition = self.event.status == "SUCCEEDED"
+    error_message = "must be ready"
+  }`, 1)
+		loaded := loadDiagnosticsHCL(t, src)
+		plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
+		if plan != nil || !diags.HasErrors() || err != nil {
+			t.Fatalf("unrepresentable precondition must be rejected, got plan=%v, diags=%v, err=%v", plan, diags, err)
+		}
+	})
+}
+
+func TestPlan_AbsoluteCriteriaPath(t *testing.T) {
+	t.Parallel()
+	reg := diagnosticsRegistry(t)
+	opts := lang.ValidateOptions{NibEnabled: true}
+	t.Run("absolute path rejected", func(t *testing.T) {
+		t.Parallel()
+		src := diagnosticsEvent + diagnosticsLockedProvider + strings.Replace(diagnosticsJudge, "./skills/criteria/SKILL.md", "/opt/nerv/skills/criteria/SKILL.md", 1)
+		loaded := loadDiagnosticsHCL(t, src)
+		_, diags := lang.ValidateModule(loaded, reg, opts)
+		requireKernelClean(t, diags)
+		plan, diags, err := lang.CompileModule(loaded, reg, opts)
+		if plan != nil {
+			path := filepath.Join(t.TempDir(), "absolute.nervplan")
+			requirePlanWrite(t, path, plan)
+			if bytes.Contains(readPlanBytes(t, path), []byte("/opt/nerv/skills/criteria/SKILL.md")) {
+				t.Fatal("serialized host absolute path in judge criteria")
+			}
+		}
+		if plan == nil && !diags.HasErrors() && err == nil {
+			t.Fatal("absolute criteria path must produce a compile diagnostic")
+		}
+	})
+	t.Run("relative path survives round trip", func(t *testing.T) {
+		t.Parallel()
+		src := diagnosticsEvent + diagnosticsLockedProvider + diagnosticsJudge
+		loaded := loadDiagnosticsHCL(t, src)
+		plan, diags, err := lang.CompileModule(loaded, reg, opts)
+		requireCompiledPlan(t, plan, diags, err)
+		path := filepath.Join(t.TempDir(), "relative.nervplan")
+		requirePlanWrite(t, path, plan)
+		loadedPlan, err := lang.LoadPlan(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loadedPlan.Judges) != 1 || !strings.Contains(loadedPlan.Judges[0].Attrs["criteria"], "./skills/criteria/SKILL.md") {
+			t.Fatalf("relative criteria reference lost: %+v", loadedPlan.Judges)
+		}
+	})
+}
+
+func TestPlan_HeredocNormalization(t *testing.T) {
+	t.Parallel()
+	reg := diagnosticsRegistry(t)
+	var archives [2][]byte
+	for i, name := range []string{"lf", "crlf"} {
+		dir := filepath.Join(t.TempDir(), name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		src := `signal "fixture_event" "incoming" {
+  label = <<-EOT
+    line 1
+    line 2
+  EOT
+}
+`
+		if i == 1 {
+			src = strings.ReplaceAll(src, "\n", "\r\n")
+		}
+		writeSource(t, dir, "heredoc.nerv.hcl", src)
+		loaded, diags, err := lang.LoadDirectory(t.Context(), dir)
+		requireLoaded(t, diags, err)
+		plan, diags, err := lang.CompileModule(loaded, reg, lang.ValidateOptions{})
+		requireCompiledPlan(t, plan, diags, err)
+		path := filepath.Join(dir, "heredoc.nervplan")
+		requirePlanWrite(t, path, plan)
+		archives[i] = readPlanBytes(t, path)
+		archived, err := lang.LoadPlan(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := archived.Signals[0].Attrs["label"]
+		expr, parseDiags := hclsyntax.ParseExpression([]byte(text), "archived.hcl", hcl.InitialPos)
+		if parseDiags.HasErrors() {
+			t.Fatalf("archived expression %q cannot be parsed: %v", text, parseDiags)
+		}
+		value, evalDiags := expr.Value(nil)
+		if evalDiags.HasErrors() || value.AsString() != "line 1\nline 2\n" {
+			t.Fatalf("archived expression %q changed value: %v, %v", text, value, evalDiags)
+		}
+	}
+	if !bytes.Equal(archives[0], archives[1]) {
+		t.Fatalf("LF and CRLF archives differ:\nLF: %s\nCRLF: %s", archives[0], archives[1])
+	}
+}
+
+func TestPlan_ArchiveDestinationSymlink(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink traversal semantics differ on Windows")
+	}
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	if err := os.MkdirAll(filepath.Join(data, "current"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(filepath.Join(data, "current"), alias); err != nil {
+		t.Fatal(err)
+	}
+	wanted := filepath.Join(data, "output", "build.nervplan")
+	given := alias + "/../output/build.nervplan"
+	plan, _ := planArchiveFixture(t, planCanonicalFixture)
+	if err := lang.WritePlan(given, &plan); err != nil {
+		t.Fatalf("cannot write archive at caller's resolved destination: %v", err)
+	}
+	if _, err := lang.LoadPlan(wanted); err != nil {
+		t.Fatalf("resolved archive missing: %v", err)
+	}
+	requirePlanAbsent(t, filepath.Join(root, "output"))
+}
+
+func TestPlan_WindowsReplacementPreservesArchive(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows file-sharing semantics")
+	}
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "current.nervplan")
+	old, _ := planArchiveFixture(t, planCanonicalFixture)
+	requirePlanWrite(t, dst, &old)
+	before := readPlanBytes(t, dst)
+
+	replacement := old
+	replacement.Locals = map[string]string{"large": strings.Repeat("x", 4<<20)}
+	revision, err := lang.ComputePlanRevision(&replacement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement.PlanRevision = revision
+
+	stop := make(chan struct{})
+	opened := make(chan *os.File, 1)
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		for {
+			matches, _ := filepath.Glob(filepath.Join(dir, ".nervplan-*.tmp"))
+			for _, match := range matches {
+				file, openErr := os.Open(match)
+				if openErr == nil {
+					select {
+					case opened <- file:
+					default:
+						_ = file.Close()
+					}
+					return
+				}
+			}
+			select {
+			case <-stop:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+
+	writeErr := lang.WritePlan(dst, &replacement)
+	close(stop)
+	<-watcherDone
+
+	var held *os.File
+	select {
+	case held = <-opened:
+	default:
+		t.Fatal("watcher did not observe the staged temporary archive")
+	}
+	_ = held.Close()
+	for _, match := range mustGlob(t, filepath.Join(dir, ".nervplan-*.tmp")) {
+		_ = os.Remove(match)
+	}
+	if writeErr == nil {
+		t.Fatal("replacement succeeded while the staged file denied delete sharing")
+	}
+	after, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("failed replacement lost or changed the prior archive: %v", err)
+	}
+	requireNoPlanTemps(t, dir)
+}
+
+func mustGlob(t *testing.T, pattern string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
 }
