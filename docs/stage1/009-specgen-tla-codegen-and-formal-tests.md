@@ -58,7 +58,7 @@
     - `StmtMapDel` → 护卫 `k \in KeyDom` + `m' = [m EXCEPT ![k] = SentinelVal]`；
     - `StmtDomainEvalSwitch` → 翻译为所有 `Cases` 的非确定性析取（`\/`）分支；
     - `StmtEmit` → 护卫 `Len(outbox) < MaxOutboxLen`，追加消息到 `outbox'` 并将 `"<ackName>"` 并入 `reminders'`；
-    - `CutWakeSelf` → 目标动作名并入 `sf_wake'`；`CutScheduleReminder`/`CutCancelReminder` → 更新 `reminders'`；
+    - `CutWakeSelf` → 目标动作名并入 `sf_wake'`；`CutScheduleReminder`/`CutCancelReminder` → 更新 `reminders'`（紧随非 `EffectsCall` 切分点之后的纯 `StmtReturn` 尾 Stage 不生成冗余无护卫 `Next` 动作）；
     - `CutEffectsCall` → Stage `i` 置 `inflight' = "<Action>_S<i>"` 及对应 `pin_*'`，Stage `i+1` 护卫 `inflight = "<Action>_S<i>"` 并在完成后清 `inflight' = "NONE"` 与 `pin_*'`；
   - 内置环境动作（**不在 `Next` 中添加无条件 `Stutter`**）：
     - `DeliverOutboxHead`：护卫 `Len(outbox) > 0`，`outbox' = Tail(outbox)`，当 `Len(Tail(outbox)) = 0` 时从 `reminders'` 移除 `"<ackName>"`；

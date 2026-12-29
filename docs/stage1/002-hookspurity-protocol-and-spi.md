@@ -117,7 +117,7 @@
     - `Validate() error`：4 个字符串字段经 `strings.TrimSpace` 后均非空且 `AuthzEpoch > 0`。
 - **`envelope.go`**：
   - 哨兵错误：`ErrPoisonPill = errors.New("protocol: poison pill")`、`ErrStaleEpoch = errors.New("protocol: stale epoch")`；
-  - `type HandoffBoundary string`，常量：`BoundaryGateToReflex HandoffBoundary = "gate_to_reflex"`、`BoundaryTimeoutToReflex HandoffBoundary = "timeout_to_reflex"`、`BoundaryActorToSelf HandoffBoundary = "actor_to_self"`；
+  - `type HandoffBoundary string`，常量：`BoundaryGateToReflex HandoffBoundary = "gate_to_reflex"`、`BoundaryTimeoutToReflex HandoffBoundary = "timeout_to_reflex"`、`BoundaryReflexToDownstream HandoffBoundary = "reflex_to_downstream"`、`BoundaryActorToSelf HandoffBoundary = "actor_to_self"`；
   - `OutboxEnvelope`：`{Seq uint64, Boundary HandoffBoundary, SourceActorType string, SourceActorID string, TargetActorType string, TargetActorID string, TargetMethod string, OperationID string, AuthzEpoch uint64, Payload []byte}`（含 `Validate() error`，校验 5 个 actor/method 字符串与 `OperationID` 非空白、`Boundary` 合法、`Seq > 0`、`AuthzEpoch > 0`）；
   - `WakeEnvelope`：`{TargetActorType string, TargetActorID string, TargetMethod string, Reason string, AuthzEpoch uint64}`（含 `Validate() error`，校验 `TargetActorType`/`TargetActorID`/`TargetMethod` 非空白且 `AuthzEpoch > 0`）；
   - `type Publisher interface { PublishOutbox(ctx context.Context, env OutboxEnvelope) error; PublishWake(ctx context.Context, env WakeEnvelope) error }`。

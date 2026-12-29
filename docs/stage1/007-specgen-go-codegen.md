@@ -50,7 +50,7 @@
     2. 执行 `Stage.Stmts`：
        - `StmtRequire` / `StmtBranchRequire`：条件为假时释放 `turnSem` 并直接返回 `actorrt.ErrPreconditionFailed`（不写盘、不发 Outbox）；
        - `StmtSetAdd`/`StmtSetDel`/`StmtMapSet`/`StmtMapDel`：生成对 `actorrt.SetAdd`/`SetDel`/`MapSet`/`MapDel` 的不可变赋值；
-       - `StmtDomainEvalSwitch`：按 `HasResp` 与 `HasError` 精确匹配 `a.dom.<DomainMethod>(...)` 返回值签名（`TOut` / `(TOut, error)` / `(TOut, TResp)` / `(TOut, TResp, error)`），当 `HasResp == true` 时将返回值捕获到局部变量 `domResp` 供 `ExprDomainResp` 返回；
+       - `StmtDomainEvalSwitch`：按 `HasResp` 与 `HasError` 精确匹配 `a.dom.<DomainMethod>(...)` 返回值签名（`TOut` / `(TOut, error)` / `(TOut, TResp)` / `(TOut, TResp, error)`），当 `HasResp == true` 时将 `var domResp <RespType>` 提升至方法顶层作用域（跨 Stage 可见），若末段 Stage 仅含 `StmtReturn(ExprDomainResp)` 则直接返回 `domResp, nil` 跳过多余的 `turnSem`/`Load`；
        - `StmtEmit`：序列化 `KV` map（按排序键构造 JSON），构造合法 `protocol.OutboxEnvelope`：
          - `Boundary: protocol.HandoffBoundary(<Boundary>)`
          - `SourceActorType: ir.ActorType`、`SourceActorID: a.actorID`
