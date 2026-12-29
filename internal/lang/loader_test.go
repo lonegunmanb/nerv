@@ -23,17 +23,6 @@ import (
 	"github.com/zclconf/go-cty/cty/function"
 )
 
-// Keep pending assertions visible to static analysis until the next worker removes
-// the skip calls. A direct unconditional t.Skip makes the assertions unreachable.
-var pendingSlice010 = true
-
-func skipPending(t *testing.T) {
-	t.Helper()
-	if pendingSlice010 {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func TestLoadDirectory_OrderAndFileSelection(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -48,8 +37,6 @@ func TestLoadDirectory_OrderAndFileSelection(t *testing.T) {
 	writeSource(t, nested, "inner.nerv.hcl", "not valid HCL")
 
 	got, diags, err := lang.LoadDirectory(t.Context(), dir+string(filepath.Separator)+".")
-	// PENDING_IMPL: only direct regular sources load, in lexical order with their bytes and blocks.
-	skipPending(t)
 	requireLoaded(t, diags, err)
 	if got.BaseDir != dir || !reflect.DeepEqual(got.Files, []lang.SourceFile{first, last}) {
 		t.Fatalf("base = %q, files = %#v; want %q with %q followed by %q", got.BaseDir, got.Files, dir, first.Path, last.Path)
@@ -84,20 +71,67 @@ func TestLoadDirectory_EmptyAndCancelled(t *testing.T) {
 			case "directory symlink":
 				target := t.TempDir()
 				writeSource(t, target, "ignored.nerv.hcl", "nerv {}")
-				if err := os.Symlink(target, filepath.Join(dir, "directory.nerv.hcl")); err != nil {
-					t.Skipf("cannot create fixture symlink: %v", err)
+				linkPath := filepath.Join(dir, "directory.nerv.hcl")
+				if err := os.Symlink(target, linkPath); err != nil {
+					if mkdirErr := os.Mkdir(linkPath, 0o700); mkdirErr != nil {
+						t.Fatalf("cannot create directory fixture: symlink = %v; mkdir = %v", err, mkdirErr)
+					}
 				}
 			case "cancelled before stat":
 				dir = filepath.Join(dir, "missing")
 				cancel()
 			}
 			_, diags, err := lang.LoadDirectory(ctx, dir)
-			// PENDING_IMPL: classify cancellation and empty directory outcomes without parse diagnostics.
-			skipPending(t)
 			if !errors.Is(err, tc.want) || len(diags) != 0 {
 				t.Fatalf("error = %v, diagnostics = %v; want %v only", err, diags, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadDirectory_DanglingConfigSymlink(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	linkPath := filepath.Join(dir, "a.nerv.hcl")
+	if err := os.Symlink("missing-target.nerv.hcl", linkPath); err != nil {
+		if mkdirErr := os.Mkdir(linkPath, 0o700); mkdirErr != nil {
+			t.Fatalf("cannot create dangling config fixture: symlink = %v; mkdir = %v", err, mkdirErr)
+		}
+	}
+	got, diags, err := lang.LoadDirectory(t.Context(), dir)
+	if !errors.Is(err, lang.ErrNoConfigFiles) || len(diags) != 0 {
+		t.Fatalf("dangling link only: error = %v, diagnostics = %v; want ErrNoConfigFiles", err, diags)
+	}
+	if got.BaseDir != dir || len(got.Files) != 0 || len(got.Blocks) != 0 {
+		t.Fatalf("dangling link only returned %#v", got)
+	}
+
+	valid := writeSource(t, dir, "b.nerv.hcl", "nerv {}\n")
+	got, diags, err = lang.LoadDirectory(t.Context(), dir)
+	requireLoaded(t, diags, err)
+	if !reflect.DeepEqual(got.Files, []lang.SourceFile{valid}) || len(got.Blocks) != 1 {
+		t.Fatalf("valid source beside dangling link: files = %#v, blocks = %d", got.Files, len(got.Blocks))
+	}
+	requireBlock(t, got.Blocks, 0, "nerv")
+}
+
+func TestLoadDirectory_SymlinkLoopErrors(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	loopPath := filepath.Join(dir, "loop.nerv.hcl")
+	if err := os.Symlink("loop.nerv.hcl", loopPath); err != nil {
+		if mkdirErr := os.Mkdir(loopPath, 0o700); mkdirErr != nil {
+			t.Fatalf("cannot create loop fixture: symlink = %v; mkdir = %v", err, mkdirErr)
+		}
+		_, diags, loadErr := lang.LoadDirectory(t.Context(), dir)
+		if !errors.Is(loadErr, lang.ErrNoConfigFiles) || len(diags) != 0 {
+			t.Fatalf("directory fallback: error = %v, diagnostics = %v; want ErrNoConfigFiles", loadErr, diags)
+		}
+		return
+	}
+	_, diags, err := lang.LoadDirectory(t.Context(), dir)
+	if err == nil || errors.Is(err, lang.ErrNoConfigFiles) || len(diags) != 0 {
+		t.Fatalf("symlink loop: error = %v, diagnostics = %v; want classification error", err, diags)
 	}
 }
 
@@ -113,8 +147,6 @@ variable "x" {}
 		t.Run(fmt.Sprintf("filename=%q", filename), func(t *testing.T) {
 			t.Parallel()
 			got, diags, err := lang.LoadSourceBytes(filename, []byte(src))
-			// PENDING_IMPL: blank filenames normalize and golden's native block shape is retained.
-			skipPending(t)
 			requireLoaded(t, diags, err)
 			const wantPath = "<memory>.nerv.hcl"
 			if !reflect.DeepEqual(got.Files, []lang.SourceFile{{Path: wantPath, Source: []byte(src)}}) {
@@ -149,8 +181,6 @@ func TestLoadSourceBytes_RejectsLooseAttributes(t *testing.T) {
 provider "github" {}
 count = 3
 `))
-	// PENDING_IMPL: each loose attribute reports a positioned error; the valid block is retained.
-	skipPending(t)
 	if err != nil || len(diags) != 2 {
 		t.Fatalf("error = %v, diagnostics = %v; want two HCL diagnostics", err, diags)
 	}
@@ -170,8 +200,6 @@ func TestNewBaseConfig_OverrideSnapshot(t *testing.T) {
 	defaults := lang.NewBaseConfig(ctx, dir, nil)
 	funcs["slice010_marker"] = markerFunc("replacement")
 	funcs["later"] = markerFunc("added")
-	// PENDING_IMPL: the factory initializes golden and snapshots the caller's function map.
-	skipPending(t)
 	if cfg == nil || cfg.Context() != ctx || cfg.DslAbbreviation() != "nerv" || cfg.DslFullName() != "nerv" {
 		t.Fatalf("golden factory lost context or DSL names: %v", cfg)
 	}
@@ -249,8 +277,6 @@ func TestProviderFromType(t *testing.T) {
 		t.Run(tc.input, func(t *testing.T) {
 			t.Parallel()
 			got, err := lang.ProviderFromType(tc.input)
-			// PENDING_IMPL: split at the first underscore and reject absent or blank components.
-			skipPending(t)
 			if got != tc.want || (err != nil) != (tc.want == "") {
 				t.Fatalf("ProviderFromType(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
 			}
@@ -302,12 +328,36 @@ func TestBlockSchema_Validate(t *testing.T) {
 			reg := lang.NewSchemaRegistry()
 			registerErr := reg.Register(schema)
 			_, present := reg.Lookup(schema.Kind, schema.TypeName)
-			// PENDING_IMPL: schema validity gates insertion; invalid schemas are never observable.
-			skipPending(t)
 			if (err != nil) != tc.invalid || (registerErr != nil) != tc.invalid || present == tc.invalid {
 				t.Fatalf("validate = %v, register = %v, lookup present = %t; invalid = %t", err, registerErr, present, tc.invalid)
 			}
 		})
+	}
+}
+
+func TestSchemaRegistry_ExactProviderIdentity(t *testing.T) {
+	t.Parallel()
+	for _, pair := range [][2]string{{"github ", "github_event"}, {"github", "github _event"}} {
+		t.Run(pair[0]+"/"+pair[1], func(t *testing.T) {
+			t.Parallel()
+			schema := exampleSchema()
+			schema.Provider, schema.TypeName = pair[0], pair[1]
+			reg := lang.NewSchemaRegistry()
+			validateErr := schema.Validate()
+			registerErr := reg.Register(schema)
+			_, found := reg.Lookup(schema.Kind, schema.TypeName)
+			if validateErr == nil || registerErr == nil || found {
+				t.Fatalf("mismatched provider %q and type %q: validate = %v, register = %v, lookup = %t", pair[0], pair[1], validateErr, registerErr, found)
+			}
+		})
+	}
+	valid := exampleSchema()
+	reg := lang.NewSchemaRegistry()
+	if err := reg.Register(valid); err != nil {
+		t.Fatalf("valid schema registration failed: %v", err)
+	}
+	if _, ok := reg.Lookup(valid.Kind, valid.TypeName); !ok {
+		t.Fatal("valid schema was not found after registration")
 	}
 }
 
@@ -333,8 +383,6 @@ func TestSchemaRegistry_OptionalJudgeAnswerMetadata(t *testing.T) {
 			validateErr := schema.Validate()
 			registerErr := reg.Register(schema)
 			got, present := reg.Lookup(schema.Kind, schema.TypeName)
-			// PENDING_IMPL: fixed and dynamic answer metadata are independently optional and preserved.
-			skipPending(t)
 			if validateErr != nil || registerErr != nil || !present {
 				t.Fatalf("validate = %v, register = %v, lookup present = %t", validateErr, registerErr, present)
 			}
@@ -361,8 +409,6 @@ func TestSchemaRegistry_DuplicateAndSnapshotIsolation(t *testing.T) {
 	extra := exampleSchema()
 	extra.TypeName = "github_extra"
 	extraErr := clone.Register(extra)
-	// PENDING_IMPL: reject duplicates without replacing schema; caller, lookup, and clone edits cannot leak.
-	skipPending(t)
 	if firstErr != nil || !errors.Is(duplicateErr, lang.ErrDuplicateSchema) || extraErr != nil {
 		t.Fatalf("register = %v; duplicate = %v; clone register = %v", firstErr, duplicateErr, extraErr)
 	}
@@ -442,8 +488,6 @@ provider "github" {}
 	const filename = "retire.nerv.hcl"
 	blocks := goldenBlocks(t, filename, src)
 	header, diags := lang.DecodeNervBlocks(blocks)
-	// PENDING_IMPL: decode typed provider requirements and leave retire expressions unevaluated.
-	skipPending(t)
 	if diags.HasErrors() || header == nil {
 		t.Fatalf("expected a valid nerv header: %v", diags)
 	}
@@ -480,8 +524,6 @@ func TestDecodeNervBlocks_EmptyAndAbsent(t *testing.T) {
 	t.Parallel()
 	present, presentDiags := lang.DecodeNervBlocks(goldenBlocks(t, "empty.nerv.hcl", `nerv {}`))
 	absent, absentDiags := lang.DecodeNervBlocks(goldenBlocks(t, "absent.nerv.hcl", `provider "github" {}`))
-	// PENDING_IMPL: an empty header is valid, and unrelated blocks do not imply a header.
-	skipPending(t)
 	if presentDiags.HasErrors() || present == nil || len(present.RequiredProviders) != 0 || len(present.RetireRules) != 0 {
 		t.Fatalf("empty nerv = %#v, %v", present, presentDiags)
 	}
@@ -504,8 +546,6 @@ func TestDecodeNervBlocks_IgnoresGoldenMetadata(t *testing.T) {
 }
 `
 	header, diags := lang.DecodeNervBlocks(goldenBlocks(t, filename, src))
-	// PENDING_IMPL: Golden attributes and child blocks are ignored at both scopes.
-	skipPending(t)
 	if diags.HasErrors() || header == nil || len(header.RetireRules) != 1 {
 		t.Fatalf("want one retire rule, got %#v; diagnostics: %v", header, diags)
 	}
@@ -527,6 +567,7 @@ func TestDecodeNervBlocks_RejectsInvalidHeaders(t *testing.T) {
 		{"labeled required_providers", inNerv(`required_providers "x" {}`)},
 		{"nested required_providers block", inNerv("required_providers {\n  github {}\n}")},
 		{"duplicate retire reason", inNerv("retire \"same\" { on = true }\nretire \"same\" { on = false }")},
+		{"duplicate padded retire reason", inNerv("retire \" done \" { on = true }\nretire \" done \" { on = false }")},
 		{"blank retire reason", inNerv(`retire "  " { on = true }`)},
 		{"missing retire reason", inNerv(`retire { on = true }`)},
 		{"extra retire label", inNerv(`retire "done" "extra" { on = true }`)},
@@ -544,8 +585,6 @@ func TestDecodeNervBlocks_RejectsInvalidHeaders(t *testing.T) {
 			t.Parallel()
 			const filename = "bad-header.nerv.hcl"
 			_, ds := lang.DecodeNervBlocks(goldenBlocks(t, filename, tc.src))
-			// PENDING_IMPL: reject each invalid header with a source diagnostic.
-			skipPending(t)
 			requirePositionedError(t, ds, filename)
 		})
 	}
@@ -570,8 +609,6 @@ func TestDecodeNervBlocks_RejectsInvalidRequirements(t *testing.T) {
 			const filename = "bad-requirement.nerv.hcl"
 			src := inNerv("required_providers {\n  github = " + tc.value + "\n}")
 			_, ds := lang.DecodeNervBlocks(goldenBlocks(t, filename, src))
-			// PENDING_IMPL: reject invalid provider requirements at the offending attribute.
-			skipPending(t)
 			requireDiagnostic(t, ds, filename, 3)
 		})
 	}
@@ -586,8 +623,6 @@ func TestDecodeNervBlocks_RejectsComputedRequirementObject(t *testing.T) {
 	}))
 	src := inNerv("required_providers {\n  github = " + expr + "\n}")
 	_, diags := lang.DecodeNervBlocks(goldenBlocks(t, filename, src))
-	// PENDING_IMPL: a computed object is invalid even when it evaluates to a valid requirement.
-	skipPending(t)
 	requireDiagnostic(t, diags, filename, 3)
 }
 
@@ -608,14 +643,13 @@ func TestDecodeProviderBlocks_RejectsInvalidProviders(t *testing.T) {
 		{"blank transport", `provider "github" { transport = "" }`},
 		{"nested block", "provider \"github\" {\n  unknown {}\n}"},
 		{"duplicate default", "provider \"github\" {}\nprovider \"github\" {}"},
+		{"duplicate padded default", "provider \" github \" {}\nprovider \" github \" {}"},
 		{"duplicate alias", "provider \"github\" { alias = \"secondary\" }\nprovider \"github\" { alias = \"secondary\" }"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			const filename = "bad-provider.nerv.hcl"
 			_, ds := lang.DecodeProviderBlocks(goldenBlocks(t, filename, tc.src))
-			// PENDING_IMPL: reject malformed provider blocks without evaluating arbitrary expressions.
-			skipPending(t)
 			requirePositionedError(t, ds, filename)
 		})
 	}
@@ -634,10 +668,89 @@ func TestDecodeProviderBlocks_RejectsComputedStrings(t *testing.T) {
 			requireExpressionValue(t, parseFixtureExpression(t, filename, tc.expr, hcl.InitialPos), cty.StringVal(tc.want))
 			src := `provider "github" { ` + tc.attr + " = " + tc.expr + " }"
 			_, diags := lang.DecodeProviderBlocks(goldenBlocks(t, filename, src))
-			// PENDING_IMPL: each reserved provider string must be literal syntax.
-			skipPending(t)
 			requireDiagnostic(t, diags, filename, 1)
 		})
+	}
+}
+
+func TestDecodeHeaderBlocks_PreservesLiteralLabels(t *testing.T) {
+	t.Parallel()
+	const filename = "literal-labels.nerv.hcl"
+	const src = `nerv {
+  retire "done" { on = true }
+  retire " done " { on = false }
+}
+provider "github" {}
+provider " github " {}
+`
+	blocks := goldenBlocks(t, filename, src)
+	nerv, nervDiags := lang.DecodeNervBlocks(blocks)
+	providers, providerDiags := lang.DecodeProviderBlocks(blocks)
+	if nervDiags.HasErrors() || providerDiags.HasErrors() {
+		t.Fatalf("unexpected diagnostics: nerv = %v; provider = %v", nervDiags, providerDiags)
+	}
+	if nerv == nil || len(nerv.RetireRules) != 2 {
+		t.Fatalf("retire rules = %#v", nerv)
+	}
+	if nerv.RetireRules[0].Reason != "done" || nerv.RetireRules[1].Reason != " done " {
+		t.Errorf("retire reasons = %q, %q; want literal labels", nerv.RetireRules[0].Reason, nerv.RetireRules[1].Reason)
+	}
+	if len(providers) != 2 || providers[0].Name != "github" || providers[1].Name != " github " {
+		t.Fatalf("providers = %#v; want literal names", providers)
+	}
+	if providers[0].Address() == providers[1].Address() {
+		t.Errorf("distinct provider labels collapsed to address %q", providers[0].Address())
+	}
+}
+
+func TestPartitionHeaderBlocks_GoldenInitConfigHandoff(t *testing.T) {
+	t.Parallel()
+	const filename = "handoff.nerv.hcl"
+	const src = `nerv {}
+provider "github" {}
+provider "github" { alias = "secondary" }
+locals {
+  a = 1
+}
+`
+	loaded, loadDiags, err := lang.LoadSourceBytes(filename, []byte(src))
+	requireLoaded(t, loadDiags, err)
+	if len(loaded.Blocks) != 4 {
+		t.Fatalf("loaded %d blocks, want 4", len(loaded.Blocks))
+	}
+	raw := slices.Clone(loaded.Blocks)
+
+	dagBlocks, headerBlocks := lang.PartitionHeaderBlocks(loaded.Blocks)
+	if !slices.Equal(loaded.Blocks, raw) {
+		t.Fatal("partition mutated the raw loader block stream")
+	}
+	if len(headerBlocks) != 3 {
+		t.Fatalf("header blocks = %d, want 3", len(headerBlocks))
+	}
+	nerv, nervDiags := lang.DecodeNervBlocks(headerBlocks)
+	providers, providerDiags := lang.DecodeProviderBlocks(headerBlocks)
+	if nervDiags.HasErrors() || providerDiags.HasErrors() || nerv == nil || len(providers) != 2 {
+		t.Fatalf("header decode failed: nerv = %#v (%v); providers = %#v (%v)", nerv, nervDiags, providers, providerDiags)
+	}
+	if providers[0].Address() != "provider.github" || providers[1].Address() != "provider.github.secondary" {
+		t.Fatalf("provider addresses = %q, %q", providers[0].Address(), providers[1].Address())
+	}
+	if len(dagBlocks) != 1 {
+		t.Fatalf("DAG blocks = %d, want 1", len(dagBlocks))
+	}
+	local := requireBlock(t, dagBlocks, 0, "local", "", "a")
+	value := local.Attributes()["value"]
+	if value == nil {
+		t.Fatal("normalized local is missing its value attribute")
+	}
+	requireExpressionValue(t, value.Expr, cty.NumberIntVal(1))
+
+	cfg := lang.NewBaseConfig(t.Context(), t.TempDir(), nil)
+	if err := golden.InitConfig(cfg, dagBlocks); err != nil {
+		t.Fatalf("golden.InitConfig failed on header-free DAG input: %v", err)
+	}
+	if !slices.Equal(loaded.Blocks, raw) {
+		t.Fatal("golden.InitConfig mutated the raw loader block stream")
 	}
 }
 
@@ -741,8 +854,6 @@ provider "other" { alias = "secondary" }
 	providers1, pd1 := lang.DecodeProviderBlocks(blocks)
 	providers2, pd2 := lang.DecodeProviderBlocks(blocks)
 	head2, hd2 := lang.DecodeNervBlocks(blocks)
-	// PENDING_IMPL: neither decoder changes the shared input or collapses distinct addresses.
-	skipPending(t)
 	if hd1.HasErrors() || hd2.HasErrors() || pd1.HasErrors() || pd2.HasErrors() || head1 == nil || !reflect.DeepEqual(head1, head2) {
 		t.Fatalf("sibling decoders disagree: %v; %v; %v; %v", hd1, hd2, pd1, pd2)
 	}
@@ -787,8 +898,6 @@ provider "github" { alias = "secondary" }
 	loaded, loadDiags, err := lang.LoadDirectory(t.Context(), dir)
 	_, nervDiags := lang.DecodeNervBlocks(loaded.Blocks)
 	_, providerDiags := lang.DecodeProviderBlocks(loaded.Blocks)
-	// PENDING_IMPL: every extra nerv and both kinds of provider-address collision are diagnosed across files.
-	skipPending(t)
 	if err != nil || len(loadDiags) != 0 {
 		t.Fatalf("want a clean directory load: %v; diagnostics: %v", err, loadDiags)
 	}
@@ -829,8 +938,6 @@ func adversarialRegistryKeys(t *testing.T) {
 	}
 	close(start)
 	workers.Wait()
-	// PENDING_IMPL: concurrent siblings with identical raw type names use independent kind keys.
-	skipPending(t)
 	if initialErr != nil {
 		t.Fatal(initialErr)
 	}
@@ -875,8 +982,6 @@ func contendForSchemaKey(t *testing.T) {
 	ready.Wait()
 	close(start)
 	workers.Wait()
-	// PENDING_IMPL: exactly one valid same-key write succeeds and only that schema is stored.
-	skipPending(t)
 	winner := -1
 	for i, err := range errs {
 		switch {
@@ -913,8 +1018,6 @@ locals {
 	memoryBefore, memoryDiags, memoryErr := lang.LoadSourceBytes(bad.Path, bad.Source)
 	writeSource(t, dir, "m.nerv.hcl", `provider "fixed" {}`)
 	after, afterDiags, afterErr := lang.LoadDirectory(t.Context(), dir)
-	// PENDING_IMPL: only syntax diagnostics escape the malformed file, and a reload observes the repair.
-	skipPending(t)
 	if beforeErr != nil || memoryErr != nil || !reflect.DeepEqual(beforeDiags, parserDiags) || !reflect.DeepEqual(memoryDiags, parserDiags) {
 		t.Fatalf("want exactly syntax diagnostics %v; disk = %v, %v; memory = %v, %v", parserDiags, beforeErr, beforeDiags, memoryErr, memoryDiags)
 	}
@@ -946,8 +1049,6 @@ func adversarialRegistryRollback(t *testing.T) {
 	invalid.Outputs["answer"] = cty.Bool
 	invalidErr := reg.Register(invalid)
 	snapshot := reg.Clone()
-	// PENDING_IMPL: an invalid write at an existing key fails validation and changes neither registry snapshot.
-	skipPending(t)
 	if validErr != nil || invalidErr == nil || errors.Is(invalidErr, lang.ErrDuplicateSchema) {
 		t.Fatalf("valid register = %v; invalid replacement = %v, want validation error", validErr, invalidErr)
 	}
@@ -976,8 +1077,6 @@ func adversarialSourceSeams(t *testing.T) {
 	mem, memDiags, memErr := lang.LoadSourceBytes(f.Path, f.Source)
 	diskProviders, diskDecode := lang.DecodeProviderBlocks(disk.Blocks)
 	memProviders, memDecode := lang.DecodeProviderBlocks(mem.Blocks)
-	// PENDING_IMPL: both real loader paths preserve provider semantics, source ranges, and raw special values.
-	skipPending(t)
 	requireLoaded(t, diskDiags, diskErr)
 	requireLoaded(t, memDiags, memErr)
 	for _, result := range []struct {
