@@ -32,17 +32,6 @@ const (
 	timeoutAddr = "timeout.issue_wait"
 )
 
-// PENDING_IMPL: set this to false when activating the evaluator assertions.
-// Skip after the public trigger so fixture and production seam failures still surface.
-var evaluatorPending = true
-
-func pendingEvaluator(t *testing.T) {
-	t.Helper()
-	if evaluatorPending {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func evaluator(t *testing.T, plan *lang.CompiledPlan) *replay.ExprEvaluator {
 	t.Helper()
 	got, err := replay.NewExprEvaluator(plan)
@@ -50,6 +39,36 @@ func evaluator(t *testing.T, plan *lang.CompiledPlan) *replay.ExprEvaluator {
 		t.Fatalf("construct evaluator: evaluator=%v, err=%v", got, err)
 	}
 	return got
+}
+
+func compileReloadPlan(t *testing.T, source string) *lang.CompiledPlan {
+	t.Helper()
+	dir := t.TempDir()
+	reg := lang.NewSchemaRegistry()
+	for _, schema := range []lang.BlockSchema{
+		{Kind: lang.KindSignal, Provider: "fixture", TypeName: "fixture_event", Execution: spi.ExecutionPureNetworkIO, Outputs: map[string]cty.Type{"id": cty.Number, "count": cty.Number}},
+		{Kind: lang.KindReflex, Provider: "fixture", TypeName: "fixture_notify", Execution: spi.ExecutionPureNetworkIO, Idempotency: spi.IdempotencyIdempotent},
+	} {
+		if err := reg.Register(schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "check.nerv.hcl"), []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, diags, err := lang.CompileDir(t.Context(), dir, reg, lang.ValidateOptions{})
+	if err != nil || diags.HasErrors() || plan == nil {
+		t.Fatalf("compile fixture: plan=%v diags=%v err=%v", plan, diags, err)
+	}
+	archive := filepath.Join(dir, "rules.nervplan")
+	if err := lang.WritePlan(archive, plan); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := lang.LoadPlan(archive)
+	if err != nil || loaded == nil {
+		t.Fatalf("load archive: %v", err)
+	}
+	return loaded
 }
 
 func TestExprEvaluator_Adversarial(t *testing.T) {
@@ -110,7 +129,6 @@ func testKleene(t *testing.T) {
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
 			got, err := replay.EvalTriBool(parseExpression(t, tc.expr), vars, replay.EvalContext{})
-			pendingEvaluator(t)
 			if err != nil || got != tc.want {
 				t.Fatalf("%s = (%v, %v), want (%v, nil)", tc.expr, got, err, tc.want)
 			}
@@ -118,7 +136,6 @@ func testKleene(t *testing.T) {
 	}
 	t.Run("RejectNonBoolean", func(t *testing.T) {
 		_, err := replay.EvalTriBool(parseExpression(t, `42`), vars, replay.EvalContext{})
-		pendingEvaluator(t)
 		if err == nil {
 			t.Fatal("non-boolean expression succeeded")
 		}
@@ -182,7 +199,6 @@ func testMergeSlots(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ev.EvalGateObservations(orderGate, replay.EvalContext{OnSlot: tc.slots})
-			pendingEvaluator(t)
 			if err != nil || !slices.EqualFunc(got, tc.want, equalObservation) {
 				t.Fatalf("observations = %+v (err %v), want %+v", got, err, tc.want)
 			}
@@ -193,7 +209,6 @@ func testMergeSlots(t *testing.T) {
 			slots := map[string]map[string]any{"carrier_track": maps.Clone(inputs["carrier_track"])}
 			slots["carrier_track"]["rev"] = rev
 			got, err := ev.EvalGateObservations(orderGate, replay.EvalContext{OnSlot: slots})
-			pendingEvaluator(t)
 			if rev < 0 {
 				if err == nil {
 					t.Fatal("negative revision accepted")
@@ -257,7 +272,6 @@ func testDerived(t *testing.T) {
 	if open.Slots["delay_at"].TimeVal == nil || closed.Slots["receipt_at"].TimeVal == nil {
 		t.Fatal("fixture slots did not reach the domain reducer")
 	}
-	pendingEvaluator(t)
 	if len(errors) != 0 {
 		t.Fatalf("valid derivation reported errors: %v", errors)
 	}
@@ -307,7 +321,6 @@ func testDerivedFailure(t *testing.T) {
 	failed, edges := apply(t, good, derive, 122, badObs)
 	degraded := ev.BuildGateDerivedFunc(orderGate, replay.EvalContext{}, nil)(failed.Slots)
 	recovered := derive(good.Slots)
-	pendingEvaluator(t)
 	validPins := map[string]gatedomain.TriBool{"a_ready": triTrue, "b_stable": triTrue, "z_broken": triFalse}
 	failedPins := map[string]gatedomain.TriBool{"a_ready": unknown, "b_stable": unknown, "z_broken": unknown}
 	assertPins(t, good.Pins, validPins)
@@ -364,7 +377,6 @@ func testGateAddresses(t *testing.T) {
 			when, whenErr := ev.EvalReflexWhen(reflexAddr, ctx)
 			attrs, attrsErr := ev.EvalReflexAttrs(reflexAddr, ctx)
 			after, afterErr := ev.EvalTimeoutWhile(timeoutAddr, ctx)
-			pendingEvaluator(t)
 			if beforeErr != nil || whenErr != nil || attrsErr != nil || afterErr != nil {
 				t.Fatalf("evaluation errors: while=%v when=%v attrs=%v repeat=%v", beforeErr, whenErr, attrsErr, afterErr)
 			}
@@ -405,7 +417,6 @@ func testEdges(t *testing.T) {
 			rise, riseErr := ev.EvalReflexWhen(reflexAddr, ctx)
 			fall, fallErr := ev.EvalReflexWhen(fallAddr, ctx)
 			change, changeErr := ev.EvalReflexWhen(changeAddr, ctx)
-			pendingEvaluator(t)
 			if got := [3]bool{rise, fall, change}; got != tc.want || riseErr != nil || fallErr != nil || changeErr != nil {
 				t.Fatalf("edges = %v (errors %v, %v, %v), want %v", got, riseErr, fallErr, changeErr, tc.want)
 			}
@@ -431,7 +442,6 @@ func testEventPrivacy(t *testing.T) {
 	if !reflect.DeepEqual(event, fixture()) {
 		t.Fatalf("caller event mutated: %#v", event)
 	}
-	pendingEvaluator(t)
 	if err != nil || got["hidden"] != true {
 		t.Fatalf("audit field still accessible: %v (%v)", got, err)
 	}
@@ -479,7 +489,6 @@ func testRequireDigests(t *testing.T) {
 	deny, changed, changedErr := ev.EvalReflexRequire(reflexAddr, ctx(unknown, nextEvidence))
 	defaultOK, emptyDigests, defaultErr := ev.EvalReflexRequire(defaultAddr, replay.EvalContext{})
 	digestOnlyOK, onlyDigests, onlyErr := ev.EvalReflexRequire(digestOnlyAddr, before)
-	pendingEvaluator(t)
 	fixed := sha256JSON(`"retain"`)
 	want := map[string]string{expr: sha256JSON(`{"id":9007199254740993,"z":true}`), sibling: fixed}
 	changedWant := map[string]string{expr: sha256JSON(`{"id":9007199254740992,"z":true}`), sibling: fixed}
@@ -560,7 +569,6 @@ timeout "archived" {
 		Gates: map[string]map[string]replay.GateSnapshot{addr: {key: {Pins: state.Pins, Slots: state.Slots}}},
 	})
 	rejected, rejectErr := ev.EvalSlotWhen(addr, "incoming", replay.EvalContext{SelfEvent: map[string]any{"id": "other"}})
-	pendingEvaluator(t)
 	if keyErr != nil || allowErr != nil || obsErr != nil || whenErr != nil || rejectErr != nil {
 		t.Fatalf("archive evaluator errors: %v / %v / %v / %v / %v", keyErr, allowErr, obsErr, whenErr, rejectErr)
 	}
@@ -600,7 +608,6 @@ func TestNewExprEvaluator_RejectsInvalidPlans(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ev, err := replay.NewExprEvaluator(tc.plan)
-			pendingEvaluator(t)
 			if err == nil || ev != nil {
 				t.Fatalf("invalid plan was not rejected: evaluator=%v, err=%v", ev, err)
 			}
@@ -635,7 +642,6 @@ func TestExprEvaluator_EntryPoints(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := ev.EvalSlotKey(orderGate, "default", replay.EvalContext{SelfEvent: map[string]any{"id": tc.key}})
-				pendingEvaluator(t)
 				if (err != nil) != tc.invalid || (!tc.invalid && got != tc.want) {
 					t.Fatalf("key = %q (%v), want %q, invalid=%t", got, err, tc.want, tc.invalid)
 				}
@@ -656,7 +662,6 @@ func TestExprEvaluator_EntryPoints(t *testing.T) {
 			gotReflex, errReflex := ev.EvalReflexWhen(reflexAddr, ctx)
 			gotTimeout, errTimeout := ev.EvalTimeoutWhile(timeoutAddr, ctx)
 			gotRetire, errRetire := ev.EvalRetireWhen(1, ctx)
-			pendingEvaluator(t)
 			for _, err := range []error{errDefaultSlot, errDefaultReflex, errDefaultRetire, errSlot, errReflex, errTimeout, errRetire} {
 				if err != nil {
 					t.Fatalf("predicate returned error: %v", err)
@@ -674,7 +679,6 @@ func TestExprEvaluator_EntryPoints(t *testing.T) {
 		_, low := ev.EvalRetireWhen(-1, replay.EvalContext{})
 		_, high := ev.EvalRetireWhen(2, replay.EvalContext{})
 		result := ev.BuildGateDerivedFunc(orderGate, replay.EvalContext{}, nil)(nil)
-		pendingEvaluator(t)
 		if low == nil || high == nil {
 			t.Errorf("out-of-range retire accepted: low=%v high=%v", low, high)
 		}
@@ -713,10 +717,408 @@ func TestExprEvaluator_Builtins(t *testing.T) {
 				SelfEvent:  map[string]any{"label": "order-42"},
 				SelfResult: map[string]any{"prob": json.Number("0.875"), "score": 23, "classifier": map[string]any{"class": "ready", "prob": 0.8}},
 			})
-			pendingEvaluator(t)
 			if err != nil || got != tc.want {
 				t.Fatalf("%s = %t (%v), want %t", tc.expr, got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestExprEvaluator_QC_Regressions(t *testing.T) {
+	t.Parallel()
+	t.Run("SparseGateState", testQCSparseGateState)
+	t.Run("MergeEffectiveArity", testQCMergeEffectiveArity)
+	t.Run("RevisionSampleAtomicity", testQCRevisionSampleAtomicity)
+	t.Run("DependencyScope", testQCDependencyScope)
+	t.Run("NestedKleene", testQCNestedKleene)
+	t.Run("NumericSelfKey", testQCNumericSelfKey)
+	t.Run("NullableBoolPin", testQCNullableBoolPin)
+	t.Run("IndexedEdgeTarget", testQCIndexedEdgeTarget)
+	t.Run("BoundGateExplicitIndex", testQCBoundGateExplicitIndex)
+	t.Run("CanUnknownOrMissing", testQCCanUnknownOrMissing)
+	t.Run("TriggerPreparse", testQCTriggerPreparse)
+	t.Run("ZeroTimeObservation", testQCZeroTimeObservation)
+	t.Run("ForObjectKeyConversion", testQCForObjectKeyConversion)
+	t.Run("IndexedGateLexicalShadow", testQCIndexedGateLexicalShadow)
+}
+
+func testQCSparseGateState(t *testing.T) {
+	t.Parallel()
+	const addr = "gate.supplier_order"
+	const ref = "reflex.mail_send_alert.chase_missing_waybill"
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: addr, Merge: map[string]string{
+		"receipt_at": `max_time(on.warehouse.occurred_at)`,
+		"waybill_at": `max_time(on.carrier.occurred_at)`,
+		"reship_at":  `max_time(on.mail.occurred_at)`,
+	}, Derived: map[string]string{"awaiting_waybill": `reship_at != null && waybill_at == null`}}}, Reflexes: []lang.PlanExternalNode{{Address: ref, Require: &lang.PlanRequireSpec{
+		Condition: `gate.supplier_order.awaiting_waybill`,
+		Unchanged: []string{"gate.supplier_order.receipt_at", "gate.supplier_order.waybill_at"},
+	}}}})
+	derive := ev.BuildGateDerivedFunc(addr, replay.EvalContext{}, nil)
+	state, _, err := gatedomain.ApplyObservations(gatedomain.GateState{}, []gatedomain.SlotObservation{{Slot: "reship_at", Op: gatedomain.OpMaxTime, TimeVal: utc(0)}}, derive, *utc(30))
+	if err != nil || state.Pins["awaiting_waybill"] != triTrue {
+		t.Fatalf("fixture: %v (%v)", state, err)
+	}
+	ctx := replay.EvalContext{SelfKey: "order-42", BoundGate: addr, Gates: map[string]map[string]replay.GateSnapshot{addr: {"order-42": {Slots: state.Slots, Pins: state.Pins}}}}
+	ok, digests, err := ev.EvalReflexRequire(ref, ctx)
+	if err != nil || !ok || digests["gate.supplier_order.receipt_at"] != sha256JSON("null") || digests["gate.supplier_order.waybill_at"] != sha256JSON("null") {
+		t.Fatalf("want actionable reminder with two null baselines, got %v %v (%v)", ok, digests, err)
+	}
+	next, _, err := gatedomain.ApplyObservations(state, []gatedomain.SlotObservation{{Slot: "waybill_at", Op: gatedomain.OpMaxTime, TimeVal: utc(5)}}, derive, *utc(31))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.Gates[addr]["order-42"] = replay.GateSnapshot{Slots: next.Slots, Pins: next.Pins}
+	ok, updated, err := ev.EvalReflexRequire(ref, ctx)
+	if err != nil || ok || updated["gate.supplier_order.receipt_at"] != digests["gate.supplier_order.receipt_at"] || updated["gate.supplier_order.waybill_at"] == digests["gate.supplier_order.waybill_at"] {
+		t.Fatalf("waybill observation must change only its digest: ok=%v digests=%v (%v)", ok, updated, err)
+	}
+}
+
+func testQCMergeEffectiveArity(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Merge: map[string]string{
+		"review": `latest_by_revision([on.pr.rev, on.pr.title]...)`,
+		"count":  `max([on.pr.count, on.ci.count]...)`,
+	}}}})
+	obs, err := ev.EvalGateObservations("gate.pr", replay.EvalContext{OnSlot: map[string]map[string]any{"pr": {"rev": 2, "title": "Ready", "count": 3}}})
+	if err != nil || len(obs) != 2 {
+		t.Fatalf("want two observations, got %v (%v)", obs, err)
+	}
+	bySlot := map[string]gatedomain.SlotObservation{}
+	for _, o := range obs {
+		bySlot[o.Slot] = o
+	}
+	if r := bySlot["review"]; r.Rev != 2 || string(r.ValueJSON) != `"Ready"` {
+		t.Fatalf("expanded latest = %+v", r)
+	}
+	if c := bySlot["count"]; c.NumVal == nil || *c.NumVal != 3 {
+		t.Fatalf("expanded max = %+v", c)
+	}
+	if _, err := replay.NewExprEvaluator(&lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Merge: map[string]string{"slot": `max([]...)`}}}}); err == nil {
+		t.Fatal("max([]...) must fail construction")
+	}
+}
+
+func testQCRevisionSampleAtomicity(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Merge: map[string]string{
+		"review": `latest_by_revision(on.review.rev, true)`,
+		"checks": `max(on.ci.count)`,
+	}}}})
+	obs, err := ev.EvalGateObservations("gate.pr", replay.EvalContext{OnSlot: map[string]map[string]any{"ci": {"count": 1}}})
+	if err != nil || len(obs) != 1 || obs[0].Slot != "checks" || obs[0].NumVal == nil || *obs[0].NumVal != 1 {
+		t.Fatalf("CI-only observations = %v (%v)", obs, err)
+	}
+	obs, err = ev.EvalGateObservations("gate.pr", replay.EvalContext{OnSlot: map[string]map[string]any{
+		"ci": {"count": 1}, "review": {"rev": 2},
+	}})
+	if err != nil || len(obs) != 2 {
+		t.Fatalf("with review observations = %v (%v)", obs, err)
+	}
+	var review gatedomain.SlotObservation
+	for _, o := range obs {
+		if o.Slot == "review" {
+			review = o
+		}
+	}
+	if review.Rev != 2 || string(review.ValueJSON) != "true" {
+		t.Fatalf("review observation = %+v", review)
+	}
+}
+
+func testQCDependencyScope(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Derived: map[string]string{
+		"ready": `contains([for ready in [true] : ready], true)`,
+	}}}})
+	if got := ev.BuildGateDerivedFunc("gate.pr", replay.EvalContext{}, nil)(nil).Pins["ready"]; got != triTrue {
+		t.Fatalf("shadowed derived ready = %v, want TriTrue", got)
+	}
+	ev = evaluator(t, &lang.CompiledPlan{
+		Locals:   map[string]string{"z_key": `"status"`, "a_map": `{(local.z_key) = true}`},
+		Reflexes: []lang.PlanExternalNode{{Address: reflexAddr, WhenExpr: `local.a_map.status`}},
+	})
+	if ok, err := ev.EvalReflexWhen(reflexAddr, replay.EvalContext{}); err != nil || !ok {
+		t.Fatalf("computed object key dependency: ok=%t err=%v", ok, err)
+	}
+	if _, err := replay.NewExprEvaluator(&lang.CompiledPlan{Locals: map[string]string{"a": `local.b`, "b": `local.a`}}); err == nil {
+		t.Fatal("actual local dependency cycle must fail construction")
+	}
+	if _, err := replay.NewExprEvaluator(&lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Derived: map[string]string{"a": `b`, "b": `a`}}}}); err == nil {
+		t.Fatal("actual derived dependency cycle must fail construction")
+	}
+}
+
+func testQCNestedKleene(t *testing.T) {
+	t.Parallel()
+	expr := parseExpression(t, `contains([for n in [count] : n == 2], false)`)
+	for _, tc := range []struct {
+		name  string
+		count cty.Value
+		want  gatedomain.TriBool
+	}{
+		{"Absent", cty.NullVal(cty.Number), unknown},
+		{"Three", cty.NumberIntVal(3), triTrue},
+		{"Two", cty.NumberIntVal(2), triFalse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hclCtx := &hcl.EvalContext{Variables: map[string]cty.Value{"count": tc.count}}
+			got, err := replay.EvalTriBool(expr, hclCtx, replay.EvalContext{})
+			if err != nil || got != tc.want {
+				t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func testQCNumericSelfKey(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.issue", KeyBy: lang.KeyTypeNumber}}, Reflexes: []lang.PlanExternalNode{{Address: reflexAddr, WhenExpr: `self.key == 9007199254740993`, Attrs: map[string]string{"pr_number": `self.key`}}}})
+	ctx := replay.EvalContext{SelfKey: "9007199254740993", BoundGate: "gate.issue"}
+	if ok, err := ev.EvalReflexWhen(reflexAddr, ctx); err != nil || !ok {
+		t.Fatalf("numeric self.key comparison: ok=%t err=%v", ok, err)
+	}
+	attrs, err := ev.EvalReflexAttrs(reflexAddr, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(attrs["pr_number"])
+	if err != nil || string(raw) != "9007199254740993" {
+		t.Fatalf("numeric self.key attr = %v (%v), want exact JSON number", attrs["pr_number"], err)
+	}
+	strEv := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.issue", KeyBy: lang.KeyTypeString}}, Reflexes: []lang.PlanExternalNode{{Address: reflexAddr, Attrs: map[string]string{"pr_number": `self.key`}}}})
+	strAttrs, err := strEv.EvalReflexAttrs(reflexAddr, ctx)
+	if err != nil || strAttrs["pr_number"] != "9007199254740993" {
+		t.Fatalf("string self.key attr = %v (%v), want string", strAttrs["pr_number"], err)
+	}
+}
+
+func testQCNullableBoolPin(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Merge: map[string]string{"checks": `max(on.ci.count)`}, Derived: map[string]string{
+		"ready":      `checks != null ? checks >= 2 : null`,
+		"checked_at": `checks != null ? checks : null`,
+		"has_checks": `checked_at != null`,
+	}}}})
+	derive := ev.BuildGateDerivedFunc("gate.pr", replay.EvalContext{}, nil)
+	before := derive(nil)
+	if pin, ok := before.Pins["ready"]; !ok || pin != unknown {
+		t.Fatalf("before observations ready = %v", before.Pins)
+	}
+	if _, ok := before.Pins["checked_at"]; ok {
+		t.Fatalf("nonboolean timestamp must not enter Pins: %v", before.Pins)
+	}
+	if before.Pins["has_checks"] != triFalse {
+		t.Fatalf("before observations has_checks = %v, want TriFalse", before.Pins["has_checks"])
+	}
+	afterOne := derive(map[string]gatedomain.SlotState{"checks": {Op: gatedomain.OpMaxNumber, NumVal: ptr(1.0)}})
+	if afterOne.Pins["ready"] != triFalse || afterOne.Pins["has_checks"] != triTrue {
+		t.Fatalf("after checks=1 pins = %v", afterOne.Pins)
+	}
+	afterTwo := derive(map[string]gatedomain.SlotState{"checks": {Op: gatedomain.OpMaxNumber, NumVal: ptr(2.0)}})
+	if afterTwo.Pins["ready"] != triTrue {
+		t.Fatalf("after checks=2 ready = %v, want TriTrue", afterTwo.Pins["ready"])
+	}
+}
+
+func testQCIndexedEdgeTarget(t *testing.T) {
+	t.Parallel()
+	gates := map[string]map[string]replay.GateSnapshot{"gate.issue": {
+		"123": {Rising: map[string]bool{"ready": true}},
+		"124": {Rising: map[string]bool{"ready": false}},
+	}}
+	for _, tc := range []struct {
+		name string
+		expr string
+		edge map[string]bool
+		want gatedomain.TriBool
+	}{
+		{"Literal123", `rising(gate.issue[123].ready)`, nil, triTrue},
+		{"Dynamic123", `rising(gate.issue[issue_id].ready)`, nil, triTrue},
+		{"Literal124", `rising(gate.issue[124].ready)`, nil, triFalse},
+		{"EdgeMatchOverride", `rising(gate.issue[123].ready)`, map[string]bool{"rising:gate.issue.ready": false}, triFalse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hclCtx := &hcl.EvalContext{Variables: map[string]cty.Value{"issue_id": cty.NumberIntVal(123)}}
+			ctx := replay.EvalContext{SelfKey: "124", BoundGate: "gate.workflow", Gates: gates, EdgeMatch: tc.edge}
+			got, err := replay.EvalTriBool(parseExpression(t, tc.expr), hclCtx, ctx)
+			if err != nil || got != tc.want {
+				t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func testQCBoundGateExplicitIndex(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{
+		Gates: []lang.PlanGateNode{{Address: "gate.issue", KeyBy: lang.KeyTypeNumber}},
+		Timeouts: []lang.PlanTimeoutNode{
+			{Address: timeoutAddr, WhileExpr: `gate.issue.ready && !gate.issue[124].ready`},
+			{Address: "timeout.issue_explicit", WhileExpr: `gate.issue[123].ready`},
+		},
+	})
+	ctx := replay.EvalContext{SelfKey: "123", BoundGate: "gate.issue", Gates: map[string]map[string]replay.GateSnapshot{"gate.issue": {
+		"123": {Pins: map[string]gatedomain.TriBool{"ready": triTrue}},
+		"124": {Pins: map[string]gatedomain.TriBool{"ready": triFalse}},
+	}}}
+	if ok, err := ev.EvalTimeoutWhile(timeoutAddr, ctx); err != nil || !ok {
+		t.Fatalf("mixed bound/explicit addressing: ok=%t err=%v", ok, err)
+	}
+	if ok, err := ev.EvalTimeoutWhile("timeout.issue_explicit", ctx); err != nil || !ok {
+		t.Fatalf("explicit index of bound key: ok=%t err=%v", ok, err)
+	}
+}
+
+func testQCCanUnknownOrMissing(t *testing.T) {
+	t.Parallel()
+	hclCtx := &hcl.EvalContext{Variables: map[string]cty.Value{
+		"items": cty.MapVal(map[string]cty.Value{"live": cty.True}),
+		"key":   cty.UnknownVal(cty.String),
+	}}
+	for _, tc := range []struct {
+		expr string
+		want gatedomain.TriBool
+	}{
+		{`can(items[key])`, unknown},
+		{`can(items["missing"])`, triFalse},
+		{`can(items["live"])`, triTrue},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			got, err := replay.EvalTriBool(parseExpression(t, tc.expr), hclCtx, replay.EvalContext{})
+			if err != nil || got != tc.want {
+				t.Fatalf("got (%v, %v), want (%v, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func testQCTriggerPreparse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		plan lang.CompiledPlan
+	}{
+		{"RetireOn", lang.CompiledPlan{RetireRules: []lang.PlanRetireRule{{Reason: "done", OnExpr: `(`}}}},
+		{"GateOnFrom", lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", OnSlots: []lang.PlanGateOnSlot{{Name: "ci", FromExpr: `(`, KeyExpr: `self.event.id`}}}}}},
+		{"ReflexOn", lang.CompiledPlan{Reflexes: []lang.PlanExternalNode{{Address: reflexAddr, OnExpr: `(`}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.plan.FormatVersion = lang.PlanFormatVersion
+			rev, err := lang.ComputePlanRevision(&tc.plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.plan.PlanRevision = rev
+			path := filepath.Join(t.TempDir(), "check.nervplan")
+			if err := lang.WritePlan(path, &tc.plan); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := lang.LoadPlan(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ev, err := replay.NewExprEvaluator(plan); ev != nil || err == nil {
+				t.Fatal("constructor accepted unparseable routing expression")
+			}
+		})
+	}
+	valid := &lang.CompiledPlan{
+		RetireRules: []lang.PlanRetireRule{{Reason: "done", OnExpr: `self.event.done`}},
+		Gates:       []lang.PlanGateNode{{Address: "gate.pr", OnSlots: []lang.PlanGateOnSlot{{Name: "ci", FromExpr: `signal.fixture_event.incoming`}}}},
+		Reflexes:    []lang.PlanExternalNode{{Address: reflexAddr, OnExpr: `timeout.issue.expired`}},
+	}
+	if _, err := replay.NewExprEvaluator(valid); err != nil {
+		t.Fatalf("valid routes failed construction: %v", err)
+	}
+}
+
+func testQCZeroTimeObservation(t *testing.T) {
+	t.Parallel()
+	ev := evaluator(t, &lang.CompiledPlan{Gates: []lang.PlanGateNode{{Address: "gate.pr", Merge: map[string]string{"closed_at": `min_time(on.pr.closed_at)`}}}})
+	ctx := replay.EvalContext{OnSlot: map[string]map[string]any{"pr": {"closed_at": time.Time{}.Format(time.RFC3339Nano)}}}
+	obs, err := ev.EvalGateObservations("gate.pr", ctx)
+	if err == nil {
+		for _, o := range obs {
+			if _, mergeErr := gatedomain.MergeSlot(gatedomain.SlotState{}, false, o); mergeErr != nil {
+				t.Fatalf("observation returned with nil error fails the gate reducer: %v", mergeErr)
+			}
+		}
+	}
+	normal := replay.EvalContext{OnSlot: map[string]map[string]any{"pr": {"closed_at": "2026-01-01T00:00:00Z"}}}
+	obs, err = ev.EvalGateObservations("gate.pr", normal)
+	if err != nil || len(obs) != 1 || obs[0].TimeVal == nil || !obs[0].TimeVal.Equal(*utc(0)) {
+		t.Fatalf("normal timestamp observation = %v (%v)", obs, err)
+	}
+	if _, err := gatedomain.MergeSlot(gatedomain.SlotState{}, false, obs[0]); err != nil {
+		t.Fatalf("normal timestamp failed reducer: %v", err)
+	}
+}
+
+const qcR2GateSource = `signal "fixture_event" "incoming" {}
+gate "archived" {
+  key_by = number
+  on "incoming" {
+    from = signal.fixture_event.incoming
+    key  = self.event.id
+  }
+  merge { newest = max(on.incoming.count) }
+  derived {
+%s
+  }
+}
+`
+
+func testQCForObjectKeyConversion(t *testing.T) {
+	t.Parallel()
+	derived := `    ready = ({for n in [1, 3] : (n >= 2) => n})["true"] == 3
+    low = ({for n in [1, 3] : (n >= 2) => n})["false"] == 1
+    unknown_key = ({for n in [1, 3] : (n >= newest) => n})["true"] == 3`
+	ev := evaluator(t, compileReloadPlan(t, fmt.Sprintf(qcR2GateSource, derived)))
+	var evalErr error
+	got := ev.BuildGateDerivedFunc("gate.archived", replay.EvalContext{}, func(err error) { evalErr = err })(nil)
+	if evalErr != nil {
+		t.Fatalf("derived evaluation returned error: %v", evalErr)
+	}
+	if got.Pins["ready"] != triTrue || got.Pins["low"] != triTrue {
+		t.Fatalf("pins = %v, want ready=true and low=true", got.Pins)
+	}
+	if pin, ok := got.Pins["unknown_key"]; !ok || pin != unknown {
+		t.Fatalf("unknown comparison key pin = %v (present=%t), want TriUnknown", pin, ok)
+	}
+}
+
+func testQCIndexedGateLexicalShadow(t *testing.T) {
+	t.Parallel()
+	derived := `    constant = contains([for gate in [{archived = [{ready = true}]}] : gate.archived[0].ready], true)
+    computed = contains([for i, gate in [{archived = [{ready = true}]}] : gate.archived[i].ready], true)
+    ready = true`
+	source := fmt.Sprintf(qcR2GateSource, derived) + `
+gate "observer" {
+  key_by = number
+  on "incoming" {
+    from = signal.fixture_event.incoming
+    key  = self.event.id
+  }
+  merge { newest = max(on.incoming.count) }
+  derived { unshadowed = gate.archived[0].ready }
+}
+`
+	ev := evaluator(t, compileReloadPlan(t, source))
+	ctx := replay.EvalContext{Gates: map[string]map[string]replay.GateSnapshot{
+		"gate.archived": {"0": {Pins: map[string]gatedomain.TriBool{"ready": triFalse}}},
+	}}
+	var evalErr error
+	archived := ev.BuildGateDerivedFunc("gate.archived", ctx, func(err error) { evalErr = err })(nil)
+	observer := ev.BuildGateDerivedFunc("gate.observer", ctx, func(err error) { evalErr = err })(nil)
+	if evalErr != nil {
+		t.Fatalf("derived evaluation returned error: %v", evalErr)
+	}
+	if archived.Pins["constant"] != triTrue || archived.Pins["computed"] != triTrue {
+		t.Fatalf("shadowed loop pins = %v, want constant=true and computed=true", archived.Pins)
+	}
+	if pin, ok := observer.Pins["unshadowed"]; !ok || pin != triFalse {
+		t.Fatalf("unshadowed explicit lookup pin = %v (present=%t), want TriFalse", pin, ok)
 	}
 }
