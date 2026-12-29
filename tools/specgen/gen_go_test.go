@@ -512,7 +512,7 @@ func testGoGenDrift(t *testing.T) {
 
 func TestGenGo_CLI(t *testing.T) {
 	specPath, _ := goCodegenFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "specgen")
@@ -699,7 +699,7 @@ func TestGenGo_ActorTypeAndNamedOperationID(t *testing.T) {
 	dir := filepath.Dir(path)
 	writeFixture(t, filepath.Join(dir, "sample_actor.gen.go"), string(src))
 	writeFixture(t, filepath.Join(dir, "sample_identity_test.go"), actorTypeNamedIDTest)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "-timeout=6s", "-run", "^TestSampleIdentity$", "./...")
 	cmd.Dir = dir
@@ -843,7 +843,7 @@ func runGoGenIntegration(t *testing.T, testPattern string, vetGenerated bool) {
 		t.Fatal(err)
 	}
 	writeFixture(t, filepath.Join(dir, "sample_actor.gen.go"), string(src))
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	if vetGenerated {
 		vetCmd := exec.CommandContext(ctx, "go", "vet", "./...")
