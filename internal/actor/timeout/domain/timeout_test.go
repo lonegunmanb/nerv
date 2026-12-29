@@ -216,6 +216,64 @@ func TestTimeoutDomain_Clone(t *testing.T) {
 	assertState(t, "clone preserves nil timestamps", (domain.TimeoutState{}).Clone(), domain.TimeoutState{})
 }
 
+func TestTimeoutDomain_RejectedStateIsolation(t *testing.T) {
+	t.Parallel()
+	start := timeoutStart()
+	deadline := start.Add(2 * time.Hour)
+	cfg := domain.TimeoutConfig{After: 2 * time.Hour}
+	armed, armEffect, err := domain.OnCondition(domain.TimeoutState{AuthzEpoch: 4}, true, cfg, start)
+	if err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	assertEffect(t, "arm", armEffect, schedule(1, deadline))
+
+	conditionInput := copyTimeoutFixture(armed)
+	corruptInput := copyTimeoutFixture(armed)
+	corruptInput.ArmedAt = nil
+	revokeInput := copyTimeoutFixture(armed)
+	tests := []struct {
+		name       string
+		input      domain.TimeoutState
+		run        timeoutReducer
+		hasArmedAt bool
+	}{
+		{"rejected condition config", conditionInput, condition(true, domain.TimeoutConfig{}, start.Add(time.Minute)), true},
+		{"rejected corrupt due tick", corruptInput, tick(1, deadline), false},
+		{"rejected stale epoch revoke", revokeInput, revoke(3), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			before := copyTimeoutFixture(tc.input)
+			snapshot, effect, err := tc.run(tc.input)
+			if err == nil {
+				t.Fatal("expected rejected transition")
+			}
+			assertEffect(t, "rejection effect", effect, noEffect())
+			assertState(t, "rejected state", snapshot, before)
+			assertState(t, "input after rejection", tc.input, before)
+
+			if snapshot.ArmedAt != nil {
+				*snapshot.ArmedAt = start.Add(time.Hour)
+			}
+			if snapshot.NextFireAt != nil {
+				*snapshot.NextFireAt = start.Add(time.Minute)
+			}
+
+			assertState(t, "input after mutating rejected snapshot", tc.input, before)
+			if tc.hasArmedAt {
+				if tc.input.ArmedAt == nil || !tc.input.ArmedAt.Equal(start) {
+					t.Fatalf("armed_at = %v, want %v", tc.input.ArmedAt, start)
+				}
+			} else if tc.input.ArmedAt != nil {
+				t.Fatalf("armed_at = %v, want nil", tc.input.ArmedAt)
+			}
+			if tc.input.NextFireAt == nil || !tc.input.NextFireAt.Equal(deadline) {
+				t.Fatalf("next_fire_at = %v, want %v", tc.input.NextFireAt, deadline)
+			}
+		})
+	}
+}
+
 func testTimeoutPointerIsolation(t *testing.T) {
 	t.Parallel()
 	start := timeoutStart()
@@ -230,10 +288,6 @@ func testTimeoutPointerIsolation(t *testing.T) {
 	repeated, expiryEffect, tickErr := domain.OnTick(original, 1, late)
 	assertState(t, "input after reducer calls", original, before)
 
-	// PENDING_IMPL: Returned state and effect dates have independent storage.
-	if isPendingTimeoutStub(scheduleErr) || isPendingTimeoutStub(noOpErr) || isPendingTimeoutStub(tickErr) {
-		t.Skip("pending implementation in next worker")
-	}
 	if scheduleErr != nil || noOpErr != nil || tickErr != nil {
 		t.Fatalf("schedule, early tick, late tick errors = %v, %v, %v", scheduleErr, noOpErr, tickErr)
 	}
@@ -312,20 +366,14 @@ type timeoutResult struct {
 func checkTimeoutSequence(t *testing.T, cur domain.TimeoutState, steps []timeoutStep) {
 	t.Helper()
 	results := make([]timeoutResult, 0, len(steps))
-	pending := false
 	for _, step := range steps {
 		before := copyTimeoutFixture(cur)
 		next, effect, err := step.run(cur)
 		assertState(t, step.name+" input after reducer", cur, before)
 		results = append(results, timeoutResult{next, effect, err})
-		pending = pending || isPendingTimeoutStub(err)
 		cur = next
 	}
 
-	// PENDING_IMPL: Every transition must return the specified value and timer effect.
-	if pending {
-		t.Skip("pending implementation in next worker")
-	}
 	for i, step := range steps {
 		got := results[i]
 		if got.err != nil {
@@ -351,20 +399,11 @@ func checkTimeoutRejections(t *testing.T, tests []timeoutRejection) {
 			_, _, err := tc.run(tc.input)
 			assertState(t, "invalid input after reducer", tc.input, before)
 
-			// PENDING_IMPL: Invalid data must fail closed with an error.
-			if isPendingTimeoutStub(err) {
-				t.Skip("pending implementation in next worker")
-			}
 			if err == nil {
 				t.Fatal("expected invalid input to be rejected")
 			}
 		})
 	}
-}
-
-// PENDING_IMPL: Distinguish the stub from actual validation failures.
-func isPendingTimeoutStub(err error) bool {
-	return err != nil && err.Error() == "timeout reducer not implemented"
 }
 
 func condition(value bool, cfg domain.TimeoutConfig, now time.Time) timeoutReducer {
