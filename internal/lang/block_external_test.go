@@ -19,14 +19,6 @@ import (
 
 const externalFilename = "external.nerv.hcl"
 
-// Keep the pending assertion paths reachable to static analysis.
-func skipExternalImplementation(t *testing.T, pending bool) {
-	t.Helper()
-	if pending {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func externalAttr(name string, typ cty.Type) lang.AttrSchema {
 	return lang.AttrSchema{Name: name, Type: typ, Required: true}
 }
@@ -222,8 +214,6 @@ func TestDecodeExternalBlocks_Examples(t *testing.T) {
 		}
 	}
 	got, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
-	// PENDING_IMPL: verify all kind groups, canonical bindings, raw expressions, and schema snapshots.
-	skipExternalImplementation(t, true)
 	assertExternalResults(t, loaded, reg, got, diags, externalExampleWants())
 	assertDeferredExternalValues(t, got)
 }
@@ -242,8 +232,6 @@ timeout "overdue" {
 	findExternalFixtureBlock(t, loaded.Blocks, []string{"signal", "github_issue_event", "incoming"})
 	reg := externalRegistry(t)
 	got, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
-	// PENDING_IMPL: mixed loader output decodes only the external signal.
-	skipExternalImplementation(t, true)
 	assertExternalResults(t, loaded, reg, got, diags, []externalWant{
 		{address: "signal.github_issue_event.incoming", provider: "provider.github", attrs: map[string]string{"repo": `"demo/repo"`}},
 	})
@@ -259,8 +247,6 @@ func TestDecodeExternalBlocks_SignalExecutionMetadata(t *testing.T) {
 	sdk.Outputs = map[string]cty.Type{"count": cty.Number}
 	registerExternalSchema(t, reg, sdk)
 	got, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
-	// PENDING_IMPL: preserve the execution class and exact output types of both schemas.
-	skipExternalImplementation(t, true)
 	if diags.HasErrors() {
 		t.Fatalf("unexpected external diagnostics: %s", diags.Error())
 	}
@@ -509,12 +495,44 @@ func TestDecodeExternalBlocks_SchemaRejections(t *testing.T) {
 		t.Parallel()
 		loaded, providers := loadExternalFixture(t, validIssue, 1)
 		_, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, nil)
-		// PENDING_IMPL: a real external block cannot be decoded without a schema registry.
-		skipExternalImplementation(t, true)
 		if !diags.HasErrors() {
 			t.Fatal("missing error for nil schema registry")
 		}
 	})
+}
+
+func TestDecodeExternalBlocks_OptionalStaticNullTypeCheck(t *testing.T) {
+	t.Parallel()
+	reg := lang.NewSchemaRegistry()
+	registerExternalSchema(t, reg, externalSchema(lang.KindSignal, "sofa", "sofa_run_event",
+		lang.AttrSchema{Name: "run_id", Type: cty.String}))
+	tests := []struct {
+		name         string
+		expr         string
+		wantRejected bool
+	}{
+		{name: "incompatible tuple null", expr: `true ? null : ["run-207"]`, wantRejected: true},
+		{name: "literal null", expr: `null`},
+		{name: "conditional string null", expr: `true ? null : "run-207"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := `signal "sofa_run_event" "watch" { run_id = ` + tc.expr + ` }`
+			loaded, providers := loadExternalFixture(t, source, 1)
+			got, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
+			if tc.wantRejected {
+				if len(got.Signals) != 0 {
+					t.Fatalf("decoded %d signals for %s, want none", len(got.Signals), tc.expr)
+				}
+				assertExternalDiagnostic(t, diags, loaded.Files[0], "incompatible", "run_id")
+				return
+			}
+			if diags.HasErrors() || len(got.Signals) != 1 {
+				t.Fatalf("decode %s: got %d signals with diagnostics %v; want one clean signal", tc.expr, len(got.Signals), diags)
+			}
+		})
+	}
 }
 
 func TestDecodeExternalBlocks_ProviderRejections(t *testing.T) {
@@ -636,8 +654,6 @@ func runExternalRejections(t *testing.T, tests []externalRejection, checks map[s
 				check(t, loaded, providers)
 			}
 			_, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
-			// PENDING_IMPL: each isolated invalid construct must produce its own source-located error.
-			skipExternalImplementation(t, true)
 			assertExternalDiagnostic(t, diags, loaded.Files[0], tc.message...)
 		})
 	}
@@ -709,8 +725,6 @@ reflex "fixture_action" "with_typed_params" {
 		t.Fatal("fixture must carry Golden meta blocks at both nesting levels without provider declarations")
 	}
 	got, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
-	// PENDING_IMPL: Golden metadata and valid typed attributes pass; Slice 014 owns the timeout cap.
-	skipExternalImplementation(t, true)
 	draftBusiness := map[string]string{"skill_file": `"./skills/draft/SKILL.md"`, "read_repo": `"demo/repo"`, "issue_number": "7"}
 	assertExternalResults(t, loaded, reg, got, diags, []externalWant{
 		{address: "signal.github_issue_event.incoming", provider: "provider.github", attrs: map[string]string{"repo": `"demo/repo"`}},
@@ -767,8 +781,6 @@ signal "github_issue_event" "incoming" {
 	if regErr != nil || !clonedFound || !reflect.DeepEqual(cloned, before) {
 		t.Fatalf("fixture registry operations failed: %v; cloned schema = %#v", regErr, cloned)
 	}
-	// PENDING_IMPL: decoding must coexist with sibling operations, preserve inputs, and return independent snapshots.
-	skipExternalImplementation(t, true)
 	if head == nil || headDiags.HasErrors() || peerDiags.HasErrors() || !reflect.DeepEqual(providers, peers) || len(dag) != 1 || len(headers) != 2 {
 		t.Fatalf("sibling operations changed: head=%v (%v), providers=%v (%v), DAG=%v, headers=%v",
 			head, headDiags, peers, peerDiags, dag, headers)
@@ -825,8 +837,6 @@ signal "github_issue_event" "共有" { repo = "demo/repo" }
 		t.Fatalf("duplicate fixture should load four blocks, got %d", len(invalid.Blocks))
 	}
 	partial, duplicateDiags := lang.DecodeExternalBlocks(invalid.Blocks, nil, reg)
-	// PENDING_IMPL: distinct addresses coexist; a duplicate points to the second file and never appears twice in the result.
-	skipExternalImplementation(t, true)
 	assertExternalDiagnostic(t, duplicateDiags, duplicate, "duplicate", "signal.github_issue_comment.共有")
 	indexExternalResults(t, partial)
 	assertExternalResults(t, valid, reg, got, diags, []externalWant{
@@ -854,8 +864,6 @@ func adversarialExternalReplay(t *testing.T) {
 	}
 	_, badDiags := lang.DecodeExternalBlocks(invalid.Blocks, providers, reg)
 	got, goodDiags := lang.DecodeExternalBlocks(fixed.Blocks, providers, reg)
-	// PENDING_IMPL: a rejected literal leaves the original input and registry usable for the same address.
-	skipExternalImplementation(t, true)
 	assertExternalDiagnostic(t, badDiags, invalid.Files[0], "repo")
 	after, ok := reg.Lookup(lang.KindSignal, "github_issue_event")
 	if !ok || !reflect.DeepEqual(before, after) {
@@ -896,8 +904,6 @@ reflex "sofa_new_run" "start_slice_208" {
 	}
 	reg := externalRegistry(t)
 	got, diags := lang.DecodeExternalBlocks(dag, providers, reg)
-	// PENDING_IMPL: both omitted and explicit default provider bindings work in a provider-free module.
-	skipExternalImplementation(t, true)
 	assertExternalResults(t, loaded, reg, got, diags, []externalWant{
 		{address: "signal.sofa_run_event.watch_207", provider: "provider.sofa", attrs: map[string]string{"run_id": `"run-207"`}},
 		{address: "reflex.sofa_new_run.start_slice_208", provider: "provider.sofa", on: "signal.sofa_run_event.watch_207",
