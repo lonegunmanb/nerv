@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,10 +38,32 @@ func TestGateActor_Adversarial(t *testing.T) {
 	t.Run("FailNextSaveRollsBackBothKeys", testFailedSave)
 	t.Run("ConflictBlocksEmitAndGC", testConflict)
 	t.Run("ConflictPreservesPendingHead", testConflictWithPendingHead)
+	t.Run("SecondRisingWhileOutboxPending", testSecondRisingWhileOutboxPending)
+	t.Run("RejectedRouteRetry", testRejectedRouteRetry)
 	t.Run("ReopenClearsResolution", testReopen)
 	t.Run("DomainReadFailureLeavesBothKeysUntouched", testDomainReadFailure)
 	t.Run("ResolvedGC", testResolvedGC)
 	t.Run("SQLiteColdRestart", testColdRestart)
+}
+
+func TestGateSpecContractReachable(t *testing.T) {
+	t.Parallel()
+	var gate actors.Gate
+	if !gate.Inv_ConflictBlocksEmit() || !gate.Inv_ActiveNeverGCed() || !gate.Live_OutboxDrains() {
+		t.Fatal("zero-value Gate spec properties must hold")
+	}
+	requireSpecPanic(t, func() { _, _ = gate.ApplyEvent(actors.GateApplyReq{}) })
+	requireSpecPanic(t, func() { _, _ = gate.TryGC(actors.GateGCReq{}) })
+}
+
+func requireSpecPanic(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected zero-value Gate spec with nil domain to panic")
+		}
+	}()
+	fn()
 }
 
 type actorInvoker func(context.Context, string, string, string, []byte) ([]byte, error)
@@ -122,7 +145,7 @@ func testAtomicOutboxAndRelay(t *testing.T) {
 	requireGateSuccess(t, sm.Flush(ctx))
 	env, state := readGate(t, sm)
 	head := requireGateHead(t, env, req)
-	if sm.SaveCount() != startSaves+1 || env.Control != (actors.GateControl{Phase: actors.GateActive, LastActionEmitted: true}) ||
+	if sm.SaveCount() != startSaves+1 || env.Control != (actors.GateControl{Phase: actors.GateActive, LastActionEmitted: true, PendingBurst: 1}) ||
 		state.Pins["ready"] != domain.TriTrue || string(state.Slots["evidence"].ValueJSON) != "true" || state.Slots["decision"].Rev != 2 {
 		t.Fatalf("expected control, facts and outbox committed by one save; saves=%d, control=%+v, domain=%+v", sm.SaveCount()-startSaves, env.Control, state)
 	}
@@ -190,7 +213,7 @@ func testFailedSave(t *testing.T) {
 	}
 	ackHead(t, actor, head)
 	drained, _ := readGate(t, sm)
-	if len(drained.Outbox) != 0 || drained.Control != (actors.GateControl{Phase: actors.GateActive, LastActionEmitted: true}) {
+	if len(drained.Outbox) != 0 || drained.Control != (actors.GateControl{Phase: actors.GateActive, LastActionEmitted: true, PendingBurst: 1}) {
 		t.Fatalf("expected emission history after acknowledgment and before replay: %+v", drained)
 	}
 	duplicate := applyEvent(t, t.Context(), actor, req)
@@ -309,14 +332,14 @@ func testConflictWithPendingHead(t *testing.T) {
 	requireFirstApply(t, err)
 	env, _ := readGate(t, sm)
 	head := requireGateHead(t, env, req)
-	if !slices.Equal(got.Rising, []string{"ready"}) || env.Control != (actors.GateControl{Phase: actors.GateActive, LastActionEmitted: true}) ||
+	if !slices.Equal(got.Rising, []string{"ready"}) || env.Control != (actors.GateControl{Phase: actors.GateActive, LastActionEmitted: true, PendingBurst: 1}) ||
 		len(sent) != 1 || !reflect.DeepEqual(sent[0], head) {
 		t.Fatalf("expected a committed rising event before conflict: response=%+v envelope=%+v publications=%+v", got, env, sent)
 	}
 
 	resp := applyEvent(t, t.Context(), actor, gateEvent("same-revision-conflict", revision("decision", 7, `"pending"`)))
 	after, facts := readGate(t, sm)
-	if !resp.Conflict || len(resp.Rising) != 0 || after.Control != (actors.GateControl{Phase: actors.GateConflict}) ||
+	if !resp.Conflict || len(resp.Rising) != 0 || after.Control != (actors.GateControl{Phase: actors.GateConflict, PendingBurst: 1}) ||
 		after.NextOutboxSeq != env.NextOutboxSeq || !reflect.DeepEqual(after.Outbox, env.Outbox) ||
 		!facts.Conflict || facts.Slots["decision"].Rev != 7 || !facts.Slots["decision"].Conflict || facts.Slots["evidence"].Conflict {
 		t.Fatalf("conflict changed the pending head or retained stale control: response=%+v envelope=%+v domain=%+v", resp, after, facts)
@@ -326,6 +349,91 @@ func testConflictWithPendingHead(t *testing.T) {
 		if !reflect.DeepEqual(publication, head) {
 			t.Fatalf("conflict published a new message: %+v; expected only retries of %+v", publication, head)
 		}
+	}
+}
+
+func testSecondRisingWhileOutboxPending(t *testing.T) {
+	t.Parallel()
+	h := memGate(nil, retainOutbox)
+	sm, actor := h.State(gateID), h.GetOrCreate(gateID)
+	requireEmptyGate(t, sm)
+	first := gateEvent("rise-1", revision("evidence", 1, `true`), revision("decision", 1, `"ready"`))
+	firstApply(t, t.Context(), actor, first)
+
+	drop := gateEvent("fall", revision("evidence", 2, `false`))
+	applyEvent(t, t.Context(), actor, drop)
+
+	second := gateEvent("rise-2", revision("evidence", 3, `true`))
+	got := applyEvent(t, t.Context(), actor, second)
+	env, facts := readGate(t, sm)
+	if !slices.Equal(got.Rising, []string{"ready"}) || len(env.Outbox) != 2 ||
+		env.Outbox[0].OperationID != "rise-1" || env.Outbox[1].OperationID != "rise-2" ||
+		facts.Slots["evidence"].Rev != 3 || facts.Pins["ready"] != domain.TriTrue {
+		t.Fatalf("second rising with pending head did not commit FIFO notifications: response=%+v envelope=%+v domain=%+v", got, env, facts)
+	}
+
+	dropAgain := gateEvent("fall-2", revision("evidence", 4, `false`))
+	applyEvent(t, t.Context(), actor, dropAgain)
+	before, beforeFacts := readGate(t, sm)
+	third := gateEvent("rise-3", revision("evidence", 5, `true`))
+	_, err := actor.ApplyEvent(t.Context(), third)
+	if !errors.Is(err, actorrt.ErrPreconditionFailed) {
+		t.Fatalf("third rising with full burst returned %v, want ErrPreconditionFailed", err)
+	}
+	after, afterFacts := readGate(t, sm)
+	if !reflect.DeepEqual(after, before) || !reflect.DeepEqual(afterFacts, beforeFacts) || afterFacts.Pins["ready"] != domain.TriFalse {
+		t.Fatalf("rejected third rising leaked staged state: before=%+v %+v; after=%+v %+v", before, beforeFacts, after, afterFacts)
+	}
+
+	ackHead(t, actor, env.Outbox[0])
+	ackHead(t, actor, env.Outbox[1])
+	drained, _ := readGate(t, sm)
+	if len(drained.Outbox) != 0 {
+		t.Fatalf("ACKs did not drain the two-item burst: %+v", drained)
+	}
+	got = applyEvent(t, t.Context(), actor, third)
+	retried, retriedFacts := readGate(t, sm)
+	if !slices.Equal(got.Rising, []string{"ready"}) || len(retried.Outbox) != 1 ||
+		retried.Outbox[0].OperationID != "rise-3" || retriedFacts.Pins["ready"] != domain.TriTrue || retriedFacts.Slots["evidence"].Rev != 5 {
+		t.Fatalf("retry after drain did not commit the rising edge: response=%+v envelope=%+v domain=%+v", got, retried, retriedFacts)
+	}
+}
+
+func testRejectedRouteRetry(t *testing.T) {
+	t.Parallel()
+	var published int
+	h := memGate(nil, func(context.Context, protocol.OutboxEnvelope) error { published++; return nil })
+	sm, actor := h.State(gateID), h.GetOrCreate(gateID)
+	requireEmptyGate(t, sm)
+
+	baseline := gateEvent("baseline", revision("evidence", 1, `true`), revision("decision", 1, `"pending"`))
+	firstApply(t, t.Context(), actor, baseline)
+	beforeEnv, beforeFacts := readGate(t, sm)
+	if len(beforeEnv.Outbox) != 0 || published != 0 || beforeFacts.Slots["decision"].Rev != 1 {
+		t.Fatalf("unexpected baseline before route rejection: envelope=%+v domain=%+v published=%d", beforeEnv, beforeFacts, published)
+	}
+	saves, flushes := sm.SaveCount(), sm.FlushCount()
+
+	req := gateEvent("ready", revision("decision", 2, `"ready"`))
+	req.DownstreamID = " "
+	_, err := actor.ApplyEvent(t.Context(), req)
+	if err == nil || !strings.Contains(err.Error(), "target_actor_id") {
+		t.Fatalf("blank route: got %v, want target_actor_id validation error", err)
+	}
+	afterEnv, afterFacts := readGate(t, sm)
+	if !reflect.DeepEqual(afterEnv, beforeEnv) || !reflect.DeepEqual(afterFacts, beforeFacts) ||
+		published != 0 || sm.SaveCount() != saves || sm.FlushCount() != flushes {
+		t.Fatalf("rejected route leaked state or published: before=%+v %+v; after=%+v %+v; published=%d saves=%d flushes=%d",
+			beforeEnv, beforeFacts, afterEnv, afterFacts, published, sm.SaveCount()-saves, sm.FlushCount()-flushes)
+	}
+
+	req.DownstreamID = reflexID
+	got := applyEvent(t, t.Context(), actor, req)
+	requireGateSuccess(t, sm.Flush(t.Context()))
+	env, facts := readGate(t, sm)
+	if !slices.Equal(got.Rising, []string{"ready"}) || len(env.Outbox) != 1 ||
+		env.Outbox[0].OperationID != "ready" || facts.Slots["decision"].Rev != 2 || published != 1 {
+		t.Fatalf("corrected retry lost the edge: response=%+v envelope=%+v domain=%+v published=%d", got, env, facts, published)
 	}
 }
 
@@ -339,7 +447,7 @@ func testReopen(t *testing.T) {
 	resolved := gateResolution()
 	applyEvent(t, t.Context(), actor, resolved)
 	env, facts := readGate(t, sm)
-	if env.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true}) ||
+	if env.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true, PendingBurst: 1}) ||
 		facts.ResolvedAt == nil || !facts.ResolvedAt.Equal(resolved.LogicalNow) || facts.Pins["ready"] != domain.TriTrue {
 		t.Fatalf("expected a resolved gate before reopening: %+v %+v", env, facts)
 	}
@@ -368,7 +476,7 @@ func testResolvedGC(t *testing.T) {
 	applyEvent(t, t.Context(), actor, resolved)
 	env, state := readGate(t, sm)
 	head := requireGateHead(t, env, req)
-	if env.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true}) ||
+	if env.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true, PendingBurst: 1}) ||
 		state.ResolvedAt == nil || !state.ResolvedAt.Equal(resolved.LogicalNow) {
 		t.Fatalf("expected resolved gate with pending outbox: %+v %+v", env, state)
 	}
@@ -463,7 +571,7 @@ func testColdRestart(t *testing.T) {
 	got, err := invokeApply(t, actor, replay)
 	requireGateSuccess(t, err)
 	drained, after := readGate(t, sm)
-	if len(got.Rising) != 0 || len(drained.Outbox) != 0 || drained.Control != env.Control ||
+	if len(got.Rising) != 0 || len(drained.Outbox) != 0 || drained.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true}) ||
 		drained.NextOutboxSeq != env.NextOutboxSeq || !reflect.DeepEqual(after, state) {
 		t.Fatalf("restart lost facts or re-emitted after ack and duplicate: response=%+v envelope=%+v domain=%+v", got, drained, after)
 	}
@@ -498,7 +606,7 @@ func writeAndCloseGate(t *testing.T, path string, req actors.GateApplyReq) (gate
 	applyEvent(t, t.Context(), actor, resolved)
 	env, state := readGate(t, sm)
 	requireGateHead(t, env, req)
-	if env.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true}) ||
+	if env.Control != (actors.GateControl{Phase: actors.GateResolved, EverResolved: true, PendingBurst: 1}) ||
 		state.ResolvedAt == nil || !state.ResolvedAt.Equal(resolved.LogicalNow) || state.Pins["ready"] != domain.TriTrue ||
 		state.Slots["decision"].Rev != 4 || string(state.Slots["closed"].ValueJSON) != "true" {
 		t.Fatalf("SQLite baseline is missing control, slots, pins or resolution timestamp: %+v %+v", env, state)
@@ -594,10 +702,6 @@ func invokeApply(t *testing.T, actor *gate.GateActor, req actors.GateApplyReq) (
 
 func requireFirstApply(t *testing.T, err error) {
 	t.Helper()
-	// PENDING_IMPL: Enable actor assertions once the first real ApplyEvent turn is available.
-	if errors.Is(err, gate.ErrPendingImplementation) {
-		t.Skip("pending implementation in next worker")
-	}
 	requireGateSuccess(t, err)
 }
 

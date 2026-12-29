@@ -164,10 +164,6 @@ func gateFormalInputs(t *testing.T) (tlcrunner.RunOptions, []byte, []byte) {
 	}
 	model, modelErr := os.ReadFile(opts.TLAPath)
 	cfg, cfgErr := os.ReadFile(opts.CFGPath)
-	// PENDING_IMPL: Check the generated model and its proof after specgen runs.
-	if errors.Is(modelErr, os.ErrNotExist) && errors.Is(cfgErr, os.ErrNotExist) {
-		t.Skip("pending implementation in next worker")
-	}
 	if modelErr != nil || cfgErr != nil {
 		t.Fatalf("read generated Gate model and cfg: %v; %v", modelErr, cfgErr)
 	}

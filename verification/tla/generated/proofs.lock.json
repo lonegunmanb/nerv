@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "models": {
+    "Gate": {
+      "fingerprint": "sha256:073fa18d94336540f1fa678e780b622a071a972fe9d61975d43464ab61867ab4",
+      "distinct_states": 24,
+      "verified_at": "2026-12-29T22:48:56Z"
+    }
+  }
+}
