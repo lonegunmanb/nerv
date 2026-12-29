@@ -2,6 +2,9 @@ package domain
 
 import (
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/protocol"
@@ -97,7 +100,11 @@ type ReconcileInput struct {
 	ErrorMessage string           `json:"error_message,omitempty"`
 }
 
-const pendingReflex = "reflex domain implementation pending"
+const (
+	reasonAuthzRevokedOrStale = "authz_revoked_or_stale"
+	reasonConditionFalse      = "condition_false"
+	reasonDependencyChanged   = "dependency_changed"
+)
 
 func (s ReflexState) Clone() ReflexState {
 	next := s
@@ -108,18 +115,262 @@ func (s ReflexState) Clone() ReflexState {
 	return next
 }
 
-func EvaluateAndDispatch(cur ReflexState, _ protocol.CausalEnvelope, _ IdempotencyMode, _ RequireSnapshot, _ time.Time) (ReflexState, ReflexDecision, error) {
-	return cur, ReflexDecision{}, errors.New(pendingReflex)
+func EvaluateAndDispatch(cur ReflexState, causal protocol.CausalEnvelope, mode IdempotencyMode, req RequireSnapshot, logicalNow time.Time) (ReflexState, ReflexDecision, error) {
+	normalized, now, err := prepareState(cur, logicalNow)
+	if err != nil {
+		return cur, ReflexDecision{}, err
+	}
+	if err := causal.Validate(); err != nil {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: invalid causal envelope: %w", err)
+	}
+	if !validIdempotencyMode(mode) {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: invalid idempotency mode %q", mode)
+	}
+	if cur.OperationID != "" && cur.OperationID != causal.OperationID {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: operation id %q does not match %q", causal.OperationID, cur.OperationID)
+	}
+	if normalized.Phase != PhaseIdle {
+		return normalized, ReflexDecision{Kind: DecisionNoOp}, nil
+	}
+	if reason := requireFailureReason(cur, causal, req); reason != "" {
+		next := normalized
+		next.Phase = PhaseAborted
+		next.OperationID = causal.OperationID
+		next.Causal = causal
+		next.UpdatedAt = &now
+		return next, ReflexDecision{Kind: DecisionAbort, Reason: reason}, nil
+	}
+	next := normalized
+	next.Phase = PhaseDispatched
+	next.OperationID = causal.OperationID
+	next.Mode = mode
+	next.Causal = causal
+	if causal.AuthzEpoch > next.MinAuthzEpoch {
+		next.MinAuthzEpoch = causal.AuthzEpoch
+	}
+	next.Attempt = 1
+	next.UpdatedAt = &now
+	return next, ReflexDecision{Kind: DecisionExecute}, nil
 }
 
-func OnReceipt(cur ReflexState, _ ReceiptInput, _ time.Time) (ReflexState, ReflexDecision, error) {
-	return cur, ReflexDecision{}, errors.New(pendingReflex)
+func OnReceipt(cur ReflexState, receipt ReceiptInput, logicalNow time.Time) (ReflexState, ReflexDecision, error) {
+	normalized, now, err := prepareState(cur, logicalNow)
+	if err != nil {
+		return cur, ReflexDecision{}, err
+	}
+	if strings.TrimSpace(receipt.OperationID) == "" {
+		return cur, ReflexDecision{}, errors.New("reflex: receipt operation_id must be non-blank")
+	}
+	if !validReceiptOutcome(receipt.Outcome) {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: invalid receipt outcome %q", receipt.Outcome)
+	}
+	if cur.OperationID != "" && receipt.OperationID != cur.OperationID {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: receipt operation id %q does not match %q", receipt.OperationID, cur.OperationID)
+	}
+	if normalized.Phase != PhaseDispatched && normalized.Phase != PhaseReconciling {
+		return normalized, ReflexDecision{Kind: DecisionNoOp}, nil
+	}
+	if cur.OperationID == "" {
+		return cur, ReflexDecision{}, errors.New("reflex: active receipt requires operation_id")
+	}
+	if !validIdempotencyMode(cur.Mode) {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: active receipt has invalid idempotency mode %q", cur.Mode)
+	}
+	next := normalized
+	var decision ReflexDecision
+	switch receipt.Outcome {
+	case OutcomeSucceeded:
+		next.Phase = PhaseSucceeded
+		next.RemoteRef = receipt.RemoteRef
+		decision = ReflexDecision{Kind: DecisionEmitSucceeded}
+	case OutcomeConflict:
+		next.Phase = PhaseAborted
+		next.LastError = receipt.ErrorMessage
+		decision = ReflexDecision{Kind: DecisionAbort}
+	case OutcomeFatalError:
+		next.Phase = PhaseManualReview
+		next.LastError = receipt.ErrorMessage
+		decision = ReflexDecision{Kind: DecisionManualReview}
+	case OutcomeRetryableError, OutcomeLost:
+		decision = reduceUncertainReceipt(&next, cur.Mode, cur.Revoked, receipt)
+	}
+	next.UpdatedAt = &now
+	return next, decision, nil
 }
 
-func OnReconcileResult(cur ReflexState, _ ReconcileInput, _ time.Time) (ReflexState, ReflexDecision, error) {
-	return cur, ReflexDecision{}, errors.New(pendingReflex)
+func OnReconcileResult(cur ReflexState, res ReconcileInput, logicalNow time.Time) (ReflexState, ReflexDecision, error) {
+	normalized, now, err := prepareState(cur, logicalNow)
+	if err != nil {
+		return cur, ReflexDecision{}, err
+	}
+	if strings.TrimSpace(res.OperationID) == "" {
+		return cur, ReflexDecision{}, errors.New("reflex: reconcile operation_id must be non-blank")
+	}
+	if !validReconcileOutcome(res.Outcome) {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: invalid reconcile outcome %q", res.Outcome)
+	}
+	if cur.OperationID != "" && res.OperationID != cur.OperationID {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: reconcile operation id %q does not match %q", res.OperationID, cur.OperationID)
+	}
+	if normalized.Phase != PhaseUnknown && normalized.Phase != PhaseReconciling {
+		return normalized, ReflexDecision{Kind: DecisionNoOp}, nil
+	}
+	if cur.OperationID == "" {
+		return cur, ReflexDecision{}, errors.New("reflex: active reconcile requires operation_id")
+	}
+	if !validIdempotencyMode(cur.Mode) {
+		return cur, ReflexDecision{}, fmt.Errorf("reflex: active reconcile has invalid idempotency mode %q", cur.Mode)
+	}
+	next := normalized
+	var decision ReflexDecision
+	switch res.Outcome {
+	case ReconcileConfirmedSucceeded:
+		next.Phase = PhaseSucceeded
+		next.RemoteRef = res.RemoteRef
+		decision = ReflexDecision{Kind: DecisionEmitSucceeded}
+	case ReconcileConfirmedNotExecuted:
+		decision = reduceNotExecutedReconcile(&next, cur.Mode, cur.Revoked)
+	case ReconcileStillPending:
+		next.Phase = PhaseReconciling
+		decision = ReflexDecision{Kind: DecisionReconcile}
+	case ReconcileIndeterminate:
+		next.Phase = PhaseManualReview
+		next.LastError = res.ErrorMessage
+		decision = ReflexDecision{Kind: DecisionManualReview}
+	}
+	next.UpdatedAt = &now
+	return next, decision, nil
 }
 
-func OnRevoke(cur ReflexState, _ uint64, _ time.Time) (ReflexState, error) {
-	return cur, errors.New(pendingReflex)
+func OnRevoke(cur ReflexState, newAuthzEpoch uint64, logicalNow time.Time) (ReflexState, error) {
+	normalized, now, err := prepareState(cur, logicalNow)
+	if err != nil {
+		return cur, err
+	}
+	if newAuthzEpoch == 0 {
+		return cur, errors.New("reflex: revoke authz epoch must be greater than zero")
+	}
+	if newAuthzEpoch < cur.MinAuthzEpoch || newAuthzEpoch < cur.Causal.AuthzEpoch {
+		return cur, fmt.Errorf("reflex: revoke authz epoch %d rolls back current epoch", newAuthzEpoch)
+	}
+	next := normalized
+	next.Revoked = true
+	next.MinAuthzEpoch = newAuthzEpoch
+	next.UpdatedAt = &now
+	return next, nil
+}
+
+func prepareState(cur ReflexState, logicalNow time.Time) (ReflexState, time.Time, error) {
+	phase, err := normalizePhase(cur.Phase)
+	if err != nil {
+		return cur, time.Time{}, err
+	}
+	if logicalNow.IsZero() {
+		return cur, time.Time{}, errors.New("reflex: logicalNow must be non-zero")
+	}
+	next := cur
+	next.Phase = phase
+	return next, logicalNow.UTC(), nil
+}
+
+func normalizePhase(phase ReflexPhase) (ReflexPhase, error) {
+	switch phase {
+	case "":
+		return PhaseIdle, nil
+	case PhaseIdle, PhaseDispatched, PhaseUnknown, PhaseReconciling, PhaseSucceeded, PhaseAborted, PhaseManualReview:
+		return phase, nil
+	default:
+		return phase, fmt.Errorf("reflex: unknown phase %q", phase)
+	}
+}
+
+func validIdempotencyMode(mode IdempotencyMode) bool {
+	switch mode {
+	case ModeIdempotent, ModeReconcilable, ModeNonReplayable:
+		return true
+	default:
+		return false
+	}
+}
+
+func validReceiptOutcome(outcome ReceiptOutcome) bool {
+	switch outcome {
+	case OutcomeSucceeded, OutcomeConflict, OutcomeRetryableError, OutcomeFatalError, OutcomeLost:
+		return true
+	default:
+		return false
+	}
+}
+
+func validReconcileOutcome(outcome ReconcileOutcome) bool {
+	switch outcome {
+	case ReconcileConfirmedSucceeded, ReconcileConfirmedNotExecuted, ReconcileStillPending, ReconcileIndeterminate:
+		return true
+	default:
+		return false
+	}
+}
+
+func requireFailureReason(cur ReflexState, causal protocol.CausalEnvelope, req RequireSnapshot) string {
+	if cur.Revoked || req.RuleRevoked || req.ActiveAuthzEpoch == 0 ||
+		causal.AuthzEpoch != req.ActiveAuthzEpoch ||
+		(cur.MinAuthzEpoch > 0 && causal.AuthzEpoch < cur.MinAuthzEpoch) {
+		return reasonAuthzRevokedOrStale
+	}
+	if !req.ConditionMet {
+		return reasonConditionFalse
+	}
+	keys := make([]string, 0, len(req.ExpectedDigests))
+	for key := range req.ExpectedDigests {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		expected := req.ExpectedDigests[key]
+		if strings.TrimSpace(key) == "" || strings.TrimSpace(expected) == "" {
+			return reasonDependencyChanged
+		}
+		current, ok := req.CurrentDigests[key]
+		if !ok || current != expected {
+			return reasonDependencyChanged
+		}
+	}
+	return ""
+}
+
+func reduceUncertainReceipt(next *ReflexState, mode IdempotencyMode, revoked bool, receipt ReceiptInput) ReflexDecision {
+	if mode == ModeNonReplayable {
+		next.Phase = PhaseUnknown
+		next.LastError = receipt.ErrorMessage
+		return ReflexDecision{Kind: DecisionManualReview}
+	}
+	if revoked {
+		if receipt.Outcome == OutcomeLost {
+			next.Phase = PhaseReconciling
+			return ReflexDecision{Kind: DecisionReconcile}
+		}
+		next.Phase = PhaseAborted
+		return ReflexDecision{Kind: DecisionAbort}
+	}
+	if mode == ModeIdempotent {
+		next.Phase = PhaseDispatched
+		next.Attempt++
+		return ReflexDecision{Kind: DecisionExecute}
+	}
+	next.Phase = PhaseReconciling
+	return ReflexDecision{Kind: DecisionReconcile}
+}
+
+func reduceNotExecutedReconcile(next *ReflexState, mode IdempotencyMode, revoked bool) ReflexDecision {
+	if revoked {
+		next.Phase = PhaseAborted
+		return ReflexDecision{Kind: DecisionAbort}
+	}
+	if mode == ModeNonReplayable {
+		next.Phase = PhaseManualReview
+		return ReflexDecision{Kind: DecisionManualReview}
+	}
+	next.Phase = PhaseDispatched
+	next.Attempt++
+	return ReflexDecision{Kind: DecisionExecute}
 }

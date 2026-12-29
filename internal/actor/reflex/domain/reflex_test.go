@@ -2,7 +2,6 @@ package domain_test
 
 import (
 	"encoding/json"
-	"flag"
 	"maps"
 	"reflect"
 	"testing"
@@ -11,15 +10,6 @@ import (
 	"github.com/lonegunmanb/nerv/internal/actor/reflex/domain"
 	"github.com/lonegunmanb/nerv/internal/protocol"
 )
-
-var runPendingReflex = flag.Bool("run-reflex-pending", false, "enable assertions for the pending reflex reducers")
-
-func skipPendingReflex(t *testing.T) {
-	t.Helper()
-	if !*runPendingReflex {
-		t.Skip("pending implementation in next worker")
-	}
-}
 
 func TestReflexDomain_Adversarial(t *testing.T) {
 	// Probe 1: revoke_then_late_receipt interleaves revoke, dispatch, and receipt reducers.
@@ -41,8 +31,6 @@ func TestEvaluateAndDispatch(t *testing.T) {
 	now := reflexTime()
 	t.Run("dispatch_and_replay", func(t *testing.T) {
 		next, decision, err := domain.EvaluateAndDispatch(domain.ReflexState{}, causal, domain.ModeIdempotent, validRequire(causal), now)
-		// PENDING_IMPL: successful dispatch and idempotent replay.
-		skipPendingReflex(t)
 		assertTransition(t, next, decision, err, domain.PhaseDispatched, domain.DecisionExecute, 1, now)
 		if next.Causal != causal || next.OperationID != causal.OperationID || next.Mode != domain.ModeIdempotent || next.MinAuthzEpoch != causal.AuthzEpoch {
 			t.Fatalf("dispatch did not retain identity, mode, and authorization floor: %+v", next)
@@ -89,8 +77,6 @@ func TestEvaluateAndDispatch(t *testing.T) {
 				expected, current := maps.Clone(req.ExpectedDigests), maps.Clone(req.CurrentDigests)
 				cur := domain.ReflexState{Phase: domain.PhaseIdle, Revoked: tc.revoked, MinAuthzEpoch: tc.floor}
 				next, decision, err := domain.EvaluateAndDispatch(cur, causal, domain.ModeReconcilable, req, now)
-				// PENDING_IMPL: first failing guard wins and prevents dispatch.
-				skipPendingReflex(t)
 				assertTransition(t, next, decision, err, domain.PhaseAborted, domain.DecisionAbort, 0, now)
 				if decision.Reason != tc.reason || next.OperationID != causal.OperationID || next.Causal != causal {
 					t.Fatalf("abort reason %q, want %q, with original causal envelope: %+v", decision.Reason, tc.reason, next)
@@ -135,8 +121,6 @@ func TestOnReceipt_IdempotencyModes(t *testing.T) {
 			cur.Revoked = tc.revoked
 			receipt := domain.ReceiptInput{OperationID: cur.OperationID, Outcome: tc.outcome, ErrorMessage: tc.message}
 			next, decision, err := domain.OnReceipt(cur, receipt, reflexTime())
-			// PENDING_IMPL: each mode routes receipt outcomes without unsafe replay.
-			skipPendingReflex(t)
 			assertTransition(t, next, decision, err, tc.phase, tc.kind, tc.attempt, reflexTime())
 			assertSameOperation(t, next, cur)
 			if tc.lastErr && next.LastError != receipt.ErrorMessage {
@@ -175,8 +159,6 @@ func TestOnReconcileResult(t *testing.T) {
 			cur.Phase = tc.from
 			result := domain.ReconcileInput{OperationID: cur.OperationID, Outcome: tc.outcome, ErrorMessage: "remote result inconclusive"}
 			next, decision, err := domain.OnReconcileResult(cur, result, reflexTime())
-			// PENDING_IMPL: reconciliation applies the outcome without losing causal state.
-			skipPendingReflex(t)
 			assertTransition(t, next, decision, err, tc.phase, tc.kind, tc.attempt, reflexTime())
 			assertSameOperation(t, next, cur)
 			if tc.outcome == domain.ReconcileIndeterminate && next.LastError != result.ErrorMessage {
@@ -191,8 +173,6 @@ func testRevokeThenLateReceipt(t *testing.T) {
 	cur := inFlight(t, domain.ModeIdempotent)
 	epoch := cur.Causal.AuthzEpoch + 1
 	revoked, err := domain.OnRevoke(cur, epoch, now)
-	// PENDING_IMPL: revocation preserves active work and blocks fresh dispatch.
-	skipPendingReflex(t)
 	assertRevoked(t, revoked, err, cur, domain.PhaseDispatched, epoch, now)
 
 	// A fresh dispatch after idle revocation must be rejected even with a current epoch.
@@ -225,8 +205,6 @@ func testOperationIDIsolation(t *testing.T) {
 	causal.OperationID += "-other"
 	now := reflexTime()
 	next, _, err := domain.EvaluateAndDispatch(cur, causal, cur.Mode, validRequire(causal), now)
-	// PENDING_IMPL: messages for another operation cannot change the current one.
-	skipPendingReflex(t)
 	assertRejected(t, next, err, cur)
 
 	for _, id := range []string{"", " \t", causal.OperationID} {
@@ -252,8 +230,6 @@ func testRevokedLossReconciles(t *testing.T) {
 			then := now.Add(time.Second)
 			lost := domain.ReceiptInput{OperationID: cur.OperationID, Outcome: domain.OutcomeLost, ErrorMessage: "link lost"}
 			reconciling, decision, err := domain.OnReceipt(revoked, lost, then)
-			// PENDING_IMPL: both modes must reconcile a revoked lost receipt without writing again.
-			skipPendingReflex(t)
 			assertRevoked(t, revoked, revokeErr, cur, domain.PhaseDispatched, epoch, now)
 			assertTransition(t, reconciling, decision, err, domain.PhaseReconciling, domain.DecisionReconcile, 1, then)
 			assertSameOperation(t, reconciling, revoked)
@@ -287,8 +263,6 @@ func testCorruptStateAndReplay(t *testing.T) {
 		now := reflexTime()
 		receipt := domain.ReceiptInput{OperationID: cur.OperationID, Outcome: domain.OutcomeSucceeded, RemoteRef: "original"}
 		settled, decision, err := domain.OnReceipt(cur, receipt, now)
-		// PENDING_IMPL: late duplicates cannot update timestamps, attempts, or remote reference.
-		skipPendingReflex(t)
 		assertTransition(t, settled, decision, err, domain.PhaseSucceeded, domain.DecisionEmitSucceeded, 1, now)
 		if settled.RemoteRef != receipt.RemoteRef {
 			t.Fatalf("settled reference = %q, want %q", settled.RemoteRef, receipt.RemoteRef)
@@ -325,8 +299,6 @@ func testJSONResume(t *testing.T) {
 	}
 	now := reflexTime()
 	next, decision, err := domain.OnReceipt(cur, receipt, now)
-	// PENDING_IMPL: a deserialized revoked operation absorbs and retains its late success.
-	skipPendingReflex(t)
 	assertTransition(t, next, decision, err, domain.PhaseSucceeded, domain.DecisionEmitSucceeded, 1, now)
 	assertSameOperation(t, next, cur)
 	encoded, err := json.Marshal(next)
@@ -352,21 +324,15 @@ func testInvalidInputs(t *testing.T) {
 		causal := cur.Causal
 		causal.PlanRevision = " \t"
 		next, _, err := domain.EvaluateAndDispatch(domain.ReflexState{}, causal, cur.Mode, validRequire(causal), now)
-		// PENDING_IMPL: invalid causal envelopes fail closed before dispatch.
-		skipPendingReflex(t)
 		assertRejected(t, next, err, domain.ReflexState{})
 	})
 	t.Run("invalid_dispatch_mode", func(t *testing.T) {
 		next, _, err := domain.EvaluateAndDispatch(domain.ReflexState{}, cur.Causal, "invalid", validRequire(cur.Causal), now)
-		// PENDING_IMPL: an unknown execution mode cannot dispatch.
-		skipPendingReflex(t)
 		assertRejected(t, next, err, domain.ReflexState{})
 	})
 	t.Run("invalid_outcomes", func(t *testing.T) {
 		receipt := domain.ReceiptInput{OperationID: cur.OperationID, Outcome: "invalid"}
 		next, _, err := domain.OnReceipt(cur, receipt, now)
-		// PENDING_IMPL: malformed outcomes cannot change active state.
-		skipPendingReflex(t)
 		assertRejected(t, next, err, cur)
 		reconciling := cur
 		reconciling.Phase = domain.PhaseReconciling
@@ -378,8 +344,6 @@ func testInvalidInputs(t *testing.T) {
 		belowCausal := cur
 		belowCausal.MinAuthzEpoch = 0 // Isolate the causal epoch check.
 		next, err := domain.OnRevoke(belowCausal, belowCausal.Causal.AuthzEpoch-1, now)
-		// PENDING_IMPL: revoke rejects zero and rollback against either epoch source.
-		skipPendingReflex(t)
 		assertRejected(t, next, err, belowCausal)
 		aboveCausal := cur
 		aboveCausal.MinAuthzEpoch = cur.Causal.AuthzEpoch + 2
@@ -418,8 +382,6 @@ func testInvalidStateAndTime(t *testing.T) {
 			cur := inFlight(t, domain.ModeReconcilable)
 			cur.Phase = "corrupted"
 			next, err := reducer.apply(cur, reflexTime())
-			// PENDING_IMPL: corrupt phases, clocks, and active state fail without mutation.
-			skipPendingReflex(t)
 			assertRejected(t, next, err, cur)
 			cur.Phase = reducer.phase
 			next, err = reducer.apply(cur, time.Time{})
