@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/lonegunmanb/nerv/tools/specgen"
@@ -79,7 +78,7 @@ func run(args []string, stderr io.Writer) error {
 			}
 			return specgen.CheckDrift(cfgPath, cfg)
 		}
-		if mkdirErr := os.MkdirAll(*tlaOut, 0o755); mkdirErr != nil {
+		if mkdirErr := os.MkdirAll(*tlaOut, 0o750); mkdirErr != nil {
 			return mkdirErr
 		}
 		if writeErr := writeFileAtomic(tlaPath, tla); writeErr != nil {
@@ -173,12 +172,10 @@ func createOverlayFile(dir string, payload []byte) (string, func(), error) {
 
 func writeFileAtomic(dst string, data []byte) error {
 	normalized := bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
-	existed := false
 	if info, err := os.Lstat(dst); err == nil {
 		if info.IsDir() {
 			return fmt.Errorf("specgen: output path %q is a directory", dst)
 		}
-		existed = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("specgen: inspect output path %q: %w", dst, err)
 	}
@@ -198,11 +195,6 @@ func writeFileAtomic(dst string, data []byte) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("specgen: close temporary file: %w", err)
-	}
-	if runtime.GOOS == "windows" && existed {
-		if err := os.Remove(dst); err != nil {
-			return fmt.Errorf("specgen: remove existing output: %w", err)
-		}
 	}
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return fmt.Errorf("specgen: replace output: %w", err)
