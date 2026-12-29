@@ -1,7 +1,6 @@
 package lang_test
 
 import (
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -17,15 +16,6 @@ import (
 
 const typesFilename = "types.nerv.hcl"
 
-// Set NERV_RUN_PENDING_LANG_TYPES_TESTS=1 to exercise the assertions while
-// implementing Slice 013a.
-func skipPendingLangTypes(t *testing.T) {
-	t.Helper()
-	if os.Getenv("NERV_RUN_PENDING_LANG_TYPES_TESTS") != "1" {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func TestDecodeLocals_MergesNormalizedFiles(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -40,8 +30,6 @@ variable "ignored" {}
 	requireBlock(t, loaded.Blocks, 2, "variable", "", "ignored")
 
 	got, ds := lang.DecodeLocals(loaded.Blocks)
-	// PENDING_IMPL: all local expressions retain their value and original source range.
-	skipPendingLangTypes(t)
 	requireKernelClean(t, ds)
 	if len(got) != 2 {
 		t.Fatalf("local names = %v, want number and name", got)
@@ -63,8 +51,6 @@ func TestDecodeLocals_DuplicateAcrossFiles(t *testing.T) {
 	requireBlock(t, loaded.Blocks, 1, "local", "", "shared")
 
 	_, ds = lang.DecodeLocals(loaded.Blocks)
-	// PENDING_IMPL: the duplicate local is rejected at its declaration in the second file.
-	skipPendingLangTypes(t)
 	requireTypeDiagnostic(t, ds, duplicate.Path, "duplicate", "shared")
 }
 
@@ -79,8 +65,6 @@ func TestDecodeLocals_RawBlocks(t *testing.T) {
 			t.Parallel()
 			block := rawLocalsBlock(t, tc.src)
 			got, ds := lang.DecodeLocals([]*golden.HclBlock{block})
-			// PENDING_IMPL: raw locals accept attributes and reject labels and nested blocks.
-			skipPendingLangTypes(t)
 			if tc.wantError != "" {
 				requireTypeDiagnostic(t, ds, typesFilename, tc.wantError)
 				return
@@ -329,8 +313,6 @@ func runInferTypeCases(t *testing.T, sym *lang.SymbolTable, scope lang.EvalScope
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, ds := lang.InferExpr(sym, scope, typesExpr(t, tc.expr))
-			// PENDING_IMPL: inference resolves only the bindings available in this scope.
-			skipPendingLangTypes(t)
 			if len(tc.errorTerms) != 0 {
 				requireTypeDiagnostic(t, ds, typesFilename, tc.errorTerms...)
 				return
@@ -438,8 +420,6 @@ func TestBuildSymbolTable_RejectsDependencyErrors(t *testing.T) {
 			// The computed key is resolvable via a local but is not a static object key.
 			locals := map[string]hcl.Expression{"question": typesExpr(t, `"needs_review"`)}
 			_, ds := lang.BuildSymbolTable(ext, kern, locals)
-			// PENDING_IMPL: invalid dependency graphs and nonliteral answer keys are rejected.
-			skipPendingLangTypes(t)
 			requireTypeDiagnostic(t, ds, typesFilename, tc.errorTerm)
 		})
 	}
@@ -450,8 +430,6 @@ func TestBuildSymbolTable_RejectsDependencyErrors(t *testing.T) {
 			"second": typesExpr(t, "local.first + 1"),
 		}
 		_, ds := lang.BuildSymbolTable(lang.ExternalBlocks{}, lang.KernelBlocks{}, locals)
-		// PENDING_IMPL: local cycles produce a positioned diagnostic without recursing indefinitely.
-		skipPendingLangTypes(t)
 		requireTypeDiagnostic(t, ds, typesFilename, "cycle")
 	})
 }
@@ -479,8 +457,6 @@ func typesAdversarialScopeSwitch(t *testing.T) {
 	before, beforeDS := lang.InferExpr(sym, bound, gate)
 	_, unboundDS := lang.InferExpr(sym, unbound, gate)
 	after, afterDS := lang.InferExpr(sym, bound, gate)
-	// PENDING_IMPL: scope changes cannot reuse or invalidate another scope's gate binding.
-	skipPendingLangTypes(t)
 	requireKernelClean(t, beforeDS)
 	requireStaticType(t, before, lang.LifecycleState, cty.Number, lang.AnswerNone)
 	requireTypeDiagnostic(t, unboundDS, typesFilename, "sofa_run_sla")
@@ -525,8 +501,6 @@ func typesAdversarialTaint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, tc.expr))
-			// PENDING_IMPL: the source set and answer family survive aliases; unpacking removes only the answer kind.
-			skipPendingLangTypes(t)
 			requireKernelClean(t, ds)
 			requireStaticType(t, got, tc.life, tc.typ, tc.answer)
 			if !slices.Equal(got.SourceSignals, tc.sources) {
@@ -543,8 +517,6 @@ func typesAdversarialRetry(t *testing.T) {
 	_, dsBad := lang.BuildSymbolTable(ext, kern, map[string]hcl.Expression{"retry": loop})
 	sym, dsGood := lang.BuildSymbolTable(ext, kern, map[string]hcl.Expression{"retry": typesExpr(t, "17")})
 	got, dsExpr := lang.InferExpr(sym, lang.EvalScope{}, loop)
-	// PENDING_IMPL: a failed cyclic build does not pollute a subsequent build using the same decoded blocks.
-	skipPendingLangTypes(t)
 	requireTypeDiagnostic(t, dsBad, typesFilename, "cycle")
 	requireKernelClean(t, dsGood)
 	requireKernelClean(t, dsExpr)
@@ -560,4 +532,364 @@ func typesAdversarialUnicode(t *testing.T) {
 		{name: "unicode_key", expr: `self.result["révision-\u96ea"]`, life: lang.LifecycleResult, answer: lang.AnswerProb},
 		{name: "different_key", expr: `self.result["révision-x"]`, errorTerms: []string{"révision-x"}},
 	})
+}
+
+func TestInferExpr_ObjectKeyInference(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	_, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `{ (erya.story) = 1 }`))
+	requireTypeDiagnostic(t, ds, typesFilename, "erya")
+
+	got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `{ (signal.fixture_input.zulu.run_id) = signal.fixture_input.alpha.number }`))
+	requireKernelClean(t, ds)
+	want := []string{"signal.fixture_input.alpha", "signal.fixture_input.zulu"}
+	if !slices.Equal(got.SourceSignals, want) {
+		t.Errorf("source signals = %v, want %v", got.SourceSignals, want)
+	}
+
+	plain, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `{ plain = 1 }`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, plain, lang.LifecycleScalar, cty.Object(map[string]cty.Type{"plain": cty.Number}), lang.AnswerNone)
+}
+
+func TestInferExpr_ForScope(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `[for n in [1, 2] : n + 1]`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleScalar, cty.List(cty.Number), lang.AnswerNone)
+
+	templ, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `"%{ for n in [1] }${n}%{ endfor }"`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, templ, lang.LifecycleScalar, cty.String, lang.AnswerNone)
+
+	_, ds = lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `n`))
+	requireTypeDiagnostic(t, ds, typesFilename, "unknown root", `"n"`)
+}
+
+func TestInferExpr_AnswerProjection(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, map[string]hcl.Expression{
+		"wrapped": typesExpr(t, `{ label = judge.fixture_classifier.alpha.answer, count = 1 }`),
+		"items":   typesExpr(t, `[judge.fixture_classifier.alpha.needs_review, 1]`),
+	})
+	for _, tc := range []struct {
+		expr string
+		want lang.AnswerKind
+	}{
+		{"local.wrapped.label", lang.AnswerClass},
+		{"local.wrapped.count", lang.AnswerNone},
+		{"local.items[0]", lang.AnswerProb},
+		{"local.items[1]", lang.AnswerNone},
+	} {
+		got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, tc.expr))
+		requireKernelClean(t, ds)
+		if got.Answer != tc.want {
+			t.Errorf("%s: AnswerKind = %q, want %q", tc.expr, got.Answer, tc.want)
+		}
+	}
+}
+
+func TestInferExpr_TemplateWrapResult(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `"${judge.fixture_classifier.alpha.needs_review}"`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleResult, cty.Number, lang.AnswerProb)
+	if !slices.Equal(got.SourceSignals, []string{typesSignal}) {
+		t.Errorf("source signals = %v, want [%s]", got.SourceSignals, typesSignal)
+	}
+
+	text, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `"review: ${judge.fixture_classifier.alpha.needs_review}"`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, text, lang.LifecycleScalar, cty.String, lang.AnswerNone)
+}
+
+func TestInferExpr_SourceSliceOwnership(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, map[string]hcl.Expression{"n": typesExpr(t, typesSignal+".number")})
+	for _, expr := range []string{typesSignal, "local.n"} {
+		got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, expr))
+		requireKernelClean(t, ds)
+		if len(got.SourceSignals) != 1 {
+			t.Fatalf("%s: source signals = %v, want singleton", expr, got.SourceSignals)
+		}
+		got.SourceSignals[0] = "caller mutation"
+		next, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, expr))
+		requireKernelClean(t, ds)
+		if !slices.Equal(next.SourceSignals, []string{typesSignal}) {
+			t.Errorf("%s: second inference = %v, want [%s]", expr, next.SourceSignals, typesSignal)
+		}
+	}
+}
+
+func TestInferExpr_GoldenPureFunction(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	expr := typesExpr(t, `strrev("abc")`)
+	val, ds := expr.Value(lang.NewBaseConfig(t.Context(), t.TempDir(), nil).EvalContext())
+	requireKernelClean(t, ds)
+	if !val.RawEquals(cty.StringVal("cba")) {
+		t.Fatalf("Golden result = %s, want cba", val.GoString())
+	}
+	got, ds := lang.InferExpr(sym, lang.EvalScope{}, expr)
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleScalar, cty.String, lang.AnswerNone)
+
+	_, ds = lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `not_a_real_function("abc")`))
+	requireTypeDiagnostic(t, ds, typesFilename, "not_a_real_function")
+}
+
+func TestInferExpr_EdgeOperandScope(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	for _, tc := range []struct {
+		expr string
+		typ  cty.Type
+	}{
+		{"rising(gate.issue_tracker.open)", cty.Bool},
+		{"falling(gate.issue_tracker.open)", cty.Bool},
+		{"changed(gate.issue_tracker.latest_number)", cty.Number},
+	} {
+		got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, tc.expr))
+		requireKernelClean(t, ds)
+		requireStaticType(t, got, lang.LifecycleEvent, tc.typ, lang.AnswerNone)
+	}
+	_, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, "gate.issue_tracker.open"))
+	requireTypeDiagnostic(t, ds, typesFilename, "index")
+}
+
+func TestInferExpr_IndexedTriggerRoot(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	got, ds := lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, `(neuron.news.fired)[("notice")]`)}, typesExpr(t, "self.event.headline"))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleEvent, cty.NilType, lang.AnswerNone)
+
+	_, ds = lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, `(erya.news.fired)[("notice")]`)}, typesExpr(t, "self.event.headline"))
+	requireTypeDiagnostic(t, ds, typesFilename, "erya")
+}
+
+func TestInferExpr_BarePinNamespaceCollision(t *testing.T) {
+	t.Parallel()
+	src := strings.Replace(typesKernel, "open = is_open && latest_number > 0", "open = timeout && latest_number > 0", 1)
+	src = strings.Replace(src, "is_open = latest_number != null", "timeout = latest_number != null", 1)
+	if src == typesKernel {
+		t.Fatal("fixture did not contain the derived pins to rename")
+	}
+	ext, kern := typesFixture(t, typesExternals+src)
+	sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+	requireKernelClean(t, ds)
+
+	got, ds := lang.InferExpr(sym, lang.EvalScope{Gate: "issue_tracker", Section: "gc.when"}, typesExpr(t, "timeout"))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleState, cty.Bool, lang.AnswerNone)
+
+	qualified, ds := lang.InferExpr(sym, lang.EvalScope{Gate: "issue_tracker", Section: "gc.when"}, typesExpr(t, typesTimeout))
+	requireKernelClean(t, ds)
+	requireStaticType(t, qualified, lang.LifecycleEvent, cty.NilType, lang.AnswerNone)
+}
+
+func TestInferExpr_GateFieldProvenance(t *testing.T) {
+	t.Parallel()
+	src := strings.Replace(typesKernel, "from = judge.fixture_classifier.alpha.completed", "from = signal.fixture_input.zulu", 1)
+	src = strings.Replace(src, "latest_number = max(on.sync.number)", "latest_number = max(on.sync.number)\n    other_number = max(on.judged.number)", 1)
+	if src == typesKernel {
+		t.Fatal("fixture did not contain the gate fields to extend")
+	}
+	ext, kern := typesFixture(t, typesExternals+src)
+	sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+	requireKernelClean(t, ds)
+
+	zulu := "signal.fixture_input.zulu"
+	for _, tc := range []struct {
+		expr string
+		want []string
+	}{
+		{"gate.issue_tracker[1].latest_number", []string{typesSignal}},
+		{"gate.issue_tracker[1].other_number", []string{zulu}},
+		{"gate.issue_tracker[signal.fixture_input.zulu.number].latest_number", []string{typesSignal, zulu}},
+	} {
+		got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, tc.expr))
+		requireKernelClean(t, ds)
+		if !slices.Equal(got.SourceSignals, tc.want) {
+			t.Errorf("%s: source signals = %v, want %v", tc.expr, got.SourceSignals, tc.want)
+		}
+	}
+}
+
+func TestInferExpr_GateNestedProjectionContext(t *testing.T) {
+	t.Parallel()
+	src := strings.Replace(
+		typesKernel,
+		"open = is_open && latest_number > 0",
+		"open = is_open && latest_number > 0\n    details = { selected = latest_number, other = 0 }\n    nested_details = { inner = { selected = latest_number, other = 0 } }\n    answers = { label = judge.fixture_classifier.alpha.answer, count = 1 }",
+		1,
+	)
+	if src == typesKernel {
+		t.Fatal("fixture did not contain the target derived block")
+	}
+	ext, kern := typesFixture(t, typesExternals+src)
+	sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+	requireKernelClean(t, ds)
+
+	zulu := "signal.fixture_input.zulu"
+	for _, projection := range []string{`.selected`, `["selected"]`, `[("selected")]`} {
+		expr := `gate.issue_tracker[signal.fixture_input.zulu.number].details` + projection
+		got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, expr))
+		requireKernelClean(t, ds)
+		requireStaticType(t, got, lang.LifecycleState, cty.Number, lang.AnswerNone)
+		if want := []string{typesSignal, zulu}; !slices.Equal(got.SourceSignals, want) {
+			t.Errorf("%s: source signals = %v, want %v", expr, got.SourceSignals, want)
+		}
+	}
+
+	got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `gate.issue_tracker[signal.fixture_input.zulu.number].details.other`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleState, cty.Number, lang.AnswerNone)
+	if want := []string{zulu}; !slices.Equal(got.SourceSignals, want) {
+		t.Errorf("literal gate member sources = %v, want %v", got.SourceSignals, want)
+	}
+
+	got, ds = lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `gate.issue_tracker[signal.fixture_input.zulu.number].nested_details.inner.selected`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleState, cty.Number, lang.AnswerNone)
+	if want := []string{typesSignal, zulu}; !slices.Equal(got.SourceSignals, want) {
+		t.Errorf("nested gate member sources = %v, want %v", got.SourceSignals, want)
+	}
+
+	got, ds = lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `gate.issue_tracker[signal.fixture_input.zulu.number].nested_details.inner.other`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleState, cty.Number, lang.AnswerNone)
+	if want := []string{zulu}; !slices.Equal(got.SourceSignals, want) {
+		t.Errorf("nested literal gate member sources = %v, want %v", got.SourceSignals, want)
+	}
+
+	got, ds = lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, `gate.issue_tracker[signal.fixture_input.zulu.number].answers.label`))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleState, cty.String, lang.AnswerClass)
+	if want := []string{typesSignal, zulu}; !slices.Equal(got.SourceSignals, want) {
+		t.Errorf("answer gate member sources = %v, want %v", got.SourceSignals, want)
+	}
+}
+
+func TestInferExpr_TimeoutWhileProvenance(t *testing.T) {
+	t.Parallel()
+	src := strings.Replace(typesKernel, "while = gate.sofa_run_sla.in_progress", "while = gate.sofa_run_sla.in_progress && gate.issue_tracker[1].open", 1)
+	if src == typesKernel {
+		t.Fatal("fixture did not contain the timeout while expression")
+	}
+	ext, kern := typesFixture(t, typesExternals+src)
+	sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+	requireKernelClean(t, ds)
+
+	want := []string{typesSignal, "signal.fixture_input.zulu"}
+	for _, expr := range []string{typesTimeout, "self.event.elapsed"} {
+		got, ds := lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, typesTimeout)}, typesExpr(t, expr))
+		requireKernelClean(t, ds)
+		if !slices.Equal(got.SourceSignals, want) {
+			t.Errorf("%s: source signals = %v, want %v", expr, got.SourceSignals, want)
+		}
+	}
+	key, ds := lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, typesTimeout)}, typesExpr(t, "self.key"))
+	requireKernelClean(t, ds)
+	requireStaticType(t, key, lang.LifecycleScalar, cty.String, lang.AnswerNone)
+}
+
+func TestInferExpr_TimeoutParenthesizedGate(t *testing.T) {
+	t.Parallel()
+	src := strings.Replace(typesKernel, "while = gate.sofa_run_sla.in_progress", "while = (gate.sofa_run_sla).in_progress", 1)
+	if src == typesKernel {
+		t.Fatal("fixture did not contain the timeout while expression")
+	}
+	ext, kern := typesFixture(t, typesExternals+src)
+	sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+	requireKernelClean(t, ds)
+
+	got, ds := lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, typesTimeout)}, typesExpr(t, "self.key"))
+	requireKernelClean(t, ds)
+	requireStaticType(t, got, lang.LifecycleScalar, cty.String, lang.AnswerNone)
+}
+
+func TestInferExpr_LegacyTriggerHint(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	_, ds := lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, "gate.issue_tracker.on_true.open")}, typesExpr(t, "self.key"))
+	requireTypeDiagnostic(t, ds, typesFilename, "on_true", "rising(")
+}
+
+func TestInferExpr_IncompleteEventSelectors(t *testing.T) {
+	t.Parallel()
+	sym := typesSymbols(t, nil)
+	for _, tc := range []struct {
+		incomplete string
+		complete   string
+	}{
+		{"task.fixture_draft.alpha", typesTask},
+		{"reflex.fixture_notify.alpha", typesReflex},
+		{"timeout.sofa_delivery_overdue", typesTimeout},
+		{"neuron.news.fired", typesNeuron},
+	} {
+		good, goodDS := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, tc.complete))
+		requireKernelClean(t, goodDS)
+		requireStaticType(t, good, lang.LifecycleEvent, cty.NilType, lang.AnswerNone)
+		got, ds := lang.InferExpr(sym, lang.EvalScope{}, typesExpr(t, tc.incomplete))
+		if !ds.HasErrors() && got.Lifecycle == lang.LifecycleEvent {
+			t.Errorf("%s inferred as Event without its selector", tc.incomplete)
+		}
+	}
+}
+
+func TestInferExpr_NeuronInputPayloadType(t *testing.T) {
+	t.Parallel()
+	baseNeuron := `neuron "news" {
+  key_by = number
+  decay = "24h"
+  threshold = 1
+  input "signal" {
+    from = signal.fixture_input.alpha
+    key = self.event.number
+    score = 1
+  }
+  emit "notice" { headline = "news" }
+}`
+	signalInput := `input "signal" {
+    from = signal.fixture_input.alpha
+    key = self.event.number
+    score = 1
+  }`
+	reflexInput := `input "receipt" {
+    from = reflex.fixture_notify.alpha.succeeded
+    key = 1
+    score = 1
+  }`
+	for _, tc := range []struct {
+		name   string
+		inputs [2]string
+	}{
+		{"signal_then_reflex", [2]string{signalInput, reflexInput}},
+		{"reflex_then_signal", [2]string{reflexInput, signalInput}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			neuron := "neuron \"news\" {\n  key_by = number\n  decay = \"24h\"\n  threshold = 1\n  " +
+				tc.inputs[0] + "\n  " + tc.inputs[1] + "\n  emit \"notice\" { headline = self.event.run_id }\n}"
+			src := strings.Replace(typesKernel, baseNeuron, neuron, 1)
+			if src == typesKernel {
+				t.Fatal("fixture did not contain the neuron block")
+			}
+			ext, kern := typesFixture(t, typesExternals+src)
+			ext.Reflexes[0].Schema.Outputs["run_id"] = cty.Number
+			sym, ds := lang.BuildSymbolTable(ext, kern, nil)
+			if ds.HasErrors() {
+				requireTypeDiagnostic(t, ds, typesFilename, "run_id")
+				return
+			}
+			got, ds := lang.InferExpr(sym, lang.EvalScope{On: typesExpr(t, typesNeuron)}, typesExpr(t, "self.event.headline"))
+			requireKernelClean(t, ds)
+			if !got.CtyType.Equals(cty.DynamicPseudoType) {
+				t.Errorf("emit inferred %s from incompatible input types", got.CtyType.FriendlyName())
+			}
+		})
+	}
 }
