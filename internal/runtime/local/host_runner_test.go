@@ -209,17 +209,16 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		}
 		overCursor, _, _ := overStore.LoadCursor(context.Background(), "over-boundary")
 		_ = overHost.Close(context.Background())
+		overSinkCalled := false
 		select {
-		case got := <-overDelivered:
-			_ = got
+		case <-overDelivered:
+			overSinkCalled = true
 		default:
 		}
 
 		t.Skip("pending implementation in next worker")
-		select {
-		case <-overDelivered:
+		if overSinkCalled {
 			t.Error("4097-byte payload reached sink without blob store")
-		default:
 		}
 		if string(inlineEvent.Payload) != strings.Repeat("i", 4096) {
 			t.Errorf("inline payload length = %d, want 4096", len(inlineEvent.Payload))
