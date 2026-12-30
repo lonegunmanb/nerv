@@ -24,24 +24,66 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 	t.Run("Probe1_lifecycle_and_TOCTOU", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		host, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: store.NewMemStore()})
-		_ = host.RegisterPoller("provider", "signal", emptyPoller)
+		host, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: store.NewMemStore(), DefaultInterval: time.Millisecond})
+		factoryEntered := make(chan struct{})
+		releaseFactory := make(chan struct{})
+		pollObserved := make(chan struct{}, 1)
+		_ = host.RegisterPoller("provider", "signal", func(spi.CollectorSpec) (local.PollFunc, error) {
+			close(factoryEntered)
+			<-releaseFactory
+			return func(context.Context, string) (local.PollResult, error) {
+				select {
+				case pollObserved <- struct{}{}:
+				default:
+				}
+				return local.PollResult{}, nil
+			}, nil
+		})
 		spec := collectorSpec("same-id", "provider", "signal")
 		startResult := make(chan error, 1)
 		go func() { startResult <- host.Start(ctx, spec, discardSink) }()
-		secondErr := host.Start(ctx, spec, discardSink)
-		_ = secondErr
+		select {
+		case <-factoryEntered:
+		case <-time.After(time.Second):
+			t.Skip("pending implementation in next worker: Start must enter the blocked factory")
+		}
+		secondErr := host.Start(context.Background(), spec, discardSink)
+		close(releaseFactory)
 		firstErr := <-startResult
+		cancel()
+		var pollSurvived bool
+		select {
+		case <-pollObserved:
+			pollSurvived = true
+		case <-time.After(time.Second):
+		}
 		stopErr := host.Stop(context.Background(), spec.ID)
-		_ = host.Close(context.Background())
-		_ = host.Close(context.Background())
+		closeErr := host.Close(context.Background())
+		repeatCloseErr := host.Close(context.Background())
 		postCloseErr := host.Start(context.Background(), spec, discardSink)
 		missingStopErr := host.Stop(context.Background(), "removed")
-		_ = firstErr
-		_ = stopErr
-		_ = postCloseErr
-		_ = missingStopErr
 		t.Skip("pending implementation in next worker")
+		if !errors.Is(secondErr, local.ErrCollectorAlreadyRunning) {
+			t.Errorf("second Start error = %v, want ErrCollectorAlreadyRunning", secondErr)
+		}
+		if firstErr != nil {
+			t.Errorf("first Start error = %v", firstErr)
+		}
+		if !pollSurvived {
+			t.Error("collector stopped when caller context was canceled")
+		}
+		if stopErr != nil {
+			t.Errorf("Stop error = %v", stopErr)
+		}
+		if closeErr != nil || repeatCloseErr != nil {
+			t.Errorf("Close errors = %v, %v", closeErr, repeatCloseErr)
+		}
+		if !errors.Is(postCloseErr, local.ErrHostClosed) {
+			t.Errorf("Start after Close error = %v, want ErrHostClosed", postCloseErr)
+		}
+		if !errors.Is(missingStopErr, local.ErrCollectorNotFound) {
+			t.Errorf("Stop missing collector error = %v", missingStopErr)
+		}
 	})
 
 	t.Run("Probe2_key_isolation_and_FIFO", func(t *testing.T) {
@@ -108,7 +150,65 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		_ = malformedPrefixErr
 		_ = malformedKeyErr
 		_ = nilRemoteErr
+
+		inlineStore := newObservedCursorStore("inline-start")
+		inlineHost, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: inlineStore})
+		inlineDelivered := make(chan protocol.EventEnvelope, 1)
+		_ = inlineHost.RegisterPoller("provider", "inline-boundary", func(spi.CollectorSpec) (local.PollFunc, error) {
+			return func(context.Context, string) (local.PollResult, error) {
+				return local.PollResult{Events: []protocol.EventEnvelope{validEvent(strings.Repeat("i", 4096))}, NextCursor: "inline-committed"}, nil
+			}, nil
+		})
+		_ = inlineHost.Start(context.Background(), collectorSpec("inline-boundary", "provider", "inline-boundary"), func(_ context.Context, ev protocol.EventEnvelope) error { inlineDelivered <- ev; return nil })
+		var inlineEvent protocol.EventEnvelope
+		select {
+		case inlineEvent = <-inlineDelivered:
+		case <-time.After(time.Second):
+		}
+		inlineCursor, _, _ := inlineStore.LoadCursor(context.Background(), "inline-boundary")
+		_ = inlineHost.Close(context.Background())
+
+		overStore := newObservedCursorStore("over-start")
+		overHost, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: overStore})
+		overPolled := make(chan struct{}, 1)
+		overDelivered := make(chan protocol.EventEnvelope, 1)
+		_ = overHost.RegisterPoller("provider", "over-boundary", func(spi.CollectorSpec) (local.PollFunc, error) {
+			return func(context.Context, string) (local.PollResult, error) {
+				select {
+				case overPolled <- struct{}{}:
+				default:
+				}
+				return local.PollResult{Events: []protocol.EventEnvelope{validEvent(strings.Repeat("o", 4097))}, NextCursor: "over-must-not-commit"}, nil
+			}, nil
+		})
+		_ = overHost.Start(context.Background(), collectorSpec("over-boundary", "provider", "over-boundary"), func(_ context.Context, ev protocol.EventEnvelope) error { overDelivered <- ev; return nil })
+		select {
+		case <-overPolled:
+		case <-time.After(time.Second):
+		}
+		overCursor, _, _ := overStore.LoadCursor(context.Background(), "over-boundary")
+		_ = overHost.Close(context.Background())
+		select {
+		case got := <-overDelivered:
+			_ = got
+		default:
+		}
+
 		t.Skip("pending implementation in next worker")
+		select {
+		case <-overDelivered:
+			t.Error("4097-byte payload reached sink without blob store")
+		default:
+		}
+		if string(inlineEvent.Payload) != strings.Repeat("i", 4096) {
+			t.Errorf("inline payload length = %d, want 4096", len(inlineEvent.Payload))
+		}
+		if inlineCursor != "inline-committed" {
+			t.Errorf("inline cursor = %q, want inline-committed", inlineCursor)
+		}
+		if overCursor != "over-start" {
+			t.Errorf("oversized cursor = %q, want unchanged initial cursor", overCursor)
+		}
 	})
 
 	t.Run("Probe4_fault_rollback", func(t *testing.T) {
@@ -133,7 +233,39 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		_ = missingHandlerErr
 		_ = runner.RegisterHandler("provider", "action", &recordingHandler{})
 		_, _ = runner.Execute(context.Background(), validRequest("registered"))
+
+		saveStore := newSaveFailCursorStore("committed-before")
+		saveHost, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: saveStore, DefaultInterval: time.Millisecond})
+		saveDelivered := make(chan protocol.EventEnvelope, 1)
+		_ = saveHost.RegisterPoller("provider", "save-only-fails", func(spi.CollectorSpec) (local.PollFunc, error) {
+			return func(context.Context, string) (local.PollResult, error) {
+				return local.PollResult{Events: []protocol.EventEnvelope{validEvent("delivered-before-save")}, NextCursor: "uncommitted"}, nil
+			}, nil
+		})
+		_ = saveHost.Start(context.Background(), collectorSpec("save-only", "provider", "save-only-fails"), func(_ context.Context, ev protocol.EventEnvelope) error { saveDelivered <- ev; return nil })
+		var deliveredEvent protocol.EventEnvelope
+		select {
+		case deliveredEvent = <-saveDelivered:
+		case <-time.After(time.Second):
+		}
+		select {
+		case <-saveStore.saveAttempted:
+		case <-time.After(time.Second):
+		}
+		committedCursor, _, _ := saveStore.LoadCursor(context.Background(), "save-only")
+		attemptedCursor := saveStore.attemptedValue()
+		_ = saveHost.Close(context.Background())
+
 		t.Skip("pending implementation in next worker")
+		if string(deliveredEvent.Payload) != "delivered-before-save" {
+			t.Errorf("sink payload = %q", deliveredEvent.Payload)
+		}
+		if attemptedCursor != "uncommitted" {
+			t.Errorf("SaveCursor attempted %q, want uncommitted", attemptedCursor)
+		}
+		if committedCursor != "committed-before" {
+			t.Errorf("committed cursor = %q, want unchanged", committedCursor)
+		}
 	})
 
 	t.Run("Probe5_MemStore_CAS_and_cold_restart", func(t *testing.T) {
@@ -198,6 +330,59 @@ func (*recordingHandler) Execute(_ context.Context, req spi.ActionRequest) (spi.
 }
 func (*recordingHandler) Reconcile(_ context.Context, operationID, remoteRef string) (spi.ActionReceipt, error) {
 	return spi.ActionReceipt{OperationID: operationID, RemoteRef: remoteRef, Status: spi.ActionStatusSucceeded}, nil
+}
+
+type observedCursorStore struct {
+	mu      sync.Mutex
+	cursors map[string]string
+}
+
+func newObservedCursorStore(initial string) *observedCursorStore {
+	return &observedCursorStore{cursors: map[string]string{"inline-boundary": initial, "over-boundary": initial}}
+}
+func (s *observedCursorStore) LoadCursor(_ context.Context, id string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cursor, ok := s.cursors[id]
+	return cursor, ok, nil
+}
+func (s *observedCursorStore) SaveCursor(_ context.Context, id, cursor string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cursors[id] = cursor
+	return nil
+}
+
+type saveFailCursorStore struct {
+	mu            sync.Mutex
+	cursors       map[string]string
+	attempted     string
+	saveAttempted chan struct{}
+}
+
+func newSaveFailCursorStore(initial string) *saveFailCursorStore {
+	return &saveFailCursorStore{cursors: map[string]string{"save-only": initial}, saveAttempted: make(chan struct{}, 1)}
+}
+func (s *saveFailCursorStore) LoadCursor(_ context.Context, id string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cursor, ok := s.cursors[id]
+	return cursor, ok, nil
+}
+func (s *saveFailCursorStore) SaveCursor(_ context.Context, _ string, cursor string) error {
+	s.mu.Lock()
+	s.attempted = cursor
+	s.mu.Unlock()
+	select {
+	case s.saveAttempted <- struct{}{}:
+	default:
+	}
+	return errors.New("injected SaveCursor-only failure")
+}
+func (s *saveFailCursorStore) attemptedValue() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attempted
 }
 
 // failingCursorStore injects persistence failures at the cursor seam.
