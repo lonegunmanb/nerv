@@ -63,8 +63,10 @@ func TestEngine_Adversarial(t *testing.T) {
 			}
 			t.Run("RepeatAndPoison", withStore(testRepeatAndPoison))
 			t.Run("ReminderRollback", withStore(testReminderRollback))
+			t.Run("ReminderRollbackRace", withStore(testReminderRollbackRace))
 			t.Run("UnitIsolation", withStore(testUnitIsolation))
 			t.Run("RetireFromCollector", withStore(testRetireFromCollector))
+			t.Run("RetireStopBarrier", withStore(testRetireStopBarrier))
 			t.Run("LoadRollback", withStore(testLoadRollback))
 			t.Run("Lifecycle", withStore(testLifecycle))
 			t.Run("ColdRestart", func(t *testing.T) {
@@ -94,12 +96,6 @@ func openStore(t *testing.T, driver string) (store.Store, func() store.Store) {
 		must(t, err)
 		return s
 	}
-}
-
-// Each PENDING_IMPL guard matches only the stub error. An unexpected error
-// from an implemented entry point must reach the assertions and fail.
-func pending(err error) bool {
-	return err != nil && err.Error() == "engine: pending implementation"
 }
 
 func must(t *testing.T, err error) {
@@ -252,9 +248,7 @@ func stopEngine(t *testing.T, e *engine.Engine) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := e.Stop(ctx); !pending(err) {
-		must(t, err)
-	}
+	must(t, e.Stop(ctx))
 }
 
 func requireUnit(t *testing.T, s store.Store, unitID string, want store.UnitStatus) store.UnitRecord {
@@ -350,11 +344,7 @@ func TestPersistentReminderScheduler_Validation(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				scheduler, err := engine.NewPersistentReminderScheduler(tc.reminders, tc.states, epoch)
 				if scheduler != nil {
-					probeErr := scheduler.Schedule(t.Context(), "gate", "probe", "validation", time.Minute)
-					if pending(probeErr) {
-						// PENDING_IMPL: constructor validation is implemented by the next worker.
-						t.Skip("pending implementation in next worker")
-					}
+					_ = scheduler.Schedule(t.Context(), "gate", "probe", "validation", time.Minute)
 				}
 				if err == nil {
 					t.Fatal("NewPersistentReminderScheduler accepted a nil dependency")
@@ -389,10 +379,6 @@ func TestPersistentReminderScheduler_Validation(t *testing.T) {
 				scheduler, err := engine.NewPersistentReminderScheduler(s, s, epoch)
 				must(t, err)
 				err = scheduler.Schedule(tc.ctx(t.Context()), tc.actorType, tc.actorID, tc.reminder, time.Minute)
-				if pending(err) {
-					// PENDING_IMPL: Schedule validation and its no-write guarantee are implemented by the next worker.
-					t.Skip("pending implementation in next worker")
-				}
 				if err == nil {
 					t.Fatal("Schedule accepted invalid input")
 				}
@@ -417,10 +403,6 @@ func TestPersistentReminderScheduler_CapturesCommittedTimeout(t *testing.T) {
 	scheduler, err := engine.NewPersistentReminderScheduler(s, s, func() time.Time { return at })
 	must(t, err)
 	err = scheduler.Schedule(t.Context(), "timeout", "timer|一", timeout.TimeoutDueReminder, time.Second)
-	if pending(err) {
-		// PENDING_IMPL: schedule captures the committed generation and deadline, independent of TTL.
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	wantDue := deadline.UTC().Truncate(time.Microsecond)
 	assertNoReminder(t, s, wantDue.Add(-time.Microsecond), "timeout", "timer|一", timeout.TimeoutDueReminder)
@@ -461,6 +443,90 @@ func (s *reminderWriteFault) UpsertReminder(ctx context.Context, row store.Remin
 		return err
 	}
 	return s.ReminderStore.UpsertReminder(ctx, row)
+}
+
+type blockingReminderStore struct {
+	store.ReminderStore
+	blockDueAt      time.Time
+	rollbackEntered chan struct{}
+	releaseRollback chan struct{}
+	once            sync.Once
+}
+
+func (s *blockingReminderStore) UpsertReminder(ctx context.Context, row store.ReminderRecord) error {
+	if row.DueAt.Equal(s.blockDueAt) {
+		s.once.Do(func() {
+			close(s.rollbackEntered)
+			<-s.releaseRollback
+		})
+	}
+	return s.ReminderStore.UpsertReminder(ctx, row)
+}
+
+func testReminderRollbackRace(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	now := epoch()
+	old := store.ReminderRecord{
+		ActorType: "timeout",
+		ActorID:   "timer|rollback-race",
+		Name:      timeout.TimeoutDueReminder,
+		DueAt:     now.Add(-time.Minute),
+		UpdatedAt: now.Add(-time.Hour),
+		TickGen:   7,
+	}
+	must(t, s.UpsertReminder(ctx, old))
+	newDeadline := now.Add(repeat)
+	sm := stateManager(t, s, old.ActorType, old.ActorID)
+	must(t, sm.Set(ctx, timeout.KeyTimeoutDomainState, timeoutdomain.TimeoutState{Generation: 9, NextFireAt: &newDeadline}))
+	must(t, sm.Save(ctx))
+
+	blocking := &blockingReminderStore{
+		ReminderStore:   s,
+		blockDueAt:      old.DueAt,
+		rollbackEntered: make(chan struct{}),
+		releaseRollback: make(chan struct{}),
+	}
+	scheduler, err := engine.NewPersistentReminderScheduler(blocking, s, func() time.Time { return now })
+	must(t, err)
+
+	dispatchErr := errors.New("dispatch transient")
+	pollDone := make(chan error, 1)
+	go func() {
+		_, pollErr := scheduler.PollDue(ctx, func(context.Context, store.ReminderRecord) error {
+			return dispatchErr
+		})
+		pollDone <- pollErr
+	}()
+
+	await(t, ctx, blocking.rollbackEntered, "rollback upsert to pause")
+	must(t, scheduler.Schedule(ctx, old.ActorType, old.ActorID, old.Name, repeat))
+	close(blocking.releaseRollback)
+
+	pollErr := await(t, ctx, pollDone, "PollDue to finish")
+	if !errors.Is(pollErr, dispatchErr) {
+		t.Fatalf("poll error: %v, want %v", pollErr, dispatchErr)
+	}
+
+	want := store.ReminderRecord{
+		ActorType: old.ActorType,
+		ActorID:   old.ActorID,
+		Name:      old.Name,
+		DueAt:     newDeadline,
+		UpdatedAt: now,
+		TickGen:   9,
+	}
+	if got := onlyReminder(t, s, newDeadline, old.ActorType, old.ActorID, old.Name); got != want {
+		t.Fatalf("persisted after rollback race: got %+v, want %+v", got, want)
+	}
+
+	now = old.DueAt
+	dispatched, err := scheduler.PollDue(ctx, func(context.Context, store.ReminderRecord) error {
+		return errors.New("replacement dispatched at old DueAt")
+	})
+	must(t, err)
+	if dispatched != 0 {
+		t.Fatalf("poll at old DueAt dispatched %d reminders, want 0", dispatched)
+	}
 }
 
 func testReminderRollback(t *testing.T, s store.Store) {
@@ -507,10 +573,6 @@ func testReminderDispatchFailure(t *testing.T, s store.Store, scenario string) {
 		}
 		return dispatchErr
 	})
-	if pending(err) {
-		// PENDING_IMPL: a failed dispatch restores the old record only if this key was not successfully rescheduled.
-		t.Skip("pending implementation in next worker")
-	}
 	if !errors.Is(err, dispatchErr) || calls != 1 {
 		t.Fatalf("first poll: dispatches=%d err=%v", calls, err)
 	}
@@ -563,10 +625,6 @@ func testReminderErrorBatch(t *testing.T, s store.Store) {
 			return fmt.Errorf("unexpected due record: %+v", rec)
 		}
 	})
-	if pending(err) {
-		// PENDING_IMPL: PollDue visits the whole batch and joins dispatch errors.
-		t.Skip("pending implementation in next worker")
-	}
 	if !slices.Equal(dispatched, []string{"batch-0", "batch-1"}) || !errors.Is(err, faults[0]) || !errors.Is(err, faults[1]) {
 		t.Fatalf("batch: dispatched=%v err=%v", dispatched, err)
 	}
@@ -661,26 +719,18 @@ func testRepeatAndPoison(t *testing.T, s store.Store) {
 		must(t, s.UpsertReminder(ctx, row))
 	}
 	loadErr := e.LoadUnit(ctx, unitA, path, plan)
-	mustUnlessPending(t, loadErr)
+	must(t, loadErr)
 	ingestErr := e.IngestEvent(ctx, unitA, input)
-	mustUnlessPending(t, ingestErr)
+	must(t, ingestErr)
 	var current store.ReminderRecord
-	if !pending(ingestErr) {
-		assertTimeoutReminder(t, s, timerID, now.Add(after), 1)
-		requireEffects(t, runner, resource, "fixture_alert", 0)
-		current = onlyReminder(t, s, now.Add(after), "timeout", timerID, timeout.TimeoutDueReminder)
-		stale := current
-		stale.TickGen--
-		must(t, s.UpsertReminder(ctx, stale))
-	}
+	assertTimeoutReminder(t, s, timerID, now.Add(after), 1)
+	requireEffects(t, runner, resource, "fixture_alert", 0)
+	current = onlyReminder(t, s, now.Add(after), "timeout", timerID, timeout.TimeoutDueReminder)
+	stale := current
+	stale.TickGen--
+	must(t, s.UpsertReminder(ctx, stale))
 	now = now.Add(after)
 	err := e.TickNow(ctx)
-	if pending(err) {
-		// PENDING_IMPL: the actor rearm survives polling, and permanent reminder failures are consumed.
-		t.Skip("pending implementation in next worker")
-	}
-	must(t, loadErr)
-	must(t, ingestErr)
 	must(t, err)
 	assertNoReminder(t, s, now.Add(repeat), "reflex", id, actors.ReflexRetryReminder)
 	assertNoReminder(t, s, now.Add(repeat), "timeout", orphan, timeout.TimeoutDueReminder)
@@ -726,13 +776,6 @@ func assertTimeoutReminder(t *testing.T, s store.ReminderStore, id string, deadl
 	}
 }
 
-func mustUnlessPending(t *testing.T, err error) {
-	t.Helper()
-	if !pending(err) {
-		must(t, err)
-	}
-}
-
 func testUnitIsolation(t *testing.T, s store.Store) {
 	plan, path := compilePlan(t, fmt.Sprintf(engineRules, ""))
 	ctx, now := t.Context(), epoch()
@@ -740,16 +783,10 @@ func testUnitIsolation(t *testing.T, s store.Store) {
 	e := newEngine(t, engine.EngineConfig{Store: s, Collectors: &collectorLog{}, Runner: localRunner(t, log), Now: func() time.Time { return now }})
 	inputA := statusEvent(t, "shared-event", resource, "queued-a", 1, now)
 	loadA := e.LoadUnit(ctx, unitA, path, plan)
-	mustUnlessPending(t, loadA)
-	loadB := e.LoadUnit(ctx, unitB, path, plan)
-	mustUnlessPending(t, loadB)
-	err := e.IngestEvent(ctx, unitA, inputA)
-	if pending(err) {
-		// PENDING_IMPL: same gate/key addresses remain disjoint in durable state and timer routing.
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, loadA)
+	loadB := e.LoadUnit(ctx, unitB, path, plan)
 	must(t, loadB)
+	err := e.IngestEvent(ctx, unitA, inputA)
 	must(t, err)
 	dueA := now.Add(after)
 	now = now.Add(10 * time.Minute)
@@ -803,10 +840,6 @@ func testLoadRollback(t *testing.T, s store.Store) {
 	host := &collectorLog{failID: second, fault: fault}
 	e := newEngine(t, engine.EngineConfig{Store: s, Collectors: host, Runner: localRunner(t, &effectsLog{})})
 	err := e.LoadUnit(ctx, unitA, path, plan)
-	if pending(err) {
-		// PENDING_IMPL: a second collector failure rolls back the first collector and allows reloading the same unit.
-		t.Skip("pending implementation in next worker")
-	}
 	if !errors.Is(err, fault) || !slices.Equal(host.started, []string{first, second}) ||
 		!slices.Equal(host.stopped, []string{first}) || len(host.active) != 0 {
 		t.Fatalf("partial load: err=%v started=%v stopped=%v active=%v", err, host.started, host.stopped, host.active)
@@ -835,10 +868,6 @@ func testLifecycle(t *testing.T, s store.Store) {
 	e := newEngine(t, engine.EngineConfig{Store: s, Collectors: host, Runner: localRunner(t, &effectsLog{}),
 		Now: epoch, ReminderPollInterval: time.Hour})
 	err := e.LoadUnit(ctx, unitB, path, plan)
-	if pending(err) {
-		// PENDING_IMPL: archived units are rejected, Start is exclusive, and Stop leaves active units recoverable.
-		t.Skip("pending implementation in next worker")
-	}
 	if !errors.Is(err, engine.ErrUnitArchived) || len(host.started) != 0 {
 		t.Fatalf("archived reload: err=%v collector starts=%v", err, host.started)
 	}
@@ -987,10 +1016,6 @@ nerv {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	err = e.LoadUnit(ctx, unitA, path, plan)
-	if pending(err) {
-		// PENDING_IMPL: the real poller reaches retire, archives despite sink cancellation, and exits without self-waiting.
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	for _, input := range inputs {
 		got := await(t, ctx, host.sinkDone, "collector sink to return for "+input.EventID)
@@ -1028,6 +1053,133 @@ nerv {
 	case extra := <-callbacks:
 		t.Fatalf("duplicate retirement callback: %+v", extra)
 	default:
+	}
+}
+
+type stopBarrierCollector struct {
+	*local.LocalCollectorHost
+	unitACollectorID string
+	unitBCollectorID string
+	unitBStopStarted chan string
+	unitAStopDone    chan string
+	stopCount        atomic.Int64
+}
+
+func (h *stopBarrierCollector) Stop(ctx context.Context, id string) error {
+	h.stopCount.Add(1)
+	if id == h.unitBCollectorID {
+		select {
+		case h.unitBStopStarted <- id:
+		default:
+		}
+	}
+	err := h.LocalCollectorHost.Stop(ctx, id)
+	if id == h.unitACollectorID {
+		select {
+		case h.unitAStopDone <- id:
+		default:
+		}
+	}
+	return err
+}
+
+func testRetireStopBarrier(t *testing.T, s store.Store) {
+	planA, pathA := compilePlan(t, fmt.Sprintf(engineRules, "")+`
+nerv {
+ retire "merged" {
+  on = reflex.fixture_merge.merge.succeeded
+ }
+}
+`)
+	planB, pathB := compilePlan(t, statusSignal)
+	localHost, err := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: s, Now: epoch})
+	must(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		must(t, localHost.Close(ctx))
+	})
+	inputs := []protocol.EventEnvelope{
+		statusEvent(t, "waiting", resource, "waiting", 1, epoch()),
+		statusEvent(t, "ready", resource, "ready", 2, epoch()),
+	}
+	unitACollector := unitA + ":" + signalAddr
+	unitBCollector := unitB + ":" + signalAddr
+	must(t, localHost.RegisterPoller("fixture", "fixture_status", func(spec spi.CollectorSpec) (local.PollFunc, error) {
+		switch spec.ID {
+		case unitACollector:
+			return func(context.Context, string) (local.PollResult, error) {
+				return local.PollResult{Events: inputs, RetryAfter: time.Hour}, nil
+			}, nil
+		case unitBCollector:
+			return func(context.Context, string) (local.PollResult, error) {
+				return local.PollResult{RetryAfter: time.Hour}, nil
+			}, nil
+		default:
+			return nil, fmt.Errorf("unexpected collector ID %s", spec.ID)
+		}
+	}))
+	host := &stopBarrierCollector{
+		LocalCollectorHost: localHost,
+		unitACollectorID:   unitACollector,
+		unitBCollectorID:   unitBCollector,
+		unitBStopStarted:   make(chan string, 1),
+		unitAStopDone:      make(chan string, 1),
+	}
+	retirePaused := make(chan struct{})
+	releaseRetire := make(chan struct{})
+	e := newEngine(t, engine.EngineConfig{
+		Store:      s,
+		Collectors: host,
+		Runner:     localRunner(t, &effectsLog{}),
+		Now:        epoch,
+		OnUnitRetired: func(_ context.Context, id, _ string) error {
+			if id == unitA {
+				close(retirePaused)
+				<-releaseRetire
+			}
+			return nil
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	must(t, e.LoadUnit(ctx, unitA, pathA, planA))
+	must(t, e.LoadUnit(ctx, unitB, pathB, planB))
+
+	await(t, ctx, retirePaused, "retirement to pause before background collector Stop")
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- e.Stop(ctx) }()
+
+	await(t, ctx, host.unitBStopStarted, "Engine.Stop to begin stopping active collectors")
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Engine.Stop returned before paused retirement registered its collector Stop: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseRetire)
+
+	select {
+	case id := <-host.unitAStopDone:
+		if id != unitACollector {
+			t.Fatalf("unexpected collector Stop completion: %q", id)
+		}
+	case err := <-stopDone:
+		t.Fatalf("Engine.Stop returned before collector Stop completed: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for collector Stop completion")
+	}
+	select {
+	case err := <-stopDone:
+		must(t, err)
+	case <-ctx.Done():
+		t.Fatal("Engine.Stop did not return after collector Stop completed")
+	}
+	if got := host.stopCount.Load(); got != 2 {
+		t.Fatalf("collector Stop count = %d, want 2", got)
+	}
+	must(t, e.Stop(ctx))
+	if got := host.stopCount.Load(); got != 2 {
+		t.Fatalf("second Engine.Stop launched extra background collector Stop: count=%d", got)
 	}
 }
 
@@ -1208,15 +1360,13 @@ func testColdRestart(t *testing.T, s store.Store, reopen func() store.Store) {
 
 	first := newEngine(t, engine.EngineConfig{Store: s, Collectors: &collectorLog{}, Runner: runner, Now: func() time.Time { return now }})
 	loadFirst := first.LoadUnit(ctx, unit, path, plan)
-	mustUnlessPending(t, loadFirst)
+	must(t, loadFirst)
 	liveErr := first.IngestEvent(ctx, unit, statusEvent(t, "live", liveKey, "ready", 1, now))
-	mustUnlessPending(t, liveErr)
-	if !pending(liveErr) {
-		requireEffects(t, log, liveKey, "fixture_merge", 1)
-		must(t, first.IngestEvent(ctx, unit, statusEvent(t, "live-closed", liveKey, "closed", 2, now)))
-	}
+	must(t, liveErr)
+	requireEffects(t, log, liveKey, "fixture_merge", 1)
+	must(t, first.IngestEvent(ctx, unit, statusEvent(t, "live-closed", liveKey, "closed", 2, now)))
 	stopErr := first.Stop(ctx)
-	mustUnlessPending(t, stopErr)
+	must(t, stopErr)
 	s = reopen()
 	assertGateOutbox(t, s, gateID, 1)
 	if state := readState[timeoutdomain.TimeoutState](t, s, "timeout", timerID, timeout.KeyTimeoutDomainState); state.Phase != timeoutdomain.PhaseArmed || state.Generation != 1 {
@@ -1231,12 +1381,8 @@ func testColdRestart(t *testing.T, s store.Store, reopen func() store.Store) {
 	}
 	second := newEngine(t, engine.EngineConfig{Store: s, Collectors: &collectorLog{}, Runner: fresh, Now: func() time.Time { return now }})
 	loadSecond := second.LoadUnit(ctx, unit, path, plan)
-	mustUnlessPending(t, loadSecond)
+	must(t, loadSecond)
 	err := second.Recover(ctx)
-	if pending(err) {
-		// PENDING_IMPL: cold recovery drains Outbox work without volatile tokens or duplicate/forbidden writes.
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, errors.Join(err, loadFirst, liveErr, stopErr, loadSecond))
 	got := requireUnit(t, s, unit, store.UnitStatusActive)
 	if !got.CreatedAt.Equal(before.CreatedAt) || got.AuthzEpoch != before.AuthzEpoch {
@@ -1322,10 +1468,6 @@ func TestEngine_RejectsInvalidConfig(t *testing.T) {
 			cfg := valid
 			tc.change(&cfg)
 			e, err := engine.NewEngine(cfg)
-			if err == nil && e != nil && pending(e.Stop(t.Context())) {
-				// PENDING_IMPL: construction rejects the missing dependency or invalid limit.
-				t.Skip("pending implementation in next worker")
-			}
 			if err == nil || e != nil {
 				t.Fatalf("NewEngine(%s): engine=%v err=%v, want nil engine and error", tc.name, e, err)
 			}
@@ -1347,13 +1489,8 @@ reflex "fixture_alert" "on_ready" {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	loadErr := e.LoadUnit(ctx, unitA, path, plan)
-	mustUnlessPending(t, loadErr)
-	err := e.IngestEvent(ctx, unitA, input)
-	if pending(err) {
-		// PENDING_IMPL: fanout exceeds the one-step quiescence budget and returns the sentinel.
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, loadErr)
+	err := e.IngestEvent(ctx, unitA, input)
 	if !errors.Is(err, engine.ErrMaxDrainStepsExceeded) {
 		t.Fatalf("IngestEvent drain budget: %v", err)
 	}
