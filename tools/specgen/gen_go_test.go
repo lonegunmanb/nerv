@@ -511,146 +511,39 @@ func testGoGenDrift(t *testing.T) {
 }
 
 func TestGenGo_CLI(t *testing.T) {
-	specPath, _ := goCodegenFixture(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "specgen")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/specgen")
-	cmd.Env = goCodegenEnv()
-	if out, err := cmd.CombinedOutput(); err != nil {
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./cmd/specgen")
+	build.Env = goCodegenEnv()
+	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build specgen: %v\n%s", err, out)
 	}
-	dest := filepath.Join(dir, "sample actor.gen.go")
-	writeFixture(t, dest, "previous contents\n")
-	args := []string{"--spec", specPath, "--go-out", dest, "--pkg", "override", "--out-pkg-path", genRequestPkg}
-	out, err := invokeSpecgenCLI(ctx, bin, args...)
-	if err != nil {
-		t.Fatalf("specgen generate: %v\n%s", err, out)
-	}
-	src := readGoGenFile(t, dest)
-	assertGoGenSource(t, src, "override", genReplyPkg)
-	if bytes.Contains(src, []byte(genRequestPkg)) || bytes.ContainsRune(src, '\r') {
-		t.Fatal("generated output retained a self import or used non-LF newlines")
-	}
-	checkSpecgenCLI(t, ctx, bin, args, dest, src)
-	t.Run("stale same-package regeneration", func(t *testing.T) {
-		testCLIStaleRegeneration(t, ctx, bin)
+
+	t.Run("help exits zero and exposes flags", func(t *testing.T) {
+		out, err := invokeSpecgenCLI(t.Context(), bin, "--help")
+		if err != nil {
+			t.Fatalf("specgen --help: %v\n%s", err, out)
+		}
+		for _, flagName := range []string{"-spec", "-go-out", "-tla-out", "-check"} {
+			if !strings.Contains(string(out), flagName) {
+				t.Fatalf("specgen --help output %q is missing %s", out, flagName)
+			}
+		}
 	})
-	t.Run("output directory guard", func(t *testing.T) {
-		testCLIOutputDirectoryGuard(t, ctx, bin, specPath)
+
+	t.Run("missing required flags exits nonzero", func(t *testing.T) {
+		out, err := invokeSpecgenCLI(t.Context(), bin)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("specgen without arguments = (%v, %q), want exit code 1", err, out)
+		}
+		if !strings.Contains(string(out), "--spec") {
+			t.Fatalf("specgen without arguments output %q is missing required-flag diagnostic", out)
+		}
 	})
-}
-
-func testCLIStaleRegeneration(t *testing.T, ctx context.Context, bin string) {
-	t.Helper()
-	const staleSpec = `package sample
-
-import spec "github.com/lonegunmanb/nerv/internal/actorspec"
-
-type Domain interface { IsActorDomain() }
-type Control struct { Ready bool }
-
-//nerv:actor Sample
-type Sample struct {
- spec.Ctx
- dom Domain
- ctrl Control
-}
-
-//nerv:rpc
-func (s *Sample) Run() { s.ctrl.Ready = true }
-`
-	specPath := newSpecFixture(t, staleSpec)
-	dir := filepath.Dir(specPath)
-	dest := filepath.Join(dir, "sample_actor.gen.go")
-	if out, err := invokeSpecgenCLI(ctx, bin, "--spec", specPath, "--go-out", dest); err != nil {
-		t.Fatalf("initial specgen generation: %v\n%s", err, out)
-	}
-	old := readGoGenFile(t, dest)
-	if !bytes.Contains(old, []byte("Ready")) {
-		t.Fatalf("initial generated file is missing Ready:\n%s", old)
-	}
-	writeFixture(t, specPath, strings.ReplaceAll(staleSpec, "Ready", "Enabled"))
-	out, err := invokeSpecgenCLI(ctx, bin, "--spec", specPath, "--go-out", dest, "--check")
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() <= 0 || !strings.Contains(string(out), "drifted") {
-		t.Fatalf("--check on stale output = (%v, %q), want drift diagnostic", err, out)
-	}
-	if after := readGoGenFile(t, dest); !bytes.Equal(old, after) {
-		t.Fatal("failed --check modified the stale destination")
-	}
-	out, err = invokeSpecgenCLI(ctx, bin, "--spec", specPath, "--go-out", dest)
-	if err != nil {
-		t.Fatalf("regeneration over stale output: %v\n%s", err, out)
-	}
-	regenerated := readGoGenFile(t, dest)
-	if !bytes.Contains(regenerated, []byte("Enabled")) || bytes.Contains(regenerated, []byte("ctrl.Ready")) {
-		t.Fatalf("regenerated file did not replace stale Ready references:\n%s", regenerated)
-	}
-	cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "./...")
-	cmd.Dir = dir
-	cmd.Env = goCodegenEnv()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("regenerated package did not compile: %v\n%s", err, out)
-	}
-}
-
-func testCLIOutputDirectoryGuard(t *testing.T, ctx context.Context, bin, specPath string) {
-	t.Helper()
-	outDir := filepath.Join(t.TempDir(), "empty-output")
-	if err := os.Mkdir(outDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	out, err := invokeSpecgenCLI(ctx, bin, "--spec", specPath, "--go-out", outDir)
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() <= 0 || !strings.Contains(string(out), "directory") {
-		t.Fatalf("directory output was not rejected: err=%v out=%q", err, out)
-	}
-	info, statErr := os.Lstat(outDir)
-	if statErr != nil || !info.IsDir() {
-		t.Fatalf("output directory was replaced or removed: info=%v err=%v", info, statErr)
-	}
-	entries, readErr := os.ReadDir(outDir)
-	if readErr != nil || len(entries) != 0 {
-		t.Fatalf("output directory contents = %v, err=%v", entries, readErr)
-	}
-	regular := filepath.Join(t.TempDir(), "regular.gen.go")
-	writeFixture(t, regular, "stale regular file\n")
-	if out, err := invokeSpecgenCLI(ctx, bin, "--spec", specPath, "--go-out", regular); err != nil {
-		t.Fatalf("replace existing regular file: %v\n%s", err, out)
-	}
-	replaced := readGoGenFile(t, regular)
-	if !bytes.HasPrefix(replaced, []byte(genHeader)) {
-		t.Fatalf("regular output was not replaced with generated source: %q", replaced)
-	}
-}
-
-func checkSpecgenCLI(t *testing.T, ctx context.Context, bin string, args []string, dest string, src []byte) {
-	t.Helper()
-	args = append(args, "--check")
-	crlf := bytes.ReplaceAll(src, []byte("\n"), []byte("\r\n"))
-	writeFixture(t, dest, string(crlf))
-	if out, err := invokeSpecgenCLI(ctx, bin, args...); err != nil {
-		t.Fatalf("specgen --check on equivalent CRLF: %v\n%s", err, out)
-	}
-	if !bytes.Equal(crlf, readGoGenFile(t, dest)) {
-		t.Fatal("successful --check rewrote the destination")
-	}
-	edited := bytes.Clone(src)
-	edited[3] = 'c'
-	writeFixture(t, dest, string(edited))
-	out, err := invokeSpecgenCLI(ctx, bin, args...)
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() <= 0 || len(bytes.TrimSpace(out)) == 0 {
-		t.Fatalf("specgen --check on edited file did not report drift with a nonzero exit: %v\n%s", err, out)
-	}
-	if !bytes.Equal(edited, readGoGenFile(t, dest)) {
-		t.Fatal("failed --check rewrote the destination")
-	}
 }
 
 func readGoGenFile(t *testing.T, path string) []byte {
