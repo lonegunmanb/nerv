@@ -88,23 +88,44 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 
 	t.Run("Probe2_key_isolation_and_FIFO", func(t *testing.T) {
 		host, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: store.NewMemStore()})
-		_ = host.RegisterPoller("a.b", "c", emptyPoller)
-		_ = host.RegisterPoller("a", "b.c", emptyPoller)
-		_ = host.RegisterPoller("a.b", "c", emptyPoller)
+		firstPollerErr := host.RegisterPoller("a.b", "c", emptyPoller)
+		secondPollerErr := host.RegisterPoller("a", "b.c", emptyPoller)
+		duplicatePollerErr := host.RegisterPoller("a.b", "c", emptyPoller)
 		runner, _ := local.NewLocalActionRunner(local.ActionRunnerOptions{MaxOpRoutes: 2})
 		h := &recordingHandler{}
-		_ = runner.RegisterHandler("a.b", "c", h)
-		_ = runner.RegisterHandler("a", "b.c", h)
-		_ = runner.RegisterHandler("a.b", "c", h)
+		firstHandlerErr := runner.RegisterHandler("a.b", "c", h)
+		secondHandlerErr := runner.RegisterHandler("a", "b.c", h)
+		duplicateHandlerErr := runner.RegisterHandler("a.b", "c", h)
 		for _, id := range []string{"op-1", "op-2", "op-3"} {
 			_ = runner.BindOperation(id, "a.b", "c")
 		}
 		_, evictedErr := runner.Reconcile(context.Background(), "op-1", "")
 		_, retainedErr := runner.Reconcile(context.Background(), "op-3", "")
 		runner.UnbindOperation("op-2")
-		_ = evictedErr
-		_ = retainedErr
+		runner.UnbindOperation("op-3")
+		_, unboundErr := runner.Reconcile(context.Background(), "op-3", "")
 		t.Skip("pending implementation in next worker")
+		if firstPollerErr != nil || secondPollerErr != nil {
+			t.Errorf("distinct poller registrations: %v, %v", firstPollerErr, secondPollerErr)
+		}
+		if !errors.Is(duplicatePollerErr, local.ErrAlreadyRegistered) {
+			t.Errorf("duplicate poller error = %v", duplicatePollerErr)
+		}
+		if firstHandlerErr != nil || secondHandlerErr != nil {
+			t.Errorf("distinct handler registrations: %v, %v", firstHandlerErr, secondHandlerErr)
+		}
+		if !errors.Is(duplicateHandlerErr, local.ErrAlreadyRegistered) {
+			t.Errorf("duplicate handler error = %v", duplicateHandlerErr)
+		}
+		if !errors.Is(evictedErr, local.ErrHandlerNotRegistered) {
+			t.Errorf("evicted route error = %v", evictedErr)
+		}
+		if retainedErr != nil {
+			t.Errorf("retained route error = %v", retainedErr)
+		}
+		if !errors.Is(unboundErr, local.ErrHandlerNotRegistered) {
+			t.Errorf("unbound route error = %v", unboundErr)
+		}
 	})
 
 	t.Run("Probe3_boundaries_and_fail_closed", func(t *testing.T) {
@@ -139,7 +160,7 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		_, malformedPrefixErr := runner.Reconcile(context.Background(), "unknown", "github.action:")
 		_, malformedKeyErr := runner.Reconcile(context.Background(), "unknown", ":123")
 		_, nilRemoteErr := runner.Reconcile(context.Background(), "unknown", "")
-		_, _ = local.NewLocalActionRunner(local.ActionRunnerOptions{DefaultTimeout: -time.Second})
+		_, negativeTimeoutErr := local.NewLocalActionRunner(local.ActionRunnerOptions{DefaultTimeout: -time.Second})
 		_ = nilCursorErr
 		_ = invalidHostErr
 		_ = complexStartErr
@@ -209,6 +230,18 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		if overCursor != "over-start" {
 			t.Errorf("oversized cursor = %q, want unchanged initial cursor", overCursor)
 		}
+		if nilCursorErr == nil || invalidHostErr == nil || invalidRunnerErr == nil || negativeRunnerErr == nil || negativeTimeoutErr == nil {
+			t.Error("constructors accepted invalid options")
+		}
+		if !errors.Is(complexStartErr, spi.ErrNibRequired) || !errors.Is(complexErr, spi.ErrNibRequired) {
+			t.Errorf("complex execution errors = %v, %v", complexStartErr, complexErr)
+		}
+		if !errors.Is(timeoutErr, local.ErrTimeoutExceeded) {
+			t.Errorf("timeout error = %v", timeoutErr)
+		}
+		if !errors.Is(malformedPrefixErr, local.ErrHandlerNotRegistered) || !errors.Is(malformedKeyErr, local.ErrHandlerNotRegistered) || !errors.Is(nilRemoteErr, local.ErrHandlerNotRegistered) {
+			t.Errorf("malformed/empty route errors = %v, %v, %v", malformedPrefixErr, malformedKeyErr, nilRemoteErr)
+		}
 	})
 
 	t.Run("Probe4_fault_rollback", func(t *testing.T) {
@@ -248,12 +281,15 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		case deliveredEvent = <-saveDelivered:
 		case <-time.After(time.Second):
 		}
-		select {
-		case <-saveStore.saveAttempted:
-		case <-time.After(time.Second):
+		for i := 0; i < 2; i++ {
+			select {
+			case <-saveStore.saveAttempted:
+			case <-time.After(time.Second):
+				i = 2
+			}
 		}
 		committedCursor, _, _ := saveStore.LoadCursor(context.Background(), "save-only")
-		attemptedCursor := saveStore.attemptedValue()
+		attemptedCursor, saveAttempts := saveStore.attemptedValue()
 		_ = saveHost.Close(context.Background())
 
 		t.Skip("pending implementation in next worker")
@@ -265,6 +301,12 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		}
 		if committedCursor != "committed-before" {
 			t.Errorf("committed cursor = %q, want unchanged", committedCursor)
+		}
+		if saveAttempts < 2 {
+			t.Errorf("SaveCursor attempts = %d, want retry after first failure", saveAttempts)
+		}
+		if !errors.Is(missingHandlerErr, local.ErrHandlerNotRegistered) {
+			t.Errorf("missing handler error = %v", missingHandlerErr)
 		}
 	})
 
@@ -281,28 +323,51 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 				return local.PollResult{Events: []protocol.EventEnvelope{validEvent(strings.Repeat("z", 5000))}, NextCursor: "cursor-1"}, nil
 			}, nil
 		})
-		_ = host.Start(ctx, collectorSpec("cold-id", "provider", "signal"), func(_ context.Context, ev protocol.EventEnvelope) error {
+		startErr := host.Start(ctx, collectorSpec("cold-id", "provider", "signal"), func(_ context.Context, ev protocol.EventEnvelope) error {
 			sinkMu.Lock()
 			got = append(got, ev)
 			sinkMu.Unlock()
 			return nil
 		})
-		_ = host.Close(context.Background())
-		_, _, _ = mem.LoadCursor(context.Background(), "cold-id")
+		closeErr := host.Close(context.Background())
+		cursorAfterClose, cursorFound, cursorErr := mem.LoadCursor(context.Background(), "cold-id")
 		runner, _ := local.NewLocalActionRunner(local.ActionRunnerOptions{})
 		_ = runner.RegisterHandler("provider", "action", &recordingHandler{})
 		_ = runner.BindOperation("cold-op", "provider", "action")
-		_, _ = runner.Reconcile(context.Background(), "cold-op", "")
-		_, _ = runner.Reconcile(context.Background(), "cold-other", "provider.action:remote-1")
-		_, _, _ = mem.LoadCursor(context.Background(), "cold-id")
+		boundReceipt, boundErr := runner.Reconcile(context.Background(), "cold-op", "")
+		remoteReceipt, remoteErr := runner.Reconcile(context.Background(), "cold-other", "provider.action:remote-1")
 		t.Skip("pending implementation in next worker")
+		sinkMu.Lock()
+		deliveredCount := len(got)
+		sinkMu.Unlock()
+		if startErr != nil || closeErr != nil {
+			t.Errorf("host lifecycle errors = %v, %v", startErr, closeErr)
+		}
+		if cursorErr != nil || !cursorFound || cursorAfterClose != "cursor-1" {
+			t.Errorf("cold cursor = %q, found=%v, err=%v", cursorAfterClose, cursorFound, cursorErr)
+		}
+		if deliveredCount != 1 {
+			t.Errorf("claim-check sink delivery count = %d, want 1", deliveredCount)
+		}
+		if boundErr != nil || boundReceipt.OperationID != "cold-op" {
+			t.Errorf("bound Reconcile receipt = %#v, err=%v", boundReceipt, boundErr)
+		}
+		if remoteErr != nil || remoteReceipt.RemoteRef != "provider.action:remote-1" {
+			t.Errorf("remoteRef Reconcile receipt = %#v, err=%v", remoteReceipt, remoteErr)
+		}
 	})
 }
 
 func TestLocalHostRunner_ConstructorValidation(t *testing.T) {
-	_, _ = local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: store.NewMemStore(), MaxBackoff: time.Second, BaseBackoff: 2 * time.Second})
-	_, _ = local.NewLocalActionRunner(local.ActionRunnerOptions{DefaultTimeout: 31 * time.Second, MaxTimeout: 30 * time.Second})
+	_, hostErr := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: store.NewMemStore(), MaxBackoff: time.Second, BaseBackoff: 2 * time.Second})
+	_, runnerErr := local.NewLocalActionRunner(local.ActionRunnerOptions{DefaultTimeout: 31 * time.Second, MaxTimeout: 30 * time.Second})
 	t.Skip("pending implementation in next worker")
+	if hostErr == nil {
+		t.Error("collector host accepted BaseBackoff greater than MaxBackoff")
+	}
+	if runnerErr == nil {
+		t.Error("action runner accepted DefaultTimeout greater than MaxTimeout")
+	}
 }
 
 func collectorSpec(id, provider, signal string) spi.CollectorSpec {
@@ -357,11 +422,12 @@ type saveFailCursorStore struct {
 	mu            sync.Mutex
 	cursors       map[string]string
 	attempted     string
+	attempts      int
 	saveAttempted chan struct{}
 }
 
 func newSaveFailCursorStore(initial string) *saveFailCursorStore {
-	return &saveFailCursorStore{cursors: map[string]string{"save-only": initial}, saveAttempted: make(chan struct{}, 1)}
+	return &saveFailCursorStore{cursors: map[string]string{"save-only": initial}, saveAttempted: make(chan struct{}, 2)}
 }
 func (s *saveFailCursorStore) LoadCursor(_ context.Context, id string) (string, bool, error) {
 	s.mu.Lock()
@@ -372,6 +438,7 @@ func (s *saveFailCursorStore) LoadCursor(_ context.Context, id string) (string, 
 func (s *saveFailCursorStore) SaveCursor(_ context.Context, _ string, cursor string) error {
 	s.mu.Lock()
 	s.attempted = cursor
+	s.attempts++
 	s.mu.Unlock()
 	select {
 	case s.saveAttempted <- struct{}{}:
@@ -379,10 +446,10 @@ func (s *saveFailCursorStore) SaveCursor(_ context.Context, _ string, cursor str
 	}
 	return errors.New("injected SaveCursor-only failure")
 }
-func (s *saveFailCursorStore) attemptedValue() string {
+func (s *saveFailCursorStore) attemptedValue() (string, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.attempted
+	return s.attempted, s.attempts
 }
 
 // failingCursorStore injects persistence failures at the cursor seam.
