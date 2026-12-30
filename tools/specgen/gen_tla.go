@@ -260,6 +260,9 @@ func GenerateTLA(ir *ActorSpecIR) (tlaBytes, cfgBytes []byte, err error) {
 	if ir == nil {
 		return nil, nil, errors.New("specgen: nil actor spec IR")
 	}
+	if diags := validateBareRequests(ir); len(diags) > 0 {
+		return nil, nil, &ValidationError{Diagnostics: diags}
+	}
 	if err := validateTLANames(ir); err != nil {
 		return nil, nil, err
 	}
@@ -530,8 +533,11 @@ func (g *tlaGenerator) buildAction(action ActionIR) (tlaAction, error) {
 func buildTLASegments(action ActionIR) []tlaSegment {
 	segments := make([]tlaSegment, 0, len(action.Stages)+1)
 	for i, stage := range action.Stages {
+		if i > 0 && segments[len(segments)-1].endCutReason != CutEffectsCall && isPureReturnStage(stage) {
+			continue
+		}
 		segments = append(segments, tlaSegment{
-			index:        i,
+			index:        len(segments),
 			stages:       []StageIR{stage},
 			endCutReason: stage.CutReason,
 			cutStmt:      stage.CutStmt,
@@ -563,6 +569,13 @@ func buildTLASegments(action ActionIR) []tlaSegment {
 		segments[i].hasNext = i+1 < len(segments)
 	}
 	return segments
+}
+
+func isPureReturnStage(stage StageIR) bool {
+	if stage.CutStmt != nil || stage.CutReason != CutEndOfTurn || len(stage.Stmts) != 1 {
+		return false
+	}
+	return stage.Stmts[0].Kind == StmtReturn
 }
 
 func (g *tlaGenerator) buildReqFields(info *tlaAction) error {
@@ -783,6 +796,9 @@ func (g *tlaGenerator) walkExprHints(expr *ExprIR, expected tlaTypeHint, localHi
 }
 
 func walkReqFieldHint(expr *ExprIR, expected tlaTypeHint, reqHints map[string]tlaTypeHint, reqValues map[string][]string, reqNames map[string]bool) error {
+	if expr.Name == "" {
+		return nil
+	}
 	reqNames[expr.Name] = true
 	if expected.kind == tlaKindUnknown {
 		return nil
@@ -2959,6 +2975,9 @@ func (g *tlaGenerator) renderExpr(expr *ExprIR, path *tlaPath, info tlaAction) s
 	case ExprCtrlField:
 		return currentVar(path, expr.Name)
 	case ExprReqField:
+		if expr.Name == "" {
+			return tlaQuote(tlaNonEmptyID)
+		}
 		if path != nil {
 			if choice, ok := path.reqChoice[expr.Name]; ok {
 				return choice

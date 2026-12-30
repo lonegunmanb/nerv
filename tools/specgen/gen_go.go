@@ -92,7 +92,28 @@ type goGenerator struct {
 	feature     goFeatures
 	effectCalls map[SourcePos]effectCallSig
 	names       *actionNames
+	domPlan     domRespPlan
 }
+
+type domRespPlan struct {
+	captures     map[SourcePos]*domRespCapture
+	captureOrder []SourcePos
+	uses         map[SourcePos]SourcePos
+}
+
+type domRespCapture struct {
+	pos      SourcePos
+	varName  string
+	respType TypeRef
+	used     bool
+}
+
+type domRespPlanError struct {
+	pos SourcePos
+	msg string
+}
+
+func (e *domRespPlanError) Error() string { return e.msg }
 
 type goFeatures struct {
 	domain            bool
@@ -116,15 +137,16 @@ type effectCallSig struct {
 }
 
 type actionNames struct {
-	used     map[string]bool
-	recv     string
-	ctx      string
-	req      string
-	env      string
-	nextCtrl string
-	modified string
-	enqueued string
-	err      string
+	used      map[string]bool
+	recv      string
+	ctx       string
+	req       string
+	env       string
+	nextCtrl  string
+	modified  string
+	enqueued  string
+	err       string
+	retryWake string
 }
 
 func newActionNames(action ActionIR) *actionNames {
@@ -188,6 +210,13 @@ func (g *goGenerator) ctxName() string {
 		return g.names.ctx
 	}
 	return "ctx"
+}
+
+func (g *goGenerator) retryWakeName() string {
+	if g.names != nil && g.names.retryWake != "" {
+		return g.names.retryWake
+	}
+	return "retryWake"
 }
 
 func (g *goGenerator) reqName() string {
@@ -793,6 +822,48 @@ func (g *goGenerator) hasWakeCut() bool {
 	return g.anyStmt(func(s StmtIR) bool { return s.Kind == StmtWakeSelf })
 }
 
+func (g *goGenerator) hasAnyCut() bool {
+	for _, action := range g.ir.Actions {
+		if actionHasCut(action) {
+			return true
+		}
+	}
+	return false
+}
+
+func actionHasCut(action ActionIR) bool {
+	for _, stage := range action.Stages {
+		if stage.CutStmt != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func actionHasReminderCut(action ActionIR) bool {
+	for _, stage := range action.Stages {
+		if stage.CutStmt == nil {
+			continue
+		}
+		if stage.CutStmt.Kind == StmtScheduleReminder || stage.CutStmt.Kind == StmtCancelReminder {
+			return true
+		}
+	}
+	return false
+}
+
+func actionHasRetrySchedule(action ActionIR) bool {
+	if !action.RetrySchedule {
+		return false
+	}
+	for _, stage := range action.Stages {
+		if stage.CutStmt != nil && stage.CutStmt.Kind == StmtScheduleReminder {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *goGenerator) hasEmitOrWake() bool {
 	return g.anyStmt(func(s StmtIR) bool {
 		return s.Kind == StmtEmit || s.Kind == StmtWakeSelf
@@ -875,6 +946,9 @@ func (g *goGenerator) renderConfigAndActor(b *strings.Builder) {
 		fmt.Fprintf(b, "\tauthzEpoch func(%s) uint64\n", ctrl)
 	}
 	b.WriteString("\tturnSem chan struct{}\n")
+	if g.hasReminderCut() {
+		b.WriteString("\treminderSem chan struct{}\n")
+	}
 	if g.feature.sf {
 		b.WriteString("\tsfMu sync.Mutex\n")
 		b.WriteString("\tsfActive map[string]bool\n")
@@ -887,6 +961,9 @@ func (g *goGenerator) renderConstructor(b *strings.Builder) {
 	ctrl := g.controlType()
 	fmt.Fprintf(b, "func New%sActor(actorID string, cfg %sActorConfig) *%sActor {\n", actor, actor, actor)
 	fmt.Fprintf(b, "\ta := &%sActor{\n\t\tactorID: actorID,\n\t\tturnSem: make(chan struct{}, 1),\n", actor)
+	if g.hasReminderCut() {
+		b.WriteString("\t\treminderSem: make(chan struct{}, 1),\n")
+	}
 	g.renderActorFieldInit(b)
 	b.WriteString("\t}\n")
 	fmt.Fprintf(b, "\ta.rt = actorrt.NewRuntime[%s, struct{}](actorrt.Config[%s, struct{}]{\n", ctrl, ctrl)
@@ -1051,9 +1128,9 @@ func validateGeneratedRouting(ir *ActorSpecIR) error {
 func reservedActorMemberNames() map[string]bool {
 	return map[string]bool{
 		"AckOutbox": true, "DispatchReminder": true, "Invoke": true,
-		"resolveAuthzEpoch": true, "commitStage": true,
+		"resolveAuthzEpoch": true, "commitStage": true, "commitStageWithCut": true,
 		"actorID": true, "rt": true, "dom": true, "fx": true, "pub": true,
-		"reminders": true, "authzEpoch": true, "turnSem": true, "sfMu": true, "sfActive": true,
+		"reminders": true, "authzEpoch": true, "turnSem": true, "reminderSem": true, "sfMu": true, "sfActive": true,
 	}
 }
 
@@ -1092,11 +1169,28 @@ func (g *goGenerator) renderHelpers(b *strings.Builder) {
 	fmt.Fprintf(b, "\t\tActorType: %q,\n\t\tActorID: a.actorID,\n\t\tAction: action,\n", g.resolvedActorType())
 	b.WriteString("\t\tSeq: env.NextOutboxSeq,\n\t\tControl: env.Control,\n\t\tDomain: env.Domain,\n\t\tOutboxLen: len(env.Outbox),\n\t})\n")
 	b.WriteString("\treturn a.rt.FlushHeadOutbox(ctx, *env)\n}\n\n")
+	if g.hasAnyCut() {
+		fmt.Fprintf(b, "func (a *%sActor) commitStageWithCut(ctx context.Context, env *actorrt.PersistedEnvelope[%s, struct{}], nextCtrl %s, modified, enqueued bool, action string) (bool, error) {\n", g.ir.ActorName, ctrl, ctrl)
+		b.WriteString("\tif !modified && !enqueued {\n\t\treturn false, nil\n\t}\n")
+		b.WriteString("\tenv.Control = nextCtrl\n")
+		b.WriteString("\tif err := a.rt.SaveAtomic(ctx, *env); err != nil {\n\t\treturn false, err\n\t}\n")
+		b.WriteString("\tactorrt.EmitTransitionTrace(actorrt.TransitionTrace{\n")
+		fmt.Fprintf(b, "\t\tActorType: %q,\n\t\tActorID: a.actorID,\n\t\tAction: action,\n", g.resolvedActorType())
+		b.WriteString("\t\tSeq: env.NextOutboxSeq,\n\t\tControl: env.Control,\n\t\tDomain: env.Domain,\n\t\tOutboxLen: len(env.Outbox),\n\t})\n")
+		b.WriteString("\tif err := a.rt.FlushHeadOutbox(ctx, *env); err != nil {\n\t\treturn true, err\n\t}\n")
+		b.WriteString("\treturn true, nil\n}\n\n")
+	}
 }
 
 func (g *goGenerator) renderAction(b *strings.Builder, action ActionIR) error {
 	g.names = newActionNames(action)
 	defer func() { g.names = nil }()
+	plan, err := planActionDomainResp(action)
+	if err != nil {
+		return err
+	}
+	g.domPlan = plan
+	defer func() { g.domPlan = domRespPlan{} }()
 	names := g.names
 	sig := fmt.Sprintf("func (%s *%sActor) %s(%s context.Context", names.recv, g.ir.ActorName, action.Name, names.ctx)
 	if action.ReqType.Name != "" {
@@ -1108,14 +1202,29 @@ func (g *goGenerator) renderAction(b *strings.Builder, action ActionIR) error {
 		sig += ") error {\n"
 	}
 	b.WriteString(sig)
+	if actionHasRetrySchedule(action) && g.feature.publisher {
+		g.names.retryWake = g.allocName("retryWake")
+		fmt.Fprintf(b, "\tvar %s func()\n", g.names.retryWake)
+		fmt.Fprintf(b, "\tdefer func() {\n\t\tif %s != nil {\n\t\t\t%s()\n\t\t}\n\t}()\n", g.names.retryWake, g.names.retryWake)
+	}
 	if action.SingleFlight {
 		g.renderSingleFlightEnter(b, action)
+	}
+	if actionHasReminderCut(action) {
+		fmt.Fprintf(b, "\tselect {\n\tcase %s.reminderSem <- struct{}{}:\n\tcase <-%s.Done():\n", names.recv, names.ctx)
+		g.renderReturnWithError(b, action, names.ctx+".Err()", "\t\t")
+		fmt.Fprintf(b, "\t}\n\tdefer func() { <-%s.reminderSem }()\n", names.recv)
 	}
 	if len(action.Stages) > 0 {
 		fmt.Fprintf(b, "\tvar %s actorrt.PersistedEnvelope[%s, struct{}]\n", names.env, g.controlType())
 		fmt.Fprintf(b, "\tvar %s error\n", names.err)
 		fmt.Fprintf(b, "\tvar %s %s\n", names.nextCtrl, g.controlType())
 		fmt.Fprintf(b, "\tvar %s, %s bool\n", names.modified, names.enqueued)
+		for _, pos := range plan.captureOrder {
+			cap := plan.captures[pos]
+			cap.varName = names.alloc("domResp")
+			fmt.Fprintf(b, "\tvar %s %s\n", cap.varName, g.typeString(cap.respType))
+		}
 	}
 	terminated := false
 	for _, stage := range action.Stages {
@@ -1162,6 +1271,10 @@ func (g *goGenerator) renderStage(b *strings.Builder, action ActionIR, stage Sta
 	ctxName := g.ctxName()
 	env := g.envName()
 	errName := g.errName()
+	if isPureDomainRespReturnStage(stage) && g.domRespVarForExpr(stage.Stmts[0].Resp) != "" {
+		g.renderReturnValues(b, action, stage.Stmts[0], "\t", exprContext{})
+		return true, nil
+	}
 	fmt.Fprintf(b, "\tselect {\n\tcase %s.turnSem <- struct{}{}:\n\tcase <-%s.Done():\n", recv, ctxName)
 	g.renderReturnWithError(b, action, ctxName+".Err()", "\t\t")
 	fmt.Fprintf(b, "\t}\n\t%s, _, %s = %s.rt.Load(%s)\n\tif %s != nil {\n", env, errName, recv, ctxName, errName)
@@ -1174,13 +1287,25 @@ func (g *goGenerator) renderStage(b *strings.Builder, action ActionIR, stage Sta
 	if stmtsAlwaysReturn(stage.Stmts) {
 		return true, nil
 	}
-	g.renderCommitCall(b, action, "\t")
-	fmt.Fprintf(b, "\t<-%s.turnSem\n", recv)
-	if stage.CutStmt != nil {
-		if err := g.renderCut(b, action, *stage.CutStmt, "\t", exprContext{}); err != nil {
-			return false, err
-		}
+	if stage.CutStmt == nil {
+		g.renderCommitCall(b, action, "\t")
+		fmt.Fprintf(b, "\t<-%s.turnSem\n", recv)
+		return false, nil
 	}
+	committed := g.allocName("committed")
+	commitErr := g.allocName("commitErr")
+	fmt.Fprintf(b, "\t%s, %s := %s.commitStageWithCut(%s, &%s, %s, %s, %s, %q)\n",
+		committed, commitErr, recv, ctxName, env, g.nextCtrlName(),
+		g.modifiedName(), g.enqueuedName(), action.Name)
+	fmt.Fprintf(b, "\tif !%s && %s != nil {\n", committed, commitErr)
+	g.renderAbortLockedReturn(b, action, commitErr, "\t\t")
+	fmt.Fprintf(b, "\t}\n\t<-%s.turnSem\n", recv)
+	if err := g.renderCut(b, action, *stage.CutStmt, "\t", exprContext{}); err != nil {
+		return false, err
+	}
+	fmt.Fprintf(b, "\tif %s != nil {\n", commitErr)
+	g.renderReturnWithError(b, action, commitErr, "\t\t")
+	fmt.Fprintf(b, "\t}\n")
 	return false, nil
 }
 
@@ -1305,11 +1430,7 @@ func (g *goGenerator) renderReturnValues(b *strings.Builder, action ActionIR, st
 	}
 	respExpr := "*new(" + g.typeString(action.RespType) + ")"
 	if !isAbsentExpr(stmt.Resp) {
-		if stmt.Resp.Kind == ExprDomainResp && scope.domRespVar != "" {
-			respExpr = scope.domRespVar
-		} else {
-			respExpr = g.renderExpr(stmt.Resp, scope)
-		}
+		respExpr = g.renderExpr(stmt.Resp, scope)
 	}
 	fmt.Fprintf(b, "%sreturn %s, %s\n", indent, respExpr, errExpr)
 }
@@ -1327,14 +1448,16 @@ func (g *goGenerator) renderDomainSwitch(b *strings.Builder, action ActionIR, st
 	outcomeVar := g.allocName("domOutcome")
 	call := fmt.Sprintf("%s.dom.%s(%s)", g.recvName(), stmt.DomainMethod, g.renderArgList(stmt.Args, scope))
 	respVar := ""
-	if stmt.HasResp && domainRespUsedInCases(stmt.Cases) {
-		respVar = g.allocName("domResp")
+	if stmt.HasResp {
+		if cap := g.domPlan.capture(stmt.Pos); cap != nil {
+			respVar = cap.varName
+		}
 	}
 	errVar := ""
 	if stmt.HasError {
 		errVar = g.allocName("domErr")
 	}
-	g.renderDomainVars(b, action, stmt, indent, outcomeVar, respVar, errVar, call)
+	g.renderDomainVars(b, action, stmt, indent, outcomeVar, respVar, errVar, call, respVar != "")
 	fmt.Fprintf(b, "%sswitch %s {\n", indent, outcomeVar)
 	for _, c := range stmt.Cases {
 		if c.IsDefault {
@@ -1354,7 +1477,24 @@ func (g *goGenerator) renderDomainSwitch(b *strings.Builder, action ActionIR, st
 	return nil
 }
 
-func (g *goGenerator) renderDomainVars(b *strings.Builder, action ActionIR, stmt StmtIR, indent, outcomeVar, respVar, errVar, call string) {
+func (g *goGenerator) renderDomainVars(b *strings.Builder, action ActionIR, stmt StmtIR, indent, outcomeVar, respVar, errVar, call string, promoted bool) {
+	if promoted {
+		fmt.Fprintf(b, "%svar %s %s\n", indent, outcomeVar, g.typeString(stmt.ResultEnumType))
+		if stmt.HasError {
+			fmt.Fprintf(b, "%svar %s error\n", indent, errVar)
+		}
+		targets := []string{outcomeVar, respVar}
+		if stmt.HasError {
+			targets = append(targets, errVar)
+		}
+		fmt.Fprintf(b, "%s%s = %s\n", indent, strings.Join(targets, ", "), call)
+		if stmt.HasError {
+			fmt.Fprintf(b, "%sif %s != nil {\n", indent, errVar)
+			g.renderAbortLockedReturn(b, action, errVar, indent+"\t")
+			fmt.Fprintf(b, "%s}\n", indent)
+		}
+		return
+	}
 	targets := []string{outcomeVar}
 	if stmt.HasResp {
 		if respVar == "" {
@@ -1374,58 +1514,224 @@ func (g *goGenerator) renderDomainVars(b *strings.Builder, action ActionIR, stmt
 	}
 }
 
-func domainRespUsedInCases(cases []SwitchCaseIR) bool {
-	for _, c := range cases {
-		if stmtsUseDomainResp(c.Body) {
-			return true
+func planActionDomainResp(action ActionIR) (domRespPlan, error) {
+	plan := domRespPlan{
+		captures: make(map[SourcePos]*domRespCapture),
+		uses:     make(map[SourcePos]SourcePos),
+	}
+	flow := domRespFlow{}
+	for i := range action.Stages {
+		stage := &action.Stages[i]
+		var terminated bool
+		var err error
+		flow, terminated, err = planStmtsDomainResp(stage.Stmts, flow, &plan, action.Name)
+		if err != nil {
+			return domRespPlan{}, err
+		}
+		if terminated {
+			break
+		}
+		if stage.CutStmt != nil {
+			if err := planExprPtrsDomainResp(stmtExprs(stage.CutStmt), flow, &plan, action.Name); err != nil {
+				return domRespPlan{}, err
+			}
 		}
 	}
-	return false
+	return plan, nil
 }
 
-func stmtsUseDomainResp(stmts []StmtIR) bool {
-	for _, stmt := range stmts {
-		if stmt.Kind == StmtDomainEvalSwitch && stmt.HasResp {
-			for _, arg := range stmt.Args {
-				if exprUsesDomainResp(arg) {
-					return true
-				}
+type domRespFlow struct {
+	capture   SourcePos
+	hasCap    bool
+	ambiguous bool
+}
+
+func (p *domRespPlan) capture(pos SourcePos) *domRespCapture {
+	if p.captures == nil {
+		return nil
+	}
+	return p.captures[pos]
+}
+
+func (p *domRespPlan) addCapture(pos SourcePos) {
+	if _, ok := p.captures[pos]; !ok {
+		p.captures[pos] = &domRespCapture{pos: pos}
+	}
+}
+
+func (p *domRespPlan) bindUse(usePos, capturePos SourcePos, respType TypeRef) {
+	cap := p.capture(capturePos)
+	if cap == nil {
+		cap = &domRespCapture{pos: capturePos}
+		p.captures[capturePos] = cap
+	}
+	if !cap.used {
+		cap.used = true
+		cap.respType = respType
+		p.captureOrder = append(p.captureOrder, capturePos)
+	}
+	p.uses[usePos] = capturePos
+}
+
+func planStmtsDomainResp(stmts []StmtIR, flow domRespFlow, plan *domRespPlan, action string) (domRespFlow, bool, error) {
+	for i := range stmts {
+		stmt := &stmts[i]
+		var err error
+		flow, err = planStmtDomainResp(stmt, flow, plan, action)
+		if err != nil {
+			return flow, false, err
+		}
+		if stmtAlwaysReturns(*stmt) {
+			return flow, true, nil
+		}
+	}
+	return flow, false, nil
+}
+
+func planStmtDomainResp(stmt *StmtIR, flow domRespFlow, plan *domRespPlan, action string) (domRespFlow, error) {
+	switch stmt.Kind {
+	case StmtDomainEvalSwitch:
+		return planDomainEvalSwitchDomainResp(stmt, flow, plan, action)
+	case StmtIf:
+		return planIfDomainResp(stmt, flow, plan, action)
+	default:
+		if err := planExprPtrsDomainResp(stmtExprs(stmt), flow, plan, action); err != nil {
+			return flow, err
+		}
+		return flow, nil
+	}
+}
+
+func planDomainEvalSwitchDomainResp(stmt *StmtIR, flow domRespFlow, plan *domRespPlan, action string) (domRespFlow, error) {
+	if err := planExprPtrsDomainResp(stmtExprs(stmt), flow, plan, action); err != nil {
+		return flow, err
+	}
+	if !stmt.HasResp {
+		for _, c := range stmt.Cases {
+			if _, _, err := planStmtsDomainResp(c.Body, flow, plan, action); err != nil {
+				return flow, err
 			}
+		}
+		return flow, nil
+	}
+	plan.addCapture(stmt.Pos)
+	captureFlow := domRespFlow{capture: stmt.Pos, hasCap: true}
+	for _, c := range stmt.Cases {
+		if _, _, err := planStmtsDomainResp(c.Body, captureFlow, plan, action); err != nil {
+			return captureFlow, err
+		}
+	}
+	return captureFlow, nil
+}
+
+func planIfDomainResp(stmt *StmtIR, flow domRespFlow, plan *domRespPlan, action string) (domRespFlow, error) {
+	if err := planExprDomainResp(stmt.Cond, flow, plan, action); err != nil {
+		return flow, err
+	}
+	thenFlow, thenTerm, err := planStmtsDomainResp(stmt.Then, flow, plan, action)
+	if err != nil {
+		return flow, err
+	}
+	elseFlow, elseTerm := flow, false
+	if len(stmt.Else) > 0 {
+		elseFlow, elseTerm, err = planStmtsDomainResp(stmt.Else, flow, plan, action)
+		if err != nil {
+			return flow, err
+		}
+	}
+	switch {
+	case thenTerm && elseTerm:
+		return flow, nil
+	case thenTerm:
+		return elseFlow, nil
+	case elseTerm:
+		return thenFlow, nil
+	default:
+		return mergeDomRespFlows(thenFlow, elseFlow), nil
+	}
+}
+
+func mergeDomRespFlows(left, right domRespFlow) domRespFlow {
+	if left.ambiguous || right.ambiguous {
+		return domRespFlow{ambiguous: true}
+	}
+	if left.hasCap != right.hasCap {
+		return domRespFlow{ambiguous: true}
+	}
+	if left.hasCap && left.capture != right.capture {
+		return domRespFlow{ambiguous: true}
+	}
+	return left
+}
+
+func planExprPtrsDomainResp(exprs []*ExprIR, flow domRespFlow, plan *domRespPlan, action string) error {
+	for _, expr := range exprs {
+		if expr == nil {
 			continue
 		}
-		for _, expr := range stmtExprs(&stmt) {
-			if expr != nil && exprUsesDomainResp(*expr) {
-				return true
-			}
-		}
-		if stmtsUseDomainResp(stmt.Then) || stmtsUseDomainResp(stmt.Else) {
-			return true
-		}
-		for _, c := range stmt.Cases {
-			if stmtsUseDomainResp(c.Body) {
-				return true
-			}
+		if err := planExprDomainResp(*expr, flow, plan, action); err != nil {
+			return err
 		}
 	}
-	return false
+	return nil
 }
 
-func exprUsesDomainResp(expr ExprIR) bool {
+func planExprDomainResp(expr ExprIR, flow domRespFlow, plan *domRespPlan, action string) error {
 	if expr.Kind == ExprDomainResp {
-		return true
+		if flow.ambiguous {
+			return &domRespPlanError{
+				pos: expr.Pos,
+				msg: fmt.Sprintf("specgen: action %q uses DomainResp after an ambiguous conditional EvalResp capture", action),
+			}
+		}
+		if !flow.hasCap {
+			return &domRespPlanError{
+				pos: expr.Pos,
+				msg: fmt.Sprintf("specgen: action %q uses DomainResp without a dominating EvalResp capture", action),
+			}
+		}
+		plan.bindUse(expr.Pos, flow.capture, expr.TypeArg)
+		return nil
 	}
-	if expr.Left != nil && exprUsesDomainResp(*expr.Left) {
-		return true
-	}
-	if expr.Right != nil && exprUsesDomainResp(*expr.Right) {
-		return true
-	}
-	for _, arg := range expr.Args {
-		if exprUsesDomainResp(arg) {
-			return true
+	if expr.Left != nil {
+		if err := planExprDomainResp(*expr.Left, flow, plan, action); err != nil {
+			return err
 		}
 	}
-	return false
+	if expr.Right != nil {
+		if err := planExprDomainResp(*expr.Right, flow, plan, action); err != nil {
+			return err
+		}
+	}
+	for _, arg := range expr.Args {
+		if err := planExprDomainResp(arg, flow, plan, action); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isPureDomainRespReturnStage(stage StageIR) bool {
+	if stage.CutStmt != nil || len(stage.Stmts) != 1 {
+		return false
+	}
+	stmt := stage.Stmts[0]
+	return stmt.Kind == StmtReturn && stmt.Resp.Kind == ExprDomainResp
+}
+
+func (g *goGenerator) domRespVarForExpr(expr ExprIR) string {
+	if len(g.domPlan.uses) == 0 {
+		return ""
+	}
+	capturePos, ok := g.domPlan.uses[expr.Pos]
+	if !ok {
+		return ""
+	}
+	cap := g.domPlan.capture(capturePos)
+	if cap == nil {
+		return ""
+	}
+	return cap.varName
 }
 
 func (g *goGenerator) caseLabels(enumType TypeRef, c SwitchCaseIR) string {
@@ -1619,9 +1925,38 @@ func (g *goGenerator) renderScheduleCut(b *strings.Builder, action ActionIR, stm
 		return errors.New("specgen: reminder cut present without reminder support")
 	}
 	recv := g.recvName()
+	ttl := g.renderExpr(stmt.TTL, scope)
+	if action.RetrySchedule {
+		scheduleErr := g.allocName("scheduleErr")
+		fmt.Fprintf(b, "%sif %s.reminders != nil {\n", indent, recv)
+		fmt.Fprintf(b, "%s\t%s := %s.reminders.Schedule(%s, %q, %s.actorID, %q, %s)\n",
+			indent, scheduleErr, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, ttl)
+		fmt.Fprintf(b, "%s\tif %s != nil {\n", indent, scheduleErr)
+		fmt.Fprintf(b, "%s\t\t%s = %s.reminders.Schedule(context.WithoutCancel(%s), %q, %s.actorID, %q, %s)\n",
+			indent, scheduleErr, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, ttl)
+		fmt.Fprintf(b, "%s\t}\n", indent)
+		if g.feature.publisher {
+			fmt.Fprintf(b, "%s\tif %s != nil && %s.pub != nil {\n", indent, scheduleErr, recv)
+			fmt.Fprintf(b, "%s\t\t%s = func() {\n", indent, g.retryWakeName())
+			fmt.Fprintf(b, "%s\t\t\t_ = %s.pub.PublishWake(context.WithoutCancel(%s), protocol.WakeEnvelope{\n", indent, recv, g.ctxName())
+			fmt.Fprintf(b, "%s\t\t\tTargetActorType: %q,\n", indent, g.resolvedActorType())
+			fmt.Fprintf(b, "%s\t\t\tTargetActorID: %s.actorID,\n", indent, recv)
+			fmt.Fprintf(b, "%s\t\t\tTargetMethod: %q,\n", indent, action.Name)
+			fmt.Fprintf(b, "%s\t\t\tReason: %q,\n", indent, "retry")
+			fmt.Fprintf(b, "%s\t\t\tAuthzEpoch: %s.resolveAuthzEpoch(%s),\n", indent, recv, g.nextCtrlName())
+			fmt.Fprintf(b, "%s\t\t})\n", indent)
+			fmt.Fprintf(b, "%s\t\t}\n", indent)
+			fmt.Fprintf(b, "%s\t}\n", indent)
+		}
+		fmt.Fprintf(b, "%s\tif %s != nil {\n", indent, scheduleErr)
+		g.renderReturnWithError(b, action, scheduleErr, indent+"\t\t")
+		fmt.Fprintf(b, "%s\t}\n", indent)
+		fmt.Fprintf(b, "%s}\n", indent)
+		return nil
+	}
 	fmt.Fprintf(b, "%sif %s.reminders != nil {\n", indent, recv)
 	fmt.Fprintf(b, "%s\tif err := %s.reminders.Schedule(%s, %q, %s.actorID, %q, %s); err != nil {\n",
-		indent, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, g.renderExpr(stmt.TTL, scope))
+		indent, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, ttl)
 	g.renderReturnWithError(b, action, "err", indent+"\t\t")
 	fmt.Fprintf(b, "%s\t}\n%s}\n", indent, indent)
 	return nil
@@ -1666,6 +2001,9 @@ func (g *goGenerator) renderExpr(expr ExprIR, scope exprContext) string {
 	case ExprCtrlField:
 		return g.nextCtrlName() + "." + expr.Name
 	case ExprReqField:
+		if expr.Name == "" {
+			return g.reqName()
+		}
 		return g.reqName() + "." + expr.Name
 	case ExprLocalVar:
 		return expr.Name
@@ -1682,6 +2020,9 @@ func (g *goGenerator) renderExpr(expr ExprIR, scope exprContext) string {
 	case ExprCall:
 		return g.renderBuiltinCall(expr, scope)
 	case ExprDomainResp:
+		if v := g.domRespVarForExpr(expr); v != "" {
+			return v
+		}
 		if scope.domRespVar != "" {
 			return scope.domRespVar
 		}

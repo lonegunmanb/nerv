@@ -1,6 +1,7 @@
 package specgen
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,6 +17,8 @@ func ValidateIR(ir *ActorSpecIR) error {
 	}
 	var diags []Diagnostic
 	diags = append(diags, validateSyntax(ir)...)
+	diags = append(diags, validateBareRequests(ir)...)
+	diags = append(diags, validateDomainRespCaptures(ir)...)
 	diags = append(diags, validateBounds(ir)...)
 	diags = append(diags, validateEvalSwitches(ir)...)
 	diags = append(diags, validateSingleFlight(ir)...)
@@ -26,6 +29,73 @@ func ValidateIR(ir *ActorSpecIR) error {
 		return nil
 	}
 	return &ValidationError{Diagnostics: diags}
+}
+
+func validateBareRequests(ir *ActorSpecIR) []Diagnostic {
+	var diags []Diagnostic
+	for _, action := range ir.Actions {
+		for _, stage := range action.Stages {
+			diags = append(diags, validateBareRequestStmts(ir, stage.Stmts)...)
+			if stage.CutStmt != nil {
+				diags = append(diags, validateBareRequestStmts(ir, []StmtIR{*stage.CutStmt})...)
+			}
+		}
+	}
+	return diags
+}
+
+func validateDomainRespCaptures(ir *ActorSpecIR) []Diagnostic {
+	var diags []Diagnostic
+	for _, action := range ir.Actions {
+		if _, err := planActionDomainResp(action); err != nil {
+			var planErr *domRespPlanError
+			if errors.As(err, &planErr) {
+				diags = append(diags, newDiagnostic("SPEC001", normalizePos(ir, planErr.pos), "%s", planErr.msg))
+				continue
+			}
+			diags = append(diags, newDiagnostic("SPEC001", normalizePos(ir, action.Pos), "%s", err.Error()))
+		}
+	}
+	return diags
+}
+
+func validateBareRequestStmts(ir *ActorSpecIR, stmts []StmtIR) []Diagnostic {
+	var diags []Diagnostic
+	for _, stmt := range stmts {
+		if stmt.Kind == StmtDomainEvalSwitch {
+			for _, arg := range stmt.Args {
+				diags = append(diags, validateBareRequestExpr(ir, arg, true)...)
+			}
+			for _, c := range stmt.Cases {
+				diags = append(diags, validateBareRequestStmts(ir, c.Body)...)
+			}
+			continue
+		}
+		for _, expr := range stmtExpressions(stmt) {
+			diags = append(diags, validateBareRequestExpr(ir, expr, false)...)
+		}
+		diags = append(diags, validateBareRequestStmts(ir, stmt.Then)...)
+		diags = append(diags, validateBareRequestStmts(ir, stmt.Else)...)
+	}
+	return diags
+}
+
+func validateBareRequestExpr(ir *ActorSpecIR, expr ExprIR, allowBare bool) []Diagnostic {
+	if expr.Kind == ExprReqField && expr.Name == "" && !allowBare {
+		return []Diagnostic{newDiagnostic("SPEC001", normalizePos(ir, expr.Pos),
+			"bare request is only supported as a domain evaluation argument; use request fields for scalar conditions")}
+	}
+	var diags []Diagnostic
+	if expr.Left != nil {
+		diags = append(diags, validateBareRequestExpr(ir, *expr.Left, allowBare)...)
+	}
+	if expr.Right != nil {
+		diags = append(diags, validateBareRequestExpr(ir, *expr.Right, allowBare)...)
+	}
+	for _, arg := range expr.Args {
+		diags = append(diags, validateBareRequestExpr(ir, arg, allowBare)...)
+	}
+	return diags
 }
 
 func validateSyntax(ir *ActorSpecIR) []Diagnostic {

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -262,6 +263,197 @@ func TestGenGo_DeterminismAndDrift(t *testing.T) {
 		}
 	})
 	t.Run("disk drift", testGoGenDrift)
+}
+
+func TestGenGo_TimeoutContractPromotion(t *testing.T) {
+	path := newSpecFixture(t, timeoutContractFixture)
+	ir, err := specgen.LoadAndValidate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := specgen.GenerateGo(ir, specgen.GoGenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGoGenSource(t, src, "sample")
+	text := string(src)
+	arm := generatedMethod(t, text, "func (a *SampleActor) Arm(", "\nfunc (a *SampleActor) Nudge(")
+	if strings.Count(arm, "a.turnSem <- struct{}{}") != 1 || strings.Count(arm, "a.rt.Load(ctx)") != 1 {
+		t.Fatalf("pure return tail must skip extra turnSem/Load:\n%s", arm)
+	}
+	for _, want := range []string{
+		"var domResp Reply",
+		"domOutcome, domResp, domErr = a.dom.Eval(req)",
+		`a.reminders.Schedule(ctx, "sample", a.actorID, "timeout_due", 1000000000)`,
+		"return domResp, nil",
+	} {
+		if !strings.Contains(arm, want) {
+			t.Fatalf("Arm missing %q:\n%s", want, arm)
+		}
+	}
+	for _, want := range []string{
+		"func (a *SampleActor) Rearm(ctx context.Context) error",
+		`case "Rearm":`,
+		"if err := a.Rearm(ctx); err != nil",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("generated source missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func generatedMethod(t *testing.T, src, start, end string) string {
+	t.Helper()
+	from := strings.Index(src, start)
+	if from < 0 {
+		t.Fatalf("missing method start %q", start)
+	}
+	rest := src[from:]
+	to := strings.Index(rest, end)
+	if to < 0 {
+		t.Fatalf("missing method end %q", end)
+	}
+	return rest[:to]
+}
+
+func TestGenGo_IndependentDomainResponses(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	source := strings.Replace(timeoutContractFixture, "Eval(Request) (Outcome, Reply, error)",
+		"Eval(Request) (Outcome, Reply, error)\n    Inspect(Request) (Outcome, int, error)", 1)
+	source = strings.Replace(source, "s.Require(!s.ctrl.Ready)", `s.Require(!s.ctrl.Ready)
+    switch spec.EvalResp(s.dom.Inspect(req)) {
+    case Accepted, Deferred:
+        s.ctrl.Ready = false
+    }`, 1)
+	path := newSpecFixture(t, source)
+	requireFixtureCompiles(t, path)
+	ir, err := specgen.LoadAndValidate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := specgen.GenerateGo(ir, specgen.GoGenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm := generatedMethod(t, string(src), "func (a *SampleActor) Arm(", "\nfunc (a *SampleActor) Nudge(")
+	if !strings.Contains(arm, "var domResp Reply") {
+		t.Fatalf("promoted reply variable missing:\n%s", arm)
+	}
+	var inspectLine, evalLine string
+	for _, line := range strings.Split(arm, "\n") {
+		if strings.Contains(line, "a.dom.Inspect(req)") {
+			inspectLine = line
+		}
+		if strings.Contains(line, "a.dom.Eval(req)") {
+			evalLine = line
+		}
+	}
+	if inspectLine == "" || !strings.Contains(inspectLine, ", _, ") {
+		t.Fatalf("unused int response must bind to the blank identifier, got %q:\n%s", inspectLine, arm)
+	}
+	if evalLine == "" || !strings.Contains(evalLine, "domResp") {
+		t.Fatalf("tail reply capture must bind domResp, got %q:\n%s", evalLine, arm)
+	}
+	writeFixture(t, filepath.Join(filepath.Dir(path), "actor.gen.go"), string(src))
+	requireFixtureCompiles(t, path)
+}
+
+func TestGenGo_RejectsUnboundOrAmbiguousDomainResp(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Run("unbound tail response", func(t *testing.T) {
+		source := strings.Replace(timeoutContractFixture,
+			"return spec.DomainResp[Reply](), nil\n}\n\n//nerv:rpc\nfunc (s *Sample) Nudge()",
+			"return spec.DomainResp[Reply](), nil\n}\n\n//nerv:rpc\nfunc (s *Sample) Orphan() (Reply, error) {\n    return spec.DomainResp[Reply](), nil\n}\n\n//nerv:rpc\nfunc (s *Sample) Nudge()", 1)
+		path := newSpecFixture(t, source)
+		_, err := specgen.LoadAndValidate(path)
+		diags := assertDiagnostics(t, err, path, "SPEC001")
+		if len(diags) != 1 || !strings.Contains(diags[0].Message, "enclosing actorspec.EvalResp capture") {
+			t.Fatalf("unbound DomainResp diagnostics = %+v", diags)
+		}
+	})
+	t.Run("ambiguous conditional capture", func(t *testing.T) {
+		source := strings.Replace(timeoutContractFixture, `    switch spec.EvalResp(s.dom.Eval(req)) {
+    case Accepted:
+        s.ctrl.Ready = true
+    case Deferred:
+        return spec.DomainResp[Reply](), nil
+    }
+    s.ScheduleReminder(dueReminder, repeatTTL)`, `    switch spec.EvalResp(s.dom.Eval(req)) {
+    case Accepted:
+        s.ctrl.Ready = true
+    case Deferred:
+        return spec.DomainResp[Reply](), nil
+    }
+    if req.Enabled {
+        switch spec.EvalResp(s.dom.Eval(req)) {
+        case Accepted:
+            s.ctrl.Ready = false
+        case Deferred:
+            s.ctrl.Ready = true
+        }
+    }
+    s.ScheduleReminder(dueReminder, repeatTTL)`, 1)
+		path := newSpecFixture(t, source)
+		requireFixtureCompiles(t, path)
+		_, err := specgen.LoadAndValidate(path)
+		diags := assertDiagnostics(t, err, path, "SPEC001")
+		if len(diags) != 1 || !strings.Contains(diags[0].Message, "ambiguous conditional EvalResp capture") {
+			t.Fatalf("ambiguous DomainResp diagnostics = %+v", diags)
+		}
+	})
+}
+
+func TestGenGo_BranchLocalDomainRespCaptures(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	source := strings.Replace(timeoutContractFixture, "    s.Require(!s.ctrl.Ready)", `    s.Require(!s.ctrl.Ready)
+    if req.Enabled {
+        switch spec.EvalResp(s.dom.Eval(req)) {
+        case Accepted, Deferred:
+            s.ctrl.Ready = true
+        }
+        return spec.DomainResp[Reply](), nil
+    }`, 1)
+	path := newSpecFixture(t, source)
+	requireFixtureCompiles(t, path)
+	ir, err := specgen.LoadAndValidate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := specgen.GenerateGo(ir, specgen.GoGenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm := generatedMethod(t, string(src), "func (a *SampleActor) Arm(", "\nfunc (a *SampleActor) Nudge(")
+	var evalVars, returnVars []string
+	for _, line := range strings.Split(arm, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "a.dom.Eval(req)") {
+			lhs, _, ok := strings.Cut(trimmed, "=")
+			if !ok {
+				t.Fatalf("malformed domain call line %q", trimmed)
+			}
+			parts := strings.Split(lhs, ",")
+			if len(parts) < 2 {
+				t.Fatalf("domain call line %q has no response binding", trimmed)
+			}
+			evalVars = append(evalVars, strings.TrimSpace(parts[1]))
+		}
+		if strings.HasPrefix(trimmed, "return domResp") {
+			returnVars = append(returnVars, strings.TrimSuffix(strings.Fields(trimmed)[1], ","))
+		}
+	}
+	if len(evalVars) != 2 {
+		t.Fatalf("expected two EvalResp captures, got %v:\n%s", evalVars, arm)
+	}
+	if evalVars[0] == evalVars[1] {
+		t.Fatalf("branch-local and fallthrough captures share variable %q:\n%s", evalVars[0], arm)
+	}
+	wantReturns := []string{evalVars[0], evalVars[1], evalVars[1]}
+	if !slices.Equal(returnVars, wantReturns) {
+		t.Fatalf("domain returns = %v, want %v:\n%s", returnVars, wantReturns, arm)
+	}
+	writeFixture(t, filepath.Join(filepath.Dir(path), "actor.gen.go"), string(src))
+	requireFixtureCompiles(t, path)
 }
 
 func TestGenGo_ImportCollectionAndAliasing(t *testing.T) {

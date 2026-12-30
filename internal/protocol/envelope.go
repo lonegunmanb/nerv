@@ -14,9 +14,10 @@ var (
 type HandoffBoundary string
 
 const (
-	BoundaryGateToReflex    HandoffBoundary = "gate_to_reflex"
-	BoundaryTimeoutToReflex HandoffBoundary = "timeout_to_reflex"
-	BoundaryActorToSelf     HandoffBoundary = "actor_to_self"
+	BoundaryGateToReflex       HandoffBoundary = "gate_to_reflex"
+	BoundaryTimeoutToReflex    HandoffBoundary = "timeout_to_reflex"
+	BoundaryReflexToDownstream HandoffBoundary = "reflex_to_downstream"
+	BoundaryActorToSelf        HandoffBoundary = "actor_to_self"
 )
 
 type OutboxEnvelope struct {
@@ -59,7 +60,7 @@ func (o OutboxEnvelope) Validate() error {
 
 func isValidHandoffBoundary(boundary HandoffBoundary) bool {
 	switch boundary {
-	case BoundaryGateToReflex, BoundaryTimeoutToReflex, BoundaryActorToSelf:
+	case BoundaryGateToReflex, BoundaryTimeoutToReflex, BoundaryReflexToDownstream, BoundaryActorToSelf:
 		return true
 	default:
 		return false
