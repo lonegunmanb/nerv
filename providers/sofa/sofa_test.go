@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -45,31 +46,41 @@ func TestSofaProvider_Adversarial(t *testing.T) {
 	// Probe 5: register production schemas and compile the §5.2 and §5.6 rule shapes.
 	t.Parallel()
 	t.Run("create_and_replay", testCreateAndReplay)
+	t.Run("create_plan_field_replay", testCreatePlanFieldReplay)
 	t.Run("create_statuses", testCreateStatuses)
 	t.Run("poll_transitions", testPollTransitions)
 	t.Run("poll_deleted", testPollDeleted)
 	t.Run("poll_retry", testPollRetry)
+	t.Run("rate_limit_truncated_body", testRateLimitTruncatedBody)
+	t.Run("list_envelope", testListEnvelope)
+	t.Run("list_opaque_run_ids", testListOpaqueRunIDs)
 	t.Run("run_id_validation", testRunIDValidation)
 	t.Run("client_constructor", testClientConstructor)
 	t.Run("response_body_limit", testResponseBodyLimit)
 	t.Run("client_create_and_list", testClientCreateAndList)
+	t.Run("native_run_metadata", testNativeRunMetadataDefaults)
 	t.Run("token_redaction", testTokenRedaction)
+	t.Run("transport_error_redaction", testTransportErrorRedaction)
 	t.Run("reconcile_priority", testReconcilePriority)
 	t.Run("reconcile_in_flight", testReconcileInFlight)
 	t.Run("reconcile_cold_statuses", testReconcileColdStatuses)
 	t.Run("fail_closed", testFailClosed)
+	t.Run("execute_error_receipts", testExecuteErrorReceipts)
+	t.Run("upload_bounds", testUploadBoundsAndCancellation)
 	t.Run("cursor_fifo", testCursorFIFO)
+	t.Run("fifo_in_batch_replay", testFIFOInBatchReplay)
 	t.Run("cursor_normalization", testCursorNormalization)
 	t.Run("nil_clock_fallback", testNilClockFallback)
 	t.Run("compile_provider_rules", testCompileProviderRules)
 }
 
 type exchange struct {
-	method, path string
-	status       int
-	body         string
-	retryAfter   string
-	check        func(*http.Request)
+	method, path  string
+	status        int
+	body          string
+	retryAfter    string
+	contentLength int
+	check         func(*http.Request)
 }
 
 type script struct {
@@ -101,12 +112,24 @@ func newScript(t *testing.T, steps ...exchange) *script {
 		if r.Header.Get("X-Sofa-Test-Client") != "injected" {
 			t.Error("provider bypassed the injected HTTP client")
 		}
+		if r.Method == http.MethodPost && r.URL.Path == runsPath {
+			file, _, err := r.FormFile("plan")
+			if err != nil {
+				t.Errorf("create request missing multipart plan field: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = file.Close()
+		}
 		if step.check != nil {
 			step.check(r)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if step.retryAfter != "" {
 			w.Header().Set("Retry-After", step.retryAfter)
+		}
+		if step.contentLength > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(step.contentLength))
 		}
 		w.WriteHeader(step.status)
 		_, _ = io.WriteString(w, step.body)
@@ -239,13 +262,17 @@ func runBody(id, status, updated string) string {
 	return fmt.Sprintf(`{"run_id":%q,"status":%q,"updated_at":%q,"plan_file":"plans/slice.sofaplan","pr_number":17}`, id, status, updated)
 }
 
+func nativeRunBody(id, status, updated string) string {
+	return fmt.Sprintf(`{"run_id":%q,"namespace":"default","status":%q,"plan_blob_key":"runs/%s/plan/plan.sofaplan","plan_sha256":"abc123","created_at":"2026-07-20T08:00:00.123Z","updated_at":%q}`, id, status, id, updated)
+}
+
 func getRun(id string, status int) exchange {
 	return exchange{method: http.MethodGet, path: runsPath + "/" + id, status: status,
 		body: runBody(id, "RUNNING", updatedAt)}
 }
 
 func listRuns(body string) exchange {
-	return exchange{method: http.MethodGet, path: runsPath, status: http.StatusOK, body: "[" + body + "]"}
+	return exchange{method: http.MethodGet, path: runsPath, status: http.StatusOK, body: `{"runs":[` + body + `]}`}
 }
 
 func createRun(t *testing.T, code int, id, plan string, envs map[string]string) exchange {
@@ -270,40 +297,51 @@ func checkCreateRequest(t *testing.T, r *http.Request, id, plan string, envs map
 		return
 	}
 	got.RunID = r.FormValue("run_id")
-	if err := json.Unmarshal([]byte(r.FormValue("envs")), &got.Envs); err != nil {
+	rawEnvs := r.FormValue("envs")
+	if envs == nil && strings.TrimSpace(rawEnvs) != "{}" {
+		t.Errorf("create envs = %q, want {} when omitted", rawEnvs)
+	}
+	if err := json.Unmarshal([]byte(rawEnvs), &got.Envs); err != nil {
 		t.Errorf("decode multipart envs: %v", err)
 	}
 	got.PlanFile = checkPlanUpload(t, r, plan)
-	if got.RunID != id || got.PlanFile != plan || got.Envs == nil || !maps.Equal(got.Envs, envs) {
-		t.Errorf("create fields = %+v, want run_id %q, plan_file %q, and envs object %v", got, id, plan, envs)
+	wantEnvs := envs
+	if wantEnvs == nil {
+		wantEnvs = map[string]string{}
+	}
+	if got.RunID != id || got.PlanFile != plan || got.Envs == nil || !maps.Equal(got.Envs, wantEnvs) {
+		t.Errorf("create fields = %+v, want run_id %q, plan_file %q, and envs object %v", got, id, plan, wantEnvs)
 	}
 }
 
 func checkPlanUpload(t *testing.T, r *http.Request, plan string) string {
 	t.Helper()
 	if r.MultipartForm == nil {
-		t.Error("invalid multipart plan upload")
+		t.Error("missing parsed multipart form")
 		return ""
 	}
-	for _, parts := range r.MultipartForm.File {
-		for _, part := range parts {
-			if part.Filename != filepath.Base(plan) {
-				continue
-			}
-			f, err := part.Open()
-			if err != nil {
-				t.Errorf("open uploaded plan: %v", err)
-				return ""
-			}
-			data, err := io.ReadAll(f)
-			_ = f.Close()
-			if err == nil && string(data) == planBytes {
-				return plan
-			}
-			t.Error("uploaded plan bytes differ from the fixture")
-		}
+	if parts := r.MultipartForm.File["plan_file"]; len(parts) != 0 {
+		t.Error("create uploaded the archive under legacy plan_file field")
 	}
-	return ""
+	file, header, err := r.FormFile("plan")
+	if err != nil {
+		t.Errorf("read multipart plan field: %v", err)
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	if header.Filename != filepath.Base(plan) {
+		t.Errorf("uploaded plan filename = %q, want %q", header.Filename, filepath.Base(plan))
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		t.Errorf("read uploaded plan: %v", err)
+		return ""
+	}
+	if string(data) != planBytes {
+		t.Error("uploaded plan bytes differ from the fixture")
+		return ""
+	}
+	return plan
 }
 
 func requireReceipt(t *testing.T, got spi.ActionReceipt, err error, status spi.ActionStatus, ref string) {
@@ -328,8 +366,7 @@ func testCreateAndReplay(t *testing.T) {
 	req := actionRequest(t, plan, "", envs)
 	first, err := h.Execute(t.Context(), req)
 	_ = []any{first, err}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: POST carries envs and a deterministic ID; a conflict must be independently verified.
+	// POST carries envs and a deterministic ID; a conflict must be independently verified.
 	requireReceipt(t, first, err, spi.ActionStatusSucceeded, remoteHead+derivedID)
 	s.requireCalls(t, 1)
 	replay, err := h.Execute(t.Context(), req)
@@ -337,6 +374,22 @@ func testCreateAndReplay(t *testing.T) {
 	s.requireCalls(t, 3)
 	denied, err := h.Execute(t.Context(), req)
 	requireReceipt(t, denied, err, spi.ActionStatusUnknown, "")
+	s.requireDone(t)
+}
+
+func testCreatePlanFieldReplay(t *testing.T) {
+	t.Parallel()
+	plan := fixturePlan(t)
+	s := newScript(t,
+		createRun(t, http.StatusCreated, derivedID, plan, nil),
+		createRun(t, http.StatusConflict, derivedID, plan, nil),
+		getRun(derivedID, http.StatusOK))
+	h := s.action(t, "")
+	req := actionRequest(t, plan, "", nil)
+	first, err := h.Execute(t.Context(), req)
+	requireReceipt(t, first, err, spi.ActionStatusSucceeded, remoteHead+derivedID)
+	replay, err := h.Execute(t.Context(), req)
+	requireReceipt(t, replay, err, spi.ActionStatusSucceeded, remoteHead+derivedID)
 	s.requireDone(t)
 }
 
@@ -367,8 +420,7 @@ func testCreateStatuses(t *testing.T) {
 			s := newScript(t, steps...)
 			got, err := s.action(t, id).Execute(t.Context(), actionRequest(t, plan, "", nil))
 			_ = []any{got, err}
-			t.Skip("pending implementation in next worker")
-			// PENDING_IMPL: nil envs are an object, and status depends on which request failed.
+			// Nil envs are an object, and status depends on which request failed.
 			s.requireDone(t)
 			if tc.status == "" {
 				if err == nil || got.Status == spi.ActionStatusSucceeded {
@@ -440,8 +492,7 @@ func testPollTransitions(t *testing.T) {
 	poll := s.poller(t, id)
 	initial, err := poll(t.Context(), "")
 	_ = []any{initial, err}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: both components of the signature independently determine transitions across restarts.
+	// Both components of the signature independently determine transitions across restarts.
 	checkPollEvents(t, initial, err, id)
 	cursor := pollCursor(t, initial, err)
 	restarted := s.poller(t, id)
@@ -482,8 +533,7 @@ func testPollDeleted(t *testing.T) {
 	s := newScript(t, missing, missing, live, missing, missing)
 	initial, err := s.poller(t, id)(t.Context(), "")
 	_ = []any{initial, err}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: first-ever 404 is one tombstone; a live state resets deletion deduplication.
+	// First-ever 404 is one tombstone; a live state resets deletion deduplication.
 	cursor := assertDeleted(t, initial, err, id)
 	poll := s.poller(t, id)
 	duplicate, err := poll(t.Context(), cursor)
@@ -537,8 +587,7 @@ func testPollRetry(t *testing.T) {
 			cursor := string(encode(t, wireCursor{Seen: map[string]string{id: "RUNNING|" + updatedAt}, Order: []string{id}}))
 			got, err := s.poller(t, id)(t.Context(), cursor)
 			_ = []any{got, err}
-			t.Skip("pending implementation in next worker")
-			// PENDING_IMPL: a fault returns an error and retry metadata without events or cursor advancement.
+			// A fault returns an error and retry metadata without events or cursor advancement.
 			if err == nil || got.NextCursor != "" || len(got.Events) != 0 {
 				t.Fatalf("poll fault = %+v, %v; want no progress", got, err)
 			}
@@ -562,6 +611,82 @@ func testPollRetry(t *testing.T) {
 	}
 }
 
+func testRateLimitTruncatedBody(t *testing.T) {
+	t.Parallel()
+	const id = "rate-limited"
+	step := getRun(id, http.StatusTooManyRequests)
+	step.retryAfter = "120"
+	step.body = `{"error":"slow down"}`
+	step.contentLength = len(step.body) + 64
+	s := newScript(t, step)
+	cursor := string(encode(t, wireCursor{Seen: map[string]string{id: "RUNNING|" + updatedAt}, Order: []string{id}}))
+	got, err := s.poller(t, id)(t.Context(), cursor)
+	if len(got.Events) != 0 || got.NextCursor != "" {
+		t.Fatalf("429 poll progressed: %+v", got)
+	}
+	if got.RetryAfter != 120*time.Second {
+		t.Fatalf("RetryAfter = %s, want 120s", got.RetryAfter)
+	}
+	var rl *sofa.RateLimitError
+	if !errors.As(err, &rl) || rl.StatusCode != http.StatusTooManyRequests || rl.RetryAfter != got.RetryAfter {
+		t.Fatalf("want typed 429 with RetryAfter %s, got %v", got.RetryAfter, err)
+	}
+	s.requireDone(t)
+}
+
+func testListEnvelope(t *testing.T) {
+	t.Parallel()
+	t.Run("empty", func(t *testing.T) {
+		t.Parallel()
+		s := newScript(t, exchange{method: http.MethodGet, path: runsPath, status: http.StatusOK, body: `{"runs":[]}`})
+		got, err := s.poller(t, "")(t.Context(), "")
+		checkPollEvents(t, got, err)
+		state := decodeCursor(t, pollCursor(t, got, err))
+		if len(state.Seen) != 0 || len(state.Order) != 0 {
+			t.Fatalf("empty list cursor = %+v, want no entries", state)
+		}
+		s.requireDone(t)
+	})
+	t.Run("sorted_and_replayed", func(t *testing.T) {
+		t.Parallel()
+		body := runBody("z", "RUNNING", updatedAt) + "," + runBody("a", "RUNNING", updatedAt)
+		s := newScript(t, listRuns(body), listRuns(body))
+		first, err := s.poller(t, "")(t.Context(), "")
+		checkPollEvents(t, first, err, "a", "z")
+		cursor := pollCursor(t, first, err)
+		second, err := s.poller(t, "")(t.Context(), cursor)
+		checkPollEvents(t, second, err)
+		state := decodeCursor(t, second.NextCursor)
+		if state.Seen["a"] == "" || state.Seen["z"] == "" {
+			t.Fatalf("replayed cursor lost entries: %+v", state)
+		}
+		s.requireDone(t)
+	})
+}
+
+func testListOpaqueRunIDs(t *testing.T) {
+	t.Parallel()
+	body := nativeRunBody("run-1", "RUNNING", updatedAt) + "," + nativeRunBody("_legacy", "RUNNING", updatedAt)
+	s := newScript(t, listRuns(body))
+	got, err := s.poller(t, "")(t.Context(), "")
+	checkPollEvents(t, got, err, "_legacy", "run-1")
+	for _, event := range got.Events {
+		payload := eventPayload(t, event)
+		if payload.PlanFile != "" || payload.PRNumber != 0 {
+			t.Errorf("native list metadata = %+v, want empty plan_file and zero pr_number", payload)
+		}
+	}
+	s.requireDone(t)
+	t.Run("get_rejects_legacy_before_http", func(t *testing.T) {
+		t.Parallel()
+		s := newScript(t)
+		if _, err := s.client(t, "", nil).GetRun(t.Context(), "_legacy"); err == nil {
+			t.Fatal("GetRun accepted a server-only list ID")
+		}
+		s.requireDone(t)
+	})
+}
+
 func testRunIDValidation(t *testing.T) {
 	t.Parallel()
 	for _, id := range []string{"../admin", "a/b", "", "a..b", "_leading", "a%2Fb", "a?b", "é", strings.Repeat("a", 129)} {
@@ -571,8 +696,7 @@ func testRunIDValidation(t *testing.T) {
 			validation := sofa.ValidateRunID(id)
 			_, err := s.client(t, "", nil).GetRun(t.Context(), id)
 			_ = []any{validation, err}
-			t.Skip("pending implementation in next worker")
-			// PENDING_IMPL: invalid IDs are rejected in the validator and at the HTTP entry point.
+			// Invalid IDs are rejected in the validator and at the HTTP entry point.
 			if validation == nil || err == nil {
 				t.Errorf("invalid run ID %q accepted: validation=%v GET=%v", id, validation, err)
 			}
@@ -585,8 +709,7 @@ func testRunIDValidation(t *testing.T) {
 		s := newScript(t, getRun(last, 200))
 		got, err := s.client(t, "", nil).GetRun(t.Context(), last)
 		_ = []any{got, err}
-		t.Skip("pending implementation in next worker")
-		// PENDING_IMPL: valid IDs reach the server; operation IDs use the specified stable derivation.
+		// Valid IDs reach the server; operation IDs use the specified stable derivation.
 		if err != nil || got.RunID != last || sofa.ValidateRunID(last) != nil {
 			t.Fatalf("valid length-128 ID rejected: run=%+v err=%v", got, err)
 		}
@@ -602,7 +725,6 @@ func testClientConstructor(t *testing.T) {
 	t.Run("reject_unsupported_scheme", func(t *testing.T) {
 		_, err := sofa.NewClient(sofa.ClientConfig{BaseURL: "ftp://localhost/"})
 		_ = err
-		t.Skip("pending implementation in next worker")
 		if err == nil {
 			t.Fatal("ftp base URL was accepted")
 		}
@@ -624,7 +746,6 @@ func testClientConstructor(t *testing.T) {
 				_, err = c.GetRun(t.Context(), "probe")
 			}
 			_ = err
-			t.Skip("pending implementation in next worker")
 			if err != nil {
 				t.Fatalf("accepted %s base URL failed: %v", parsed.Scheme, err)
 			}
@@ -642,7 +763,6 @@ func testClientConstructor(t *testing.T) {
 			_, err = c.GetRun(t.Context(), "probe")
 		}
 		_ = err
-		t.Skip("pending implementation in next worker")
 		if err != nil {
 			t.Fatalf("empty base URL did not use default: %v", err)
 		}
@@ -682,9 +802,28 @@ func testClientCreateAndList(t *testing.T) {
 	created, createErr := c.CreateRun(t.Context(), sofa.CreateRunRequest{RunID: derivedID, PlanFile: plan})
 	listed, listErr := c.ListRuns(t.Context())
 	_ = []any{created, createErr, listed, listErr}
-	t.Skip("pending implementation in next worker")
 	if createErr != nil || created.RunID != derivedID || listErr != nil || len(listed) != 1 || listed[0].RunID != derivedID {
 		t.Fatalf("client create/list = %+v, %v / %+v, %v", created, createErr, listed, listErr)
+	}
+	s.requireDone(t)
+}
+
+func testNativeRunMetadataDefaults(t *testing.T) {
+	t.Parallel()
+	const id = "native-run"
+	s := newScript(t, exchange{method: http.MethodGet, path: runsPath + "/" + id,
+		status: http.StatusOK, body: nativeRunBody(id, "RUNNING", updatedAt)})
+	info, err := s.client(t, "", nil).GetRun(t.Context(), id)
+	if err != nil {
+		t.Fatalf("native GetRun failed: %v", err)
+	}
+	wantUpdated, parseErr := time.Parse(time.RFC3339Nano, updatedAt)
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	if info.RunID != id || info.Status != "RUNNING" || !info.UpdatedAt.Equal(wantUpdated) ||
+		info.PlanFile != "" || info.PRNumber != 0 {
+		t.Fatalf("native RunInfo = %+v, want empty plan_file and zero pr_number", info)
 	}
 	s.requireDone(t)
 }
@@ -701,8 +840,7 @@ func testResponseBodyLimit(t *testing.T) {
 	c := s.client(t, "", nil)
 	good, err := c.GetRun(t.Context(), id)
 	_ = []any{good, err}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: a valid response is accepted at the exact byte limit and rejected one byte over.
+	// A valid response is accepted at the exact byte limit and rejected one byte over.
 	if err != nil || good.RunID != id {
 		t.Fatalf("response at 4 MiB failed: run=%+v err=%v", good, err)
 	}
@@ -732,8 +870,7 @@ func testTokenRedaction(t *testing.T) {
 			s := newScript(t, step)
 			_, err := s.client(t, "secret.sofa-token.ref", resolver).GetRun(t.Context(), "private-run")
 			_ = err
-			t.Skip("pending implementation in next worker")
-			// PENDING_IMPL: upstream errors may echo the credential, but local errors must redact it.
+			// Upstream errors may echo the credential, but local errors must redact it.
 			requireRedactedError(t, err, token)
 			s.requireDone(t)
 		})
@@ -745,9 +882,80 @@ func requireRedactedError(t *testing.T, err error, secret string) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	if strings.Contains(fmt.Sprintf("%s %v %+v %#v", err, err, err, err), secret) {
+	requireRedactedText(t, fmt.Sprintf("%s %v %+v %#v", err, err, err, err), secret)
+}
+
+func requireRedactedText(t *testing.T, text, secret string) {
+	t.Helper()
+	if strings.Contains(text, secret) {
 		t.Fatal("error exposed the raw credential")
 	}
+}
+
+type errorReader struct{ err error }
+
+func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
+
+func testTransportErrorRedaction(t *testing.T) {
+	t.Parallel()
+	const token = "fixture-token-transport-91c2"
+	resolver, err := plugin.NewStaticSecretResolver(map[string]string{"sofa-token": token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostic := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		auth := r.Header.Get("Authorization")
+		return nil, fmt.Errorf("diagnostic transport failure with header %s", auth)
+	})
+	t.Run("get_run", func(t *testing.T) {
+		t.Parallel()
+		c, clientErr := sofa.NewClient(sofa.ClientConfig{
+			BaseURL: "http://sofa.invalid", TokenRef: "secret.sofa-token.ref", Secrets: resolver,
+			HTTPClient: &http.Client{Transport: diagnostic},
+		})
+		if clientErr != nil {
+			t.Fatal(clientErr)
+		}
+		_, getErr := c.GetRun(t.Context(), "run-1")
+		requireRedactedError(t, getErr, token)
+	})
+	t.Run("execute", func(t *testing.T) {
+		t.Parallel()
+		plan := fixturePlan(t)
+		cfg := encode(t, map[string]string{"base_url": "http://sofa.invalid", "token_ref": "secret.sofa-token.ref"})
+		deps := plugin.ProviderDeps{HTTPClient: &http.Client{Transport: diagnostic}, Now: fixtureNow, Secrets: resolver}
+		h, handlerErr := sofa.NewProvider().NewActionHandler(actionType, cfg, deps)
+		if handlerErr != nil {
+			t.Fatal(handlerErr)
+		}
+		receipt, execErr := h.Execute(t.Context(), actionRequest(t, plan, "", nil))
+		requireRedactedError(t, execErr, token)
+		if receipt.ErrorMessage == "" {
+			t.Error("execute receipt omitted the error message")
+		}
+		requireRedactedText(t, receipt.ErrorMessage, token)
+		requireErrorReceiptIdentity(t, receipt)
+	})
+	t.Run("body_reader", func(t *testing.T) {
+		t.Parallel()
+		bodyTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(errorReader{err: fmt.Errorf("body diagnostic with %s", r.Header.Get("Authorization"))}),
+				Request:    r,
+			}, nil
+		})
+		c, clientErr := sofa.NewClient(sofa.ClientConfig{
+			BaseURL: "http://sofa.invalid", TokenRef: "secret.sofa-token.ref", Secrets: resolver,
+			HTTPClient: &http.Client{Transport: bodyTransport},
+		})
+		if clientErr != nil {
+			t.Fatal(clientErr)
+		}
+		_, getErr := c.GetRun(t.Context(), "run-1")
+		requireRedactedError(t, getErr, token)
+	})
 }
 
 func testReconcilePriority(t *testing.T) {
@@ -759,8 +967,7 @@ func testReconcilePriority(t *testing.T) {
 	h := s.action(t, static)
 	lost, err := h.Execute(t.Context(), actionRequest(t, plan, dynamic, nil))
 	_ = []any{lost, err}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: after OutcomeLost, remoteRef outranks the in-process ID, which outranks static and derived IDs.
+	// After OutcomeLost, remoteRef outranks the in-process ID, which outranks static and derived IDs.
 	if err == nil || lost.Status == spi.ActionStatusSucceeded {
 		t.Fatalf("502 yielded a settled action: %+v with error %v", lost, err)
 	}
@@ -815,7 +1022,6 @@ func testReconcileInFlight(t *testing.T) {
 		if earlyErr == nil {
 			t.Fatal("Execute returned without error before the POST entered the server")
 		}
-		t.Skip("pending implementation in next worker")
 	case <-time.After(2 * time.Second):
 		t.Fatal("POST did not enter handler")
 	}
@@ -867,8 +1073,7 @@ func testReconcileColdStatuses(t *testing.T) {
 				s := newScript(t, getRun(source.runID, tc.code))
 				got, err := s.action(t, source.cfgID).Reconcile(t.Context(), opID, source.ref)
 				_ = []any{got, err}
-				t.Skip("pending implementation in next worker")
-				// PENDING_IMPL: a fresh handler uses exactly one read at the selected ID and maps the status.
+				// A fresh handler uses exactly one read at the selected ID and maps the status.
 				s.requireDone(t)
 				if tc.status == "" {
 					if err == nil || got.Status == spi.ActionStatusSucceeded {
@@ -893,10 +1098,9 @@ func testFailClosed(t *testing.T) {
 		s := newScript(t)
 		req := actionRequest(t, "slice.sofaplan", "", nil)
 		req.Execution = spi.ExecutionComplexOffload
-		_, err := s.action(t, "").Execute(t.Context(), req)
-		_ = err
-		t.Skip("pending implementation in next worker")
-		// PENDING_IMPL: complex work fails closed before any HTTP I/O.
+		got, err := s.action(t, "").Execute(t.Context(), req)
+		requireErrorReceiptIdentity(t, got)
+		// Complex work fails closed before any HTTP I/O.
 		if !errors.Is(err, spi.ErrNibRequired) {
 			t.Errorf("complex execution error = %v, want ErrNibRequired", err)
 		}
@@ -910,10 +1114,9 @@ func testFailClosed(t *testing.T) {
 				s := newScript(t)
 				req := actionRequest(t, "slice.sofaplan", "", nil)
 				req.PayloadJSON = []byte(payload)
-				_, err := s.action(t, "static-fallback").Execute(t.Context(), req)
-				_ = err
-				t.Skip("pending implementation in next worker")
-				// PENDING_IMPL: invalid payload is rejected before posting or falling back to the configured ID.
+				got, err := s.action(t, "static-fallback").Execute(t.Context(), req)
+				requireErrorReceiptIdentity(t, got)
+				// Invalid payload is rejected before posting or falling back to the configured ID.
 				if err == nil {
 					t.Error("invalid action payload was accepted")
 				}
@@ -929,8 +1132,7 @@ func testFailClosed(t *testing.T) {
 		_, actionErr := p.NewActionHandler(actionType, cfg, deps)
 		_, pollErr := p.NewPoller(collectorSpec(cfg), deps)
 		_ = []any{actionErr, pollErr}
-		t.Skip("pending implementation in next worker")
-		// PENDING_IMPL: both provider constructors validate a specified run ID.
+		// Both provider constructors validate a specified run ID.
 		if actionErr == nil || pollErr == nil {
 			t.Errorf("invalid run_id constructor errors: action=%v, poller=%v", actionErr, pollErr)
 		}
@@ -941,10 +1143,70 @@ func testFailClosed(t *testing.T) {
 		s := newScript(t)
 		got, err := s.poller(t, "run-207")(t.Context(), `{"seen":`)
 		_ = []any{got, err}
-		t.Skip("pending implementation in next worker")
-		// PENDING_IMPL: malformed JSON must never be accepted as an empty cursor.
+		// Malformed JSON must never be accepted as an empty cursor.
 		if err == nil || len(got.Events) != 0 || got.NextCursor != "" {
 			t.Errorf("bad cursor yielded %+v, %v", got, err)
+		}
+		s.requireDone(t)
+	})
+}
+
+func requireErrorReceiptIdentity(t *testing.T, got spi.ActionReceipt) {
+	t.Helper()
+	if got.OperationID != opID || !got.ObservedAt.Equal(fixtureNow()) || got.ObservedAt.Location() != time.UTC {
+		t.Errorf("error receipt identity = %+v, want operation %q observed_at %s UTC", got, opID, fixtureNow().UTC())
+	}
+}
+
+func testExecuteErrorReceipts(t *testing.T) {
+	t.Parallel()
+	s := newScript(t)
+	got, err := s.action(t, "").Execute(t.Context(), actionRequest(t, "", "", nil))
+	if err == nil {
+		t.Fatal("blank plan_file was accepted")
+	}
+	requireErrorReceiptIdentity(t, got)
+	if got.Status == "" || got.Status == spi.ActionStatusSucceeded {
+		t.Errorf("blank plan_file receipt status = %q, want a non-succeeded status", got.Status)
+	}
+	s.requireDone(t)
+}
+
+func testUploadBoundsAndCancellation(t *testing.T) {
+	t.Parallel()
+	t.Run("canceled_before_file_access", func(t *testing.T) {
+		t.Parallel()
+		s := newScript(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := s.client(t, "", nil).CreateRun(ctx, sofa.CreateRunRequest{
+			RunID: "run-canceled", PlanFile: filepath.Join(t.TempDir(), "missing.sofaplan"),
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CreateRun error = %v, want context.Canceled", err)
+		}
+		s.requireDone(t)
+	})
+	t.Run("oversized_sparse_file_rejected", func(t *testing.T) {
+		t.Parallel()
+		s := newScript(t)
+		path := filepath.Join(t.TempDir(), "oversized.sofaplan")
+		file, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(sofa.MaxPlanUploadBytes + 1); err != nil {
+			_ = file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.client(t, "", nil).CreateRun(t.Context(), sofa.CreateRunRequest{
+			RunID: "run-oversized", PlanFile: path,
+		})
+		if err == nil {
+			t.Fatal("oversized sparse plan was accepted")
 		}
 		s.requireDone(t)
 	})
@@ -975,8 +1237,7 @@ func testBadTokenConfig(t *testing.T) {
 			_, actionErr := p.NewActionHandler(actionType, cfg, deps)
 			_, pollErr := p.NewPoller(collectorSpec(cfg), deps)
 			_ = []any{clientErr, actionErr, pollErr}
-			t.Skip("pending implementation in next worker")
-			// PENDING_IMPL: reject token config at construction without HTTP I/O or disclosure.
+			// Reject token config at construction without HTTP I/O or disclosure.
 			for _, err := range []error{clientErr, actionErr, pollErr} {
 				requireRedactedError(t, err, token)
 			}
@@ -1027,8 +1288,7 @@ func testCursorFIFO(t *testing.T) {
 	cursor := string(encode(t, initial))
 	changed, err := s.poller(t, "")(t.Context(), cursor)
 	_ = []any{changed, err}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: changing a signature cannot consume a new slot or move the FIFO head.
+	// Changing a signature cannot consume a new slot or move the FIFO head.
 	checkPollEvents(t, changed, err, "run-1")
 	cursor = pollCursor(t, changed, err)
 	state := decodeCursor(t, cursor)
@@ -1055,6 +1315,48 @@ func testCursorFIFO(t *testing.T) {
 	s.requireDone(t)
 }
 
+func testFIFOInBatchReplay(t *testing.T) {
+	t.Parallel()
+	const capacity = 4096
+	const runningSig = "RUNNING|" + updatedAt
+	initial := wireCursor{Seen: map[string]string{"b": runningSig, "z": runningSig}, Order: []string{"b"}}
+	rows := make([]string, 0, capacity)
+	rows = append(rows, runBody("b", "RUNNING", updatedAt))
+	for i := 1; i <= capacity-2; i++ {
+		id := fmt.Sprintf("c%04d", i)
+		initial.Seen[id] = runningSig
+		initial.Order = append(initial.Order, id)
+		rows = append(rows, runBody(id, "RUNNING", updatedAt))
+	}
+	initial.Order = append(initial.Order, "z")
+	if len(initial.Order) != capacity || len(initial.Seen) != capacity {
+		t.Fatalf("prefill cursor has %d order/%d seen, want %d", len(initial.Order), len(initial.Seen), capacity)
+	}
+	body := runBody("a", "RUNNING", updatedAt) + "," + strings.Join(rows, ",")
+	s := newScript(t, listRuns(body))
+	got, err := s.poller(t, "")(t.Context(), string(encode(t, initial)))
+	checkPollEvents(t, got, err, "a")
+	state := decodeCursor(t, pollCursor(t, got, err))
+	if len(state.Order) != capacity || len(state.Seen) != capacity {
+		t.Fatalf("cursor size = %d order/%d seen, want %d", len(state.Order), len(state.Seen), capacity)
+	}
+	if _, ok := state.Seen["b"]; ok {
+		t.Error("original FIFO head b was not evicted")
+	}
+	if state.Seen["z"] != runningSig || state.Seen["a"] != runningSig {
+		t.Fatalf("cursor lost retained/new entries: z=%q a=%q", state.Seen["z"], state.Seen["a"])
+	}
+	wantOrder := make([]string, 0, capacity)
+	for i := 1; i <= capacity-2; i++ {
+		wantOrder = append(wantOrder, fmt.Sprintf("c%04d", i))
+	}
+	wantOrder = append(wantOrder, "z", "a")
+	if !slices.Equal(state.Order, wantOrder) {
+		t.Fatalf("FIFO order after in-batch eviction differs from expected retained order")
+	}
+	s.requireDone(t)
+}
+
 func testCursorNormalization(t *testing.T) {
 	t.Parallel()
 	const first = "run-1"
@@ -1062,16 +1364,17 @@ func testCursorNormalization(t *testing.T) {
 	body := runBody("run-3", "RUNNING", updatedAt) + "," + runBody(first, "RUNNING", updatedAt) + "," + runBody("run-2", "RUNNING", updatedAt)
 	s := newScript(t, listRuns(body), listRuns(body), listRuns(runBody(first, "RUNNING", updatedAt)))
 	result, err := s.poller(t, "")(t.Context(), string(encode(t, initial)))
+	normalized, normalizedErr := s.poller(t, "")(t.Context(), pollCursor(t, result, err))
 	emptyResult, emptyErr := s.poller(t, "")(t.Context(), `{}`)
-	_ = []any{result, err, emptyResult, emptyErr}
-	t.Skip("pending implementation in next worker")
-	// PENDING_IMPL: loaded order is normalized without replay and new runs are observed in ID order.
+	_ = []any{result, err, normalized, normalizedErr, emptyResult, emptyErr}
+	// Loaded order is normalized without replay and new runs are observed in ID order.
 	checkPollEvents(t, result, err, "run-2", "run-3")
 	state := decodeCursor(t, pollCursor(t, result, err))
 	want := []string{first, "run-2", "run-3"}
 	if !slices.Equal(state.Order, want) {
 		t.Errorf("normalized order = %v, want %v", state.Order, want)
 	}
+	checkPollEvents(t, normalized, normalizedErr)
 	checkPollEvents(t, emptyResult, emptyErr, first)
 	emptyState := decodeCursor(t, pollCursor(t, emptyResult, emptyErr))
 	if emptyState.Seen[first] == "" || len(emptyState.Order) != len(emptyState.Seen) {
@@ -1161,8 +1464,7 @@ func testCompileProviderRules(t *testing.T) {
 			schemaErr := registry.RegisterSchemas(schemas)
 			plan, diags, err := lang.CompileModule(loaded, schemas, lang.ValidateOptions{})
 			_ = []any{registerErr, schemaErr, plan, diags, err}
-			t.Skip("pending implementation in next worker")
-			// PENDING_IMPL: the registered production schemas compile the SLA and once-only retire rules.
+			// The registered production schemas compile the SLA and once-only retire rules.
 			if registerErr != nil || schemaErr != nil || err != nil || diags.HasErrors() || plan == nil {
 				t.Fatalf("register and compile: provider=%v schemas=%v compile=%v diagnostics=%v", registerErr, schemaErr, err, diags)
 			}
@@ -1228,7 +1530,6 @@ func testNilClockFallback(t *testing.T) {
 	}
 	result, pollErr := poll(t.Context(), "")
 	_ = []any{result, pollErr}
-	t.Skip("pending implementation in next worker")
 	if pollErr != nil || len(result.Events) != 1 || result.Events[0].ObservedAt.IsZero() {
 		t.Fatalf("nil-clock poll = %+v, %v; want one event with non-zero ObservedAt", result, pollErr)
 	}
