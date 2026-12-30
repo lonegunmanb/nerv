@@ -30,6 +30,46 @@ func TestTimeoutActor_Formal_TLC(t *testing.T) {
 	}
 }
 
+func TestTimeoutActor_Formal_RepeatTickRemainsEnabled(t *testing.T) {
+	opts, model, _ := timeoutFormalInputs(t)
+	locked, err := tlcrunner.VerifyCached(t.Context(), opts)
+	if err != nil || !locked.Skipped {
+		t.Fatalf("locked Timeout proof cache miss before enabledness probe: %+v; err=%v", locked, err)
+	}
+	probe := timeoutRepeatProgressProbe(t, string(model))
+	dir := t.TempDir()
+	opts.TLAPath, opts.CFGPath = filepath.Join(dir, "Timeout.tla"), filepath.Join(dir, "Timeout.cfg")
+	opts.LockPath = ""
+	opts.CheckDeadlock = true
+	mustTimeout(t, os.WriteFile(opts.TLAPath, []byte(probe), 0o600))
+	probeCfg := "INIT Init\nNEXT SerialNext\nINVARIANT RepeatTickRemainsPossible\n"
+	mustTimeout(t, os.WriteFile(opts.CFGPath, []byte(probeCfg), 0o600))
+	if got, err := tlcrunner.Run(t.Context(), opts); err != nil {
+		t.Fatalf("repeat tick disabled after completed rearm: %v\n%s", err, got.RawOutput)
+	}
+}
+
+func timeoutRepeatProgressProbe(t *testing.T, model string) string {
+	t.Helper()
+	model = strings.ReplaceAll(model, "\r\n", "\n")
+	body, _, found := strings.Cut(model, "\n====\n")
+	if !found {
+		t.Fatal("generated Timeout model has no module terminator")
+	}
+	return body + `
+
+SerialNext ==
+    /\ Next
+    /\ (Len(outbox') > Len(outbox) => Len(outbox) = 0 /\ ~PendingReschedule /\ sf_wake = {})
+
+RepeatTickRemainsPossible ==
+    (Phase = "EXPIRED" /\ TimerArmed /\ ~PendingReschedule /\ Len(outbox) = 0 /\ sf_wake = {})
+    => ENABLED (OnTick /\ LastTickFired' /\ TimerArmed' /\ PendingReschedule' /\ Len(outbox') = 1)
+
+====
+`
+}
+
 func TestTimeoutActor_NegativeControl_GhostExpireOnRevoked(t *testing.T) {
 	opts, model, cfg := timeoutFormalInputs(t)
 	assertTimeoutProofConfig(t, cfg)
@@ -56,17 +96,6 @@ func timeoutFormalInputs(t *testing.T) (tlcrunner.RunOptions, []byte, []byte) {
 	}
 	model, modelErr := os.ReadFile(opts.TLAPath)
 	cfg, cfgErr := os.ReadFile(opts.CFGPath)
-	if errors.Is(modelErr, os.ErrNotExist) && errors.Is(cfgErr, os.ErrNotExist) {
-		if _, err := os.Stat(opts.LockPath); err != nil {
-			t.Fatalf("read proof lock baseline: %v", err)
-		}
-		lock, err := tlcrunner.LoadProofLock(opts.LockPath)
-		mustTimeout(t, err)
-		if _, built := lock.Models[opts.ModelName]; !built {
-			// PENDING_IMPL: The generator must supply Timeout.tla and Timeout.cfg before TLC can run.
-			t.Skip("pending implementation in next worker")
-		}
-	}
 	if modelErr != nil || cfgErr != nil {
 		t.Fatalf("read generated Timeout model and configuration: %v; %v", modelErr, cfgErr)
 	}

@@ -1016,6 +1016,18 @@ func TestGenTLA_WakeAndReminderStageEffectsBeforeReady(t *testing.T) {
 	assertTLACompactContains(t, spec, `WF_vars(RunWake)`, `WF_vars(FireReminder)`, `WF_vars(Resume_S1)`, `WF_vars(Retry_S1)`)
 }
 
+func TestGenTLA_TimeoutPureReturnTailOmitted(t *testing.T) {
+	model, _ := renderTLARepeatably(t, loadTLAFixture(t, newSpecFixture(t, timeoutContractFixture)))
+	if strings.Contains(model, "Arm_S1") {
+		t.Fatalf("pure DomainResp return stage must not emit a TLA+ continuation:\n%s", model)
+	}
+	assertTLACompactContains(t, tlaOperator(t, model, "Arm"), `reminders' = reminders \cup {"timeout_due"}`)
+	assertTLACompactContains(t, tlaOperator(t, model, "Next"), `\/Arm`, `\/Nudge`, `\/RunWake`)
+	assertTLACompactContains(t, tlaOperator(t, model, "Nudge"), `sf_wake' = sf_wake \cup {"Rearm"}`)
+	assertTLACompactContains(t, tlaOperator(t, model, "Rearm"), `reminders' = reminders \cup {"timeout_due"}`)
+	assertTLACompactContains(t, tlaOperator(t, model, "RunWake"), `"Rearm" \in sf_wake`, `reminders' = reminders \cup {"timeout_due"}`)
+}
+
 func TestGenTLA_PinsAllowZeroValuesAndNumericDomains(t *testing.T) {
 	model, _ := renderTLARepeatably(t, loadTLAFixture(t, newSpecFixture(t, pinZeroActor)))
 	init := tlaOperator(t, model, "Init")

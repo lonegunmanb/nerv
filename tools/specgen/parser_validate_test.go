@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/tools/specgen"
@@ -778,6 +779,103 @@ const wakeAction = `
 func (s *Sample) Resume() { s.ctrl.Ready = false }
 `
 
+const timeoutContractFixture = `package sample
+
+import (
+    "time"
+    spec "github.com/lonegunmanb/nerv/internal/actorspec"
+)
+
+const (
+    dueReminder = "timeout_due"
+    repeatTTL = time.Second
+)
+
+type Outcome string
+const (
+    Accepted Outcome = "accepted"
+    Deferred Outcome = "deferred"
+)
+
+type Request struct { Enabled bool }
+type Reply struct { OK bool }
+
+type Domain interface {
+    IsActorDomain()
+    Eval(Request) (Outcome, Reply, error)
+}
+
+type Control struct { Ready bool }
+
+//nerv:actor Sample
+//nerv:actor_type sample
+type Sample struct {
+    spec.Ctx
+    dom Domain
+    ctrl Control
+}
+
+//nerv:rpc
+func (s *Sample) Arm(req Request) (Reply, error) {
+    s.Require(!s.ctrl.Ready)
+    switch spec.EvalResp(s.dom.Eval(req)) {
+    case Accepted:
+        s.ctrl.Ready = true
+    case Deferred:
+        return spec.DomainResp[Reply](), nil
+    }
+    s.ScheduleReminder(dueReminder, repeatTTL)
+    return spec.DomainResp[Reply](), nil
+}
+
+//nerv:rpc
+func (s *Sample) Nudge() {
+    s.WakeSelf("Rearm", "repeat")
+}
+
+//nerv:trigger=wake
+func (s *Sample) Rearm() {
+    s.ScheduleReminder(dueReminder, repeatTTL)
+}
+`
+
+func TestSpecParser_TimeoutContractRegressions(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	path := newSpecFixture(t, timeoutContractFixture)
+	requireFixtureCompiles(t, path)
+	ir, err := specgen.LoadAndValidate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm := findAction(t, ir, "Arm")
+	if len(arm.Stages) != 2 || arm.Stages[0].CutReason != specgen.CutScheduleReminder {
+		t.Fatalf("Arm stages = %+v, want cut stage plus pure DomainResp return", arm.Stages)
+	}
+	switchStmt := arm.Stages[0].Stmts[1]
+	if switchStmt.Kind != specgen.StmtDomainEvalSwitch || len(switchStmt.Args) != 1 ||
+		switchStmt.Args[0].Kind != specgen.ExprReqField || switchStmt.Args[0].Name != "" {
+		t.Fatalf("bare request domain call = %+v", switchStmt)
+	}
+	cut := arm.Stages[0].CutStmt
+	if cut == nil || cut.ReminderName != "timeout_due" || cut.TTL.Kind != specgen.ExprLitInt || cut.TTL.IntVal != int64(time.Second) {
+		t.Fatalf("resolved reminder schedule = %+v", cut)
+	}
+	tail := arm.Stages[1]
+	if tail.CutReason != specgen.CutEndOfTurn || len(tail.Stmts) != 1 || tail.Stmts[0].Kind != specgen.StmtReturn ||
+		tail.Stmts[0].Resp.Kind != specgen.ExprDomainResp || tail.Stmts[0].Resp.TypeArg.Name != "Reply" {
+		t.Fatalf("pure DomainResp tail = %+v", tail)
+	}
+	nudge := findAction(t, ir, "Nudge")
+	if nudge.Stages[0].CutReason != specgen.CutWakeSelf || nudge.Stages[0].CutStmt.TargetMethod != "Rearm" {
+		t.Fatalf("wake source = %+v", nudge.Stages[0])
+	}
+	rearm := findAction(t, ir, "Rearm")
+	if rearm.Trigger != specgen.TriggerWake || len(rearm.Stages) != 1 ||
+		rearm.Stages[0].CutReason != specgen.CutScheduleReminder || rearm.Stages[0].CutStmt.ReminderName != "timeout_due" {
+		t.Fatalf("wake-only action = %+v", rearm)
+	}
+}
+
 func probeTerminalCut(t *testing.T) {
 	t.Helper()
 	source := actionSource(`s.ctrl.Ready = true; s.WakeSelf("Resume", "terminal")`) + wakeAction + `
@@ -1241,6 +1339,31 @@ return false, nil`), "Decide() Outcome", "Decide() (Outcome, bool, error)", 1)
 			if resp.Kind != specgen.ExprDomainResp || resp.TypeArg.Name != "bool" {
 				t.Fatalf("DomainResp branch = %+v", c.Body)
 			}
+		}
+	})
+}
+
+func TestSpecParser_BareRequestRestrictedToDomainArgs(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Run("bare bool request rejected in guard", func(t *testing.T) {
+		source := strings.Replace(timeoutContractFixture, "func (s *Sample) Nudge() {", "func (s *Sample) Nudge(req bool) {\n    s.Require(req)", 1)
+		path := newSpecFixture(t, source)
+		requireFixtureCompiles(t, path)
+		_, err := specgen.LoadAndValidate(path)
+		diags := assertDiagnostics(t, err, path, "SPEC001")
+		if len(diags) != 1 || !strings.Contains(diags[0].Message, "bare request is only supported as a domain evaluation argument") {
+			t.Fatalf("bare request diagnostics = %+v", diags)
+		}
+	})
+	t.Run("struct request remains accepted by domain eval", func(t *testing.T) {
+		path := newSpecFixture(t, timeoutContractFixture)
+		requireFixtureCompiles(t, path)
+		ir, err := specgen.LoadAndValidate(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := specgen.GenerateTLA(ir); err != nil {
+			t.Fatalf("GenerateTLA for struct domain request: %v", err)
 		}
 	})
 }

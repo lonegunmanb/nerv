@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lonegunmanb/nerv/contracts/actors"
@@ -37,6 +38,402 @@ func TestTimeoutActor_Adversarial(t *testing.T) {
 	t.Run("RepeatThenRevoke", testRepeatThenRevoke)
 	t.Run("FailNextSaveRollsBackBothKeys", testTimeoutFailedSave)
 	t.Run("SQLiteColdRestart", testTimeoutColdRestart)
+}
+
+func TestTimeoutSpecContractReachable(t *testing.T) {
+	t.Parallel()
+	var spec actors.Timeout
+	if !spec.Inv_NoGhostExpireWhenIdleOrRevoked() || !spec.Live_OutboxDrains() {
+		t.Fatal("zero-value Timeout spec properties must hold")
+	}
+	requireTimeoutSpecPanic(t, func() { _, _ = spec.Arm(actors.TimeoutArmReq{}) })
+	requireTimeoutSpecPanic(t, func() { _, _ = spec.Disarm(actors.TimeoutDisarmReq{}) })
+	requireTimeoutSpecPanic(t, func() { _, _ = spec.OnTick(actors.TimeoutTickReq{}) })
+	requireTimeoutSpecPanic(t, func() { _, _ = spec.Revoke(actors.TimeoutRevokeReq{}) })
+	if err := spec.RearmRepeat(); err != nil {
+		t.Fatalf("zero-value RearmRepeat: %v", err)
+	}
+}
+
+func TestTimeoutActor_PendingExpiryBacklogDeliveredOnce(t *testing.T) {
+	t.Parallel()
+	pub, reminders := &qcRecordingTimeoutPublisher{}, &timeoutReminders{}
+	sm, actor := memTimeout(pub, reminders)
+	start := timeoutStart()
+	firstArm(t, sm, actor, armAt(start, repeatEvery))
+	firstDue := start.Add(initialDelay)
+	firstTick := tickAt(1, firstDue, "first-expiry")
+	secondTick := tickAt(1, firstDue.Add(repeatEvery), "second-expiry")
+
+	mustInvoke(t, actor, "OnTick", firstTick)
+	mustInvoke(t, actor, "RearmRepeat", nil)
+	mustInvoke(t, actor, "OnTick", secondTick)
+
+	env, state := readTimeout(t, sm)
+	if len(env.Outbox) != 2 || state.FireCount != 2 {
+		t.Fatalf("backlog outbox=%d fires=%d; want 2,2", len(env.Outbox), state.FireCount)
+	}
+	if got := pub.publishedOps(secondTick.OperationID); got != 0 {
+		t.Fatalf("expiry 2 published %d times before ack 1; want 0", got)
+	}
+
+	ackTimeoutHead(t, actor, 1)
+	env, state = readTimeout(t, sm)
+	if len(env.Outbox) != 1 || env.Outbox[0].Seq != 2 || env.Outbox[0].OperationID != secondTick.OperationID || state.FireCount != 2 {
+		t.Fatalf("after ack 1: outbox=%+v fires=%d; want single expiry 2", env.Outbox, state.FireCount)
+	}
+	if got := pub.publishedOps(secondTick.OperationID); got != 1 {
+		t.Fatalf("expiry 2 published %d times after ack 1; want exactly 1", got)
+	}
+
+	ackTimeoutHead(t, actor, 2)
+	env, _ = readTimeout(t, sm)
+	if len(env.Outbox) != 0 {
+		t.Fatalf("outbox did not drain: %+v", env.Outbox)
+	}
+	if got := pub.publishedOps(secondTick.OperationID); got != 1 {
+		t.Fatalf("expiry 2 published %d times after drain; want exactly 1", got)
+	}
+}
+
+func TestTimeoutActor_PrecommitEnqueueFailureRollsBackStagedDomain(t *testing.T) {
+	t.Parallel()
+	pub, reminders := &timeoutPublisher{}, &timeoutReminders{}
+	sm, actor := memTimeout(pub, reminders)
+	start := timeoutStart()
+	firstArm(t, sm, actor, armAt(start, 0))
+	beforeEnv, beforeState := readTimeout(t, sm)
+
+	req := tickAt(1, start.Add(initialDelay), "first-expiry")
+	req.DownstreamID = ""
+	if _, err := invokeTimeout(t, actor, "OnTick", req); !errors.Is(err, actorrt.ErrPreconditionFailed) {
+		t.Fatalf("empty downstream tick: got %v, want ErrPreconditionFailed", err)
+	}
+
+	// Do not flush: visible and committed state must remain Armed with no outbox.
+	afterEnv, afterState := readTimeout(t, sm)
+	if !reflect.DeepEqual(afterEnv, beforeEnv) || !reflect.DeepEqual(afterState, beforeState) {
+		t.Fatalf("precommit enqueue failure leaked staged state: env=%+v state=%+v", afterEnv, afterState)
+	}
+	if afterEnv.Control != (actors.TimeoutControl{Phase: actors.TimeoutArmed, TimerArmed: true}) ||
+		len(afterEnv.Outbox) != 0 || afterEnv.NextOutboxSeq != 0 ||
+		afterState.Phase != domain.PhaseArmed || afterState.FireCount != 0 {
+		t.Fatalf("visible state not Armed with empty outbox: %+v %+v", afterEnv, afterState)
+	}
+	if pub.sent != 0 || len(pub.wakes) != 0 {
+		t.Fatalf("failed tick leaked effects: sent=%d wakes=%d", pub.sent, len(pub.wakes))
+	}
+
+	req.DownstreamID = reflexID
+	mustInvokeEffect(t, actor, "OnTick", req, actors.TimeoutResp{Kind: domain.EffectExpire, Generation: 1, FireCount: 1, Elapsed: initialDelay})
+	mustTimeout(t, sm.Flush(t.Context()))
+	env, state := readTimeout(t, sm)
+	assertTimeoutHead(t, env, req, 1)
+	if len(env.Outbox) != 1 || state.FireCount != 1 || env.Control.PendingExpiries != 1 || pub.sent != 1 {
+		t.Fatalf("corrected retry must emit exactly one EXPIRE and one outbox entry: env=%+v state=%+v sent=%d", env, state, pub.sent)
+	}
+}
+
+func TestTimeoutActor_CommittedExpiryRunsWakeDespitePublishFailure(t *testing.T) {
+	t.Parallel()
+	fault := errors.New("transient outbox transport failure")
+	pub := &qcFlakyTimeoutPublisher{fault: fault, failures: 1}
+	reminders := &timeoutReminders{}
+	sm, actor := memTimeout(pub, reminders)
+	start := timeoutStart()
+	firstArm(t, sm, actor, armAt(start, repeatEvery))
+	firstDue := start.Add(initialDelay)
+	firstTick := tickAt(1, firstDue, "first-expiry")
+
+	if _, err := invokeTimeout(t, actor, "OnTick", firstTick); !errors.Is(err, fault) {
+		t.Fatalf("OnTick error = %v, want transient publish failure", err)
+	}
+	env, state := readTimeout(t, sm)
+	assertTimeoutHead(t, env, firstTick, 1)
+	if state.FireCount != 1 || len(pub.wakes) != 1 {
+		t.Fatalf("committed expiry must run its wake despite flush failure: fires=%d wakes=%d", state.FireCount, len(pub.wakes))
+	}
+	if pub.sent != 0 || pub.attempts != 1 {
+		t.Fatalf("failed publish state: sent=%d attempts=%d", pub.sent, pub.attempts)
+	}
+
+	mustTimeout(t, actor.DispatchReminder(t.Context(), actorrt.DefaultAckReminderName))
+	ackTimeoutHead(t, actor, 1)
+	if pub.sent != 1 {
+		t.Fatalf("ack retry did not recover outbox delivery: sent=%d", pub.sent)
+	}
+	wake := pub.wakes[0]
+	if wake.TargetMethod != "RearmRepeat" {
+		t.Fatalf("wake target = %q, want RearmRepeat", wake.TargetMethod)
+	}
+	mustInvoke(t, actor, wake.TargetMethod, wake)
+	mustTimeout(t, sm.Flush(t.Context()))
+	rearmed, afterState := readTimeout(t, sm)
+	if rearmed.Control.PendingReschedule || !rearmed.Control.TimerArmed || afterState.FireCount != 1 || len(rearmed.Outbox) != 0 {
+		t.Fatalf("wake did not install the next repeat reminder: %+v %+v", rearmed, afterState)
+	}
+	reminders.assertDueCalls(t, scheduleDue(initialDelay), scheduleDue(time.Second))
+
+	pub2, reminders2 := &qcFlakyTimeoutPublisher{}, &timeoutReminders{}
+	sm2, actor2 := memTimeout(pub2, reminders2)
+	firstArm(t, sm2, actor2, armAt(start, repeatEvery))
+	saveFault := errors.New("precommit save failure")
+	sm2.FailNextSave(saveFault)
+	if _, err := invokeTimeout(t, actor2, "OnTick", tickAt(1, firstDue, "save-failure")); !errors.Is(err, saveFault) {
+		t.Fatalf("precommit save failure: got %v, want %v", err, saveFault)
+	}
+	if len(pub2.wakes) != 0 || pub2.sent != 0 || pub2.attempts != 0 {
+		t.Fatalf("precommit save failure issued effects: wakes=%d sent=%d attempts=%d", len(pub2.wakes), pub2.sent, pub2.attempts)
+	}
+}
+
+func TestTimeoutActor_RearmRepeatRetryable(t *testing.T) {
+	t.Parallel()
+	reminders := &actorrt.MemReminderScheduler{}
+	sm, actor := memTimeout(&timeoutPublisher{}, reminders)
+	start := timeoutStart()
+	firstArm(t, sm, actor, armAt(start, repeatEvery))
+	firstDue := start.Add(initialDelay)
+	mustInvoke(t, actor, "OnTick", tickAt(1, firstDue, "first-expiry"))
+	ackTimeoutHead(t, actor, 1)
+	if reminders.ScheduledCount != 2 {
+		t.Fatalf("scheduled count after arm+ack = %d, want 2", reminders.ScheduledCount)
+	}
+
+	fault := errors.New("temporary scheduler failure")
+	reminders.FailNextSchedule(fault)
+	if err := actor.RearmRepeat(t.Context()); !errors.Is(err, fault) {
+		t.Fatalf("first rearm: got %v, want %v", err, fault)
+	}
+	env, state := readTimeout(t, sm)
+	if !env.Control.PendingReschedule || !env.Control.TimerArmed || env.Control.Phase != actors.TimeoutExpired {
+		t.Fatalf("failed schedule must keep pending intent recoverable: %+v", env.Control)
+	}
+	if state.NextFireAt == nil || !state.NextFireAt.Equal(firstDue.Add(repeatEvery)) {
+		t.Fatalf("failed schedule lost next deadline: %+v", state)
+	}
+	if reminders.ScheduledCount != 2 {
+		t.Fatalf("failed schedule changed count to %d, want 2", reminders.ScheduledCount)
+	}
+
+	if err := actor.RearmRepeat(t.Context()); err != nil {
+		t.Fatalf("retry rearm: %v", err)
+	}
+	if reminders.ScheduledCount != 3 {
+		t.Fatalf("scheduled count after retry = %d, want 3 (repeat installed once)", reminders.ScheduledCount)
+	}
+	mustTimeout(t, sm.Flush(t.Context()))
+	env, _ = readTimeout(t, sm)
+	if env.Control.PendingReschedule || !env.Control.TimerArmed || env.Control.Phase != actors.TimeoutExpired {
+		t.Fatalf("successful rearm did not clear pending intent: %+v", env.Control)
+	}
+
+	reminders2 := &actorrt.MemReminderScheduler{}
+	sm2, actor2 := memTimeout(&timeoutPublisher{}, reminders2)
+	firstArm(t, sm2, actor2, armAt(start, repeatEvery))
+	mustInvoke(t, actor2, "OnTick", tickAt(1, firstDue, "first-expiry"))
+	ackTimeoutHead(t, actor2, 1)
+	mustInvoke(t, actor2, "Revoke", actors.TimeoutRevokeReq{AuthzEpoch: 9})
+	beforeSchedules := reminders2.ScheduledCount
+	if err := actor2.RearmRepeat(t.Context()); !errors.Is(err, actorrt.ErrPreconditionFailed) {
+		t.Fatalf("late rearm after revoke: got %v, want ErrPreconditionFailed", err)
+	}
+	if reminders2.ScheduledCount != beforeSchedules {
+		t.Fatalf("late rearm after revoke installed a reminder: schedules %d -> %d", beforeSchedules, reminders2.ScheduledCount)
+	}
+}
+
+type slowRepeatReminder struct {
+	installed, release chan struct{}
+	businessSchedules  int
+}
+
+func (r *slowRepeatReminder) Schedule(ctx context.Context, _, _, name string, _ time.Duration) error {
+	if name != actors.TimeoutDueReminder {
+		return nil
+	}
+	r.businessSchedules++
+	if r.businessSchedules == 2 {
+		close(r.installed)
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (*slowRepeatReminder) Cancel(context.Context, string, string, string) error { return nil }
+
+func TestTimeoutActor_RearmCompletionKeepsNewerTickIntent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reminders := &slowRepeatReminder{installed: make(chan struct{}), release: make(chan struct{})}
+		pub := &timeoutPublisher{}
+		sm, actor := memTimeout(pub, reminders)
+		start := timeoutStart()
+		firstArm(t, sm, actor, armAt(start, time.Second))
+		firstDue := start.Add(initialDelay)
+		mustInvoke(t, actor, "OnTick", tickAt(1, firstDue, "first-expiry"))
+		ackTimeoutHead(t, actor, 1)
+
+		firstRearm := make(chan error, 1)
+		go func() { firstRearm <- actor.RearmRepeat(t.Context()) }()
+		<-reminders.installed
+		effect, tickErr := actor.OnTick(t.Context(), tickAt(1, firstDue.Add(time.Second), "second-expiry"))
+		close(reminders.release)
+		mustTimeout(t, <-firstRearm)
+		mustTimeout(t, tickErr)
+		if effect.Kind != domain.EffectExpire || effect.FireCount != 2 || len(pub.wakes) != 2 {
+			t.Fatalf("second reminder did not emit expiry and wake: effect=%+v wakes=%d", effect, len(pub.wakes))
+		}
+		env, _ := readTimeout(t, sm)
+		if !env.Control.PendingReschedule || !env.Control.RearmSuperseded {
+			t.Fatalf("older rearm completion cleared newer intent: %+v", env.Control)
+		}
+		ackTimeoutHead(t, actor, 2)
+		if err := actor.RearmRepeat(t.Context()); err != nil {
+			t.Fatalf("second wake: %v; pending=%v after older schedule returned", err, env.Control.PendingReschedule)
+		}
+		env, _ = readTimeout(t, sm)
+		if env.Control.PendingReschedule || env.Control.RearmSuperseded {
+			t.Fatalf("second rearm did not clear its own intent: %+v", env.Control)
+		}
+		if reminders.businessSchedules != 3 {
+			t.Fatalf("business schedules=%d, want 3", reminders.businessSchedules)
+		}
+	})
+}
+
+func TestTimeoutActor_ThreeSequentialRepeatCycles(t *testing.T) {
+	t.Parallel()
+	pub, reminders := &timeoutPublisher{}, &timeoutReminders{}
+	sm, actor := memTimeout(pub, reminders)
+	start := timeoutStart()
+	firstArm(t, sm, actor, armAt(start, repeatEvery))
+	firstDue := start.Add(initialDelay)
+	for cycle := uint64(1); cycle <= 3; cycle++ {
+		tick := tickAt(1, firstDue.Add(time.Duration(cycle-1)*repeatEvery), fmt.Sprintf("repeat-%d", cycle))
+		completeRepeat(t, sm, actor, pub, tick, cycle)
+	}
+	reminders.assertDueCalls(t,
+		scheduleDue(initialDelay),
+		scheduleDue(time.Second),
+		scheduleDue(time.Second),
+		scheduleDue(time.Second),
+	)
+	env, state := readTimeout(t, sm)
+	if state.FireCount != 3 || pub.sent != 3 || len(pub.wakes) != 3 || len(env.Outbox) != 0 {
+		t.Fatalf("three cycles: fires=%d publications=%d wakes=%d outbox=%d; want 3,3,3,0",
+			state.FireCount, pub.sent, len(pub.wakes), len(env.Outbox))
+	}
+	if env.Control.Phase != actors.TimeoutExpired || !env.Control.TimerArmed || env.Control.PendingReschedule || env.Control.RearmSuperseded {
+		t.Fatalf("three cycles left unclean repeat control: %+v", env.Control)
+	}
+}
+
+func TestTimeoutActor_ReminderEffectsFollowCommittedTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &qcDelayedCancelReminder{started: make(chan struct{}), release: make(chan struct{})}
+		sm, actor := memTimeout(&timeoutPublisher{}, r)
+		start := timeoutStart()
+		firstArm(t, sm, actor, armAt(start, 0))
+		disarmed, armed := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := actor.Disarm(t.Context(), timeout.TimeoutDisarmReq{LogicalNow: start.Add(time.Minute)})
+			disarmed <- err
+		}()
+		<-r.started
+		go func() {
+			_, err := actor.Arm(t.Context(), armAt(start.Add(2*time.Minute), 0))
+			armed <- err
+		}()
+		synctest.Wait()
+		close(r.release)
+		mustTimeout(t, <-disarmed)
+		mustTimeout(t, <-armed)
+		assertArmed(t, sm, 3, start.Add(2*time.Minute))
+		if r.last != "schedule" {
+			t.Fatalf("last applied scheduler operation = %q, want schedule for generation 3", r.last)
+		}
+		due := start.Add(2 * time.Minute).Add(initialDelay)
+		gen3Tick := tickAt(3, due, "gen-3-expiry")
+		mustInvokeEffect(t, actor, "OnTick", gen3Tick, actors.TimeoutResp{
+			Kind: domain.EffectExpire, Generation: 3, FireCount: 1, Elapsed: initialDelay,
+		})
+		env, state := readTimeout(t, sm)
+		assertTimeoutHead(t, env, gen3Tick, 1)
+		if state.Generation != 3 || state.FireCount != 1 {
+			t.Fatalf("generation 3 reminder did not expire: %+v", state)
+		}
+	})
+}
+
+type qcRecordingTimeoutPublisher struct {
+	timeoutPublisher
+	published []protocol.OutboxEnvelope
+}
+
+func (p *qcRecordingTimeoutPublisher) PublishOutbox(ctx context.Context, env protocol.OutboxEnvelope) error {
+	p.published = append(p.published, env)
+	return p.timeoutPublisher.PublishOutbox(ctx, env)
+}
+
+func (p *qcRecordingTimeoutPublisher) publishedOps(operationID string) int {
+	count := 0
+	for _, env := range p.published {
+		if env.OperationID == operationID {
+			count++
+		}
+	}
+	return count
+}
+
+type qcFlakyTimeoutPublisher struct {
+	timeoutPublisher
+	fault    error
+	failures int
+	attempts int
+}
+
+func (p *qcFlakyTimeoutPublisher) PublishOutbox(ctx context.Context, env protocol.OutboxEnvelope) error {
+	p.attempts++
+	if p.failures > 0 {
+		p.failures--
+		return p.fault
+	}
+	return p.timeoutPublisher.PublishOutbox(ctx, env)
+}
+
+type qcDelayedCancelReminder struct {
+	started, release chan struct{}
+	last             string
+}
+
+func (r *qcDelayedCancelReminder) Schedule(_ context.Context, _, _, _ string, _ time.Duration) error {
+	r.last = "schedule"
+	return nil
+}
+
+func (r *qcDelayedCancelReminder) Cancel(ctx context.Context, _, _, _ string) error {
+	close(r.started)
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	r.last = "cancel"
+	return nil
+}
+
+func requireTimeoutSpecPanic(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected zero-value Timeout spec with nil domain to panic")
+		}
+	}()
+	fn()
 }
 
 func testOscillation(t *testing.T) {
@@ -76,7 +473,7 @@ func testOscillation(t *testing.T) {
 	mustTimeout(t, sm.Flush(t.Context())) // Read both committed keys before releasing delivery.
 	env, state = readTimeout(t, sm)
 	head := assertTimeoutHead(t, env, tick, 1)
-	if sm.SaveCount() != saves+1 || env.Control != (actors.TimeoutControl{Phase: actors.TimeoutExpired, LastTickFired: true}) ||
+	if sm.SaveCount() != saves+1 || env.Control != (actors.TimeoutControl{Phase: actors.TimeoutExpired, LastTickFired: true, PendingExpiries: 1}) ||
 		state.Phase != domain.PhaseExpired || state.Generation != 3 || state.FireCount != 1 || state.NextFireAt != nil {
 		t.Fatalf("one-shot must commit both keys in one save: %+v %+v; saves=%d", env, state, sm.SaveCount()-saves)
 	}
@@ -133,7 +530,7 @@ func completeRepeat(t *testing.T, sm *actorrt.MemStateManager, actor *timeout.Ti
 	mustTimeout(t, sm.Flush(t.Context()))
 	env, state := readTimeout(t, sm)
 	head := assertTimeoutHead(t, env, tick, seq)
-	want := actors.TimeoutControl{Phase: actors.TimeoutExpired, TimerArmed: true, PendingReschedule: true, LastTickFired: true}
+	want := actors.TimeoutControl{Phase: actors.TimeoutExpired, TimerArmed: true, PendingReschedule: true, RearmSuperseded: true, LastTickFired: true, PendingExpiries: 1}
 	if env.Control != want || state.FireCount != seq || state.NextFireAt == nil || !state.NextFireAt.Equal(nextDue) {
 		t.Fatalf("repeat did not persist its next logical deadline: %+v %+v", env, state)
 	}
@@ -149,6 +546,7 @@ func completeRepeat(t *testing.T, sm *actorrt.MemStateManager, actor *timeout.Ti
 	mustTimeout(t, sm.Flush(t.Context()))
 	rearmed, afterState := readTimeout(t, sm)
 	want.PendingReschedule = false
+	want.RearmSuperseded = false
 	if rearmed.Control != want || !reflect.DeepEqual(state, afterState) || len(rearmed.Outbox) != 0 || rearmed.NextOutboxSeq != head.Seq {
 		t.Fatalf("RearmRepeat changed more than the control timer: %+v %+v", rearmed, afterState)
 	}
@@ -284,10 +682,6 @@ func firstArm(t *testing.T, sm actorrt.StateManager, actor *timeout.TimeoutActor
 		}
 	}
 	payload, err := invokeTimeout(t, actor, "Arm", req)
-	if errors.Is(err, timeout.ErrPendingImplementation) {
-		// PENDING_IMPL: Arm must persist the first generation and register the business reminder.
-		t.Skip("pending implementation in next worker")
-	}
 	mustTimeout(t, err)
 	due := req.LogicalNow.Add(initialDelay)
 	assertTimeoutEffect(t, "Arm", payload, actors.TimeoutResp{Kind: domain.EffectSchedule, Generation: 1, FireAt: &due})

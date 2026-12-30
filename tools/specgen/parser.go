@@ -37,6 +37,7 @@ type specParser struct {
 	ctrlObj       *types.Var
 	ctrlFields    map[string]*types.Var
 	evalRespStack []types.Type
+	actionDomResp types.Type
 
 	actionResultCount  int
 	actionHasResp      bool
@@ -709,7 +710,7 @@ func (p *specParser) parseMethods() {
 			p.resetActionState()
 			p.parseProperty(funcDecl, doc)
 		}
-		if doc.rpc {
+		if doc.rpc || doc.triggerWake {
 			p.parseAction(funcDecl, doc)
 		}
 	}
@@ -729,6 +730,7 @@ func (p *specParser) resetActionState() {
 	p.reqParamName = ""
 	p.reqObj = nil
 	p.evalRespStack = nil
+	p.actionDomResp = nil
 	p.actionResultCount = 0
 	p.actionHasResp = false
 	p.actionHasError = false
@@ -1191,17 +1193,50 @@ func (p *specParser) parseCancelCall(call *ast.CallExpr) (StmtIR, bool) {
 }
 
 func (p *specParser) stringLiteral(expr ast.Expr) (string, bool) {
-	lit, ok := unwrapParen(expr).(*ast.BasicLit)
-	if !ok || lit.Kind != token.STRING {
-		p.addDiag("SPEC001", p.pos(expr), "expected a string literal")
-		return "", false
+	expr = unwrapParen(expr)
+	if lit, ok := expr.(*ast.BasicLit); ok {
+		if lit.Kind != token.STRING {
+			p.addDiag("SPEC001", p.pos(expr), "expected a string literal")
+			return "", false
+		}
+		value, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			p.addDiag("SPEC001", p.pos(lit), "invalid string literal")
+			return "", false
+		}
+		return value, true
 	}
-	value, err := strconv.Unquote(lit.Value)
-	if err != nil {
-		p.addDiag("SPEC001", p.pos(lit), "invalid string literal")
-		return "", false
+	if constObj := p.stringConstObject(expr); constObj != nil {
+		value, err := strconv.Unquote(constObj.Val().ExactString())
+		if err != nil {
+			p.addDiag("SPEC001", p.pos(expr), "invalid string constant")
+			return "", false
+		}
+		return value, true
 	}
-	return value, true
+	p.addDiag("SPEC001", p.pos(expr), "expected a string literal")
+	return "", false
+}
+
+func (p *specParser) stringConstObject(expr ast.Expr) *types.Const {
+	var obj types.Object
+	switch value := expr.(type) {
+	case *ast.Ident:
+		obj = p.pkg.TypesInfo.Uses[value]
+	case *ast.SelectorExpr:
+		obj = p.pkg.TypesInfo.Uses[value.Sel]
+	default:
+		return nil
+	}
+	constObj, ok := obj.(*types.Const)
+	if !ok {
+		return nil
+	}
+	basic, ok := constObj.Type().Underlying().(*types.Basic)
+	if !ok || basic.Info()&types.IsString == 0 {
+		return nil
+	}
+	return constObj
 }
 
 func (p *specParser) parseContainerCall(call *ast.CallExpr) (StmtIR, bool, bool) {
@@ -1535,6 +1570,9 @@ func (p *specParser) parseSwitchStmt(switchStmt *ast.SwitchStmt) (StmtIR, bool) 
 	if !ok {
 		return StmtIR{}, false
 	}
+	if evalName == "EvalResp" && info.respType != nil {
+		p.actionDomResp = info.respType
+	}
 	stmt := info.stmt
 	stmt.Pos = p.pos(switchStmt)
 	stmt.Cases = p.parseEvalCases(switchStmt.Body, info)
@@ -1825,12 +1863,29 @@ func (p *specParser) parseIdent(ident *ast.Ident) (ExprIR, bool) {
 			return ExprIR{Kind: ExprLitBool, Pos: p.pos(ident), BoolVal: obj.Name() == "true", Name: ident.Name}, true
 		}
 		if _, ok := types.Unalias(obj.Type()).(*types.Named); ok {
-			return ExprIR{
-				Kind: ExprEnumConst, Pos: p.pos(ident), EnumType: p.typeRef(obj.Type()),
-				EnumValue: ident.Name, Name: ident.Name,
-			}, true
+			if _, isEnum := findEnum(p.ir.Enums, p.typeRef(obj.Type())); isEnum {
+				return ExprIR{
+					Kind: ExprEnumConst, Pos: p.pos(ident), EnumType: p.typeRef(obj.Type()),
+					EnumValue: ident.Name, Name: ident.Name,
+				}, true
+			}
+		}
+		if basic, ok := obj.Type().Underlying().(*types.Basic); ok {
+			switch {
+			case basic.Info()&types.IsString != 0:
+				if value, err := strconv.Unquote(obj.Val().ExactString()); err == nil {
+					return ExprIR{Kind: ExprLitString, Pos: p.pos(ident), StrVal: value}, true
+				}
+			case basic.Info()&types.IsInteger != 0:
+				if value, err := strconv.ParseInt(obj.Val().ExactString(), 10, 64); err == nil {
+					return ExprIR{Kind: ExprLitInt, Pos: p.pos(ident), IntVal: value}, true
+				}
+			}
 		}
 	case *types.Var:
+		if obj == p.reqObj {
+			return ExprIR{Kind: ExprReqField, Pos: p.pos(ident), Name: ""}, true
+		}
 		if p.isLocalVar(obj) {
 			return ExprIR{Kind: ExprLocalVar, Pos: p.pos(ident), Name: ident.Name}, true
 		}
@@ -1974,12 +2029,15 @@ func (p *specParser) parseDomainRespCall(call *ast.CallExpr, typeArgs []ast.Expr
 		p.addDiag("SPEC001", p.pos(typeArgs[0]), "unable to resolve DomainResp type argument")
 		return ExprIR{}, false
 	}
-	if len(p.evalRespStack) == 0 {
+	active := p.actionDomResp
+	if len(p.evalRespStack) > 0 {
+		active = p.evalRespStack[len(p.evalRespStack)-1]
+	}
+	if active == nil {
 		p.addDiag("SPEC001", p.pos(call), "DomainResp requires an enclosing actorspec.EvalResp capture")
 		return ExprIR{}, false
 	}
-	active := p.evalRespStack[len(p.evalRespStack)-1]
-	if active == nil || !types.Identical(types.Unalias(active), types.Unalias(typeArg)) {
+	if !types.Identical(types.Unalias(active), types.Unalias(typeArg)) {
 		p.addDiag("SPEC001", p.pos(call), "DomainResp type argument does not match the enclosing EvalResp response type")
 		return ExprIR{}, false
 	}
