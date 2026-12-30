@@ -1,6 +1,7 @@
 package sofa_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,7 +50,9 @@ func TestSofaProvider_Adversarial(t *testing.T) {
 	t.Run("poll_deleted", testPollDeleted)
 	t.Run("poll_retry", testPollRetry)
 	t.Run("run_id_validation", testRunIDValidation)
+	t.Run("client_constructor", testClientConstructor)
 	t.Run("response_body_limit", testResponseBodyLimit)
+	t.Run("client_create_and_list", testClientCreateAndList)
 	t.Run("token_redaction", testTokenRedaction)
 	t.Run("reconcile_priority", testReconcilePriority)
 	t.Run("reconcile_in_flight", testReconcileInFlight)
@@ -56,6 +60,7 @@ func TestSofaProvider_Adversarial(t *testing.T) {
 	t.Run("fail_closed", testFailClosed)
 	t.Run("cursor_fifo", testCursorFIFO)
 	t.Run("cursor_normalization", testCursorNormalization)
+	t.Run("nil_clock_fallback", testNilClockFallback)
 	t.Run("compile_provider_rules", testCompileProviderRules)
 }
 
@@ -259,18 +264,16 @@ func checkCreateRequest(t *testing.T, r *http.Request, id, plan string, envs map
 		PlanFile string            `json:"plan_file"`
 		Envs     map[string]string `json:"envs"`
 	}
-	// Slice 031 specifies posted fields and JSON envs; §5.2 also describes the native plan upload.
-	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if mediaType == "multipart/form-data" {
-		got.RunID = r.FormValue("run_id")
-		if err := json.Unmarshal([]byte(r.FormValue("envs")), &got.Envs); err != nil {
-			t.Errorf("decode multipart envs: %v", err)
-		}
-		got.PlanFile = checkPlanUpload(t, r, plan)
-	} else if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-		t.Errorf("decode create request: %v", err)
+	mediaType, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaErr != nil || mediaType != "multipart/form-data" {
+		t.Errorf("create Content-Type = %q, want multipart/form-data", r.Header.Get("Content-Type"))
 		return
 	}
+	got.RunID = r.FormValue("run_id")
+	if err := json.Unmarshal([]byte(r.FormValue("envs")), &got.Envs); err != nil {
+		t.Errorf("decode multipart envs: %v", err)
+	}
+	got.PlanFile = checkPlanUpload(t, r, plan)
 	if got.RunID != id || got.PlanFile != plan || got.Envs == nil || !maps.Equal(got.Envs, envs) {
 		t.Errorf("create fields = %+v, want run_id %q, plan_file %q, and envs object %v", got, id, plan, envs)
 	}
@@ -522,6 +525,7 @@ func testPollRetry(t *testing.T) {
 		{"seconds", "7", 429, 7 * time.Second},
 		{"min_seconds", "0", 429, time.Second},
 		{"past_date", time.Unix(0, 0).UTC().Format(http.TimeFormat), 429, time.Second},
+		{"future_date", time.Date(2099, time.January, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat), 429, 24 * time.Hour},
 		{"server_error", "", 503, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -535,13 +539,20 @@ func testPollRetry(t *testing.T) {
 			_ = []any{got, err}
 			t.Skip("pending implementation in next worker")
 			// PENDING_IMPL: a fault returns an error and retry metadata without events or cursor advancement.
-			if err == nil || got.NextCursor != "" || len(got.Events) != 0 || got.RetryAfter != tc.wait {
-				t.Fatalf("poll fault = %+v, %v; want no progress and RetryAfter %s", got, err, tc.wait)
+			if err == nil || got.NextCursor != "" || len(got.Events) != 0 {
+				t.Fatalf("poll fault = %+v, %v; want no progress", got, err)
+			}
+			if tc.name == "future_date" {
+				if got.RetryAfter <= time.Second {
+					t.Fatalf("future HTTP-date RetryAfter = %s, want > 1s", got.RetryAfter)
+				}
+			} else if got.RetryAfter != tc.wait {
+				t.Fatalf("RetryAfter = %s, want %s", got.RetryAfter, tc.wait)
 			}
 			if tc.code == 429 {
 				var rl *sofa.RateLimitError
-				if !errors.As(err, &rl) || rl.StatusCode != 429 || rl.RetryAfter != tc.wait {
-					t.Fatalf("want typed 429 with RetryAfter %s, got %v", tc.wait, err)
+				if !errors.As(err, &rl) || rl.StatusCode != 429 || rl.RetryAfter != got.RetryAfter {
+					t.Fatalf("want typed 429 with RetryAfter %s, got %v", got.RetryAfter, err)
 				}
 			}
 			recovered, err := s.poller(t, id)(t.Context(), cursor)
@@ -586,6 +597,98 @@ func testRunIDValidation(t *testing.T) {
 	})
 }
 
+func testClientConstructor(t *testing.T) {
+	t.Parallel()
+	t.Run("reject_unsupported_scheme", func(t *testing.T) {
+		_, err := sofa.NewClient(sofa.ClientConfig{BaseURL: "ftp://localhost/"})
+		_ = err
+		t.Skip("pending implementation in next worker")
+		if err == nil {
+			t.Fatal("ftp base URL was accepted")
+		}
+	})
+	t.Run("normalize_http_and_https", func(t *testing.T) {
+		for _, base := range []string{"http://sofa.example/", "https://sofa.example/"} {
+			parsed, err := url.Parse(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Scheme != parsed.Scheme || r.URL.Host != parsed.Host || r.URL.Path != runsPath+"/probe" {
+					t.Errorf("normalized request URL = %s, want %s://%s%s/probe", r.URL, parsed.Scheme, parsed.Host, runsPath)
+				}
+				return jsonResponse(http.StatusOK, runBody("probe", "RUNNING", updatedAt)), nil
+			})
+			c, err := sofa.NewClient(sofa.ClientConfig{BaseURL: base, HTTPClient: &http.Client{Transport: transport}})
+			if err == nil {
+				_, err = c.GetRun(t.Context(), "probe")
+			}
+			_ = err
+			t.Skip("pending implementation in next worker")
+			if err != nil {
+				t.Fatalf("accepted %s base URL failed: %v", parsed.Scheme, err)
+			}
+		}
+	})
+	t.Run("empty_uses_default_and_nil_client_works", func(t *testing.T) {
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() != sofa.DefaultBaseURL+"/api/v1/runs/probe" {
+				t.Errorf("default request URL = %s", r.URL)
+			}
+			return jsonResponse(http.StatusOK, runBody("probe", "RUNNING", updatedAt)), nil
+		})
+		c, err := sofa.NewClient(sofa.ClientConfig{HTTPClient: &http.Client{Transport: transport}})
+		if err == nil {
+			_, err = c.GetRun(t.Context(), "probe")
+		}
+		_ = err
+		t.Skip("pending implementation in next worker")
+		if err != nil {
+			t.Fatalf("empty base URL did not use default: %v", err)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != runsPath+"/probe" {
+				t.Errorf("nil-client request = %s %s", r.Method, r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, runBody("probe", "RUNNING", updatedAt))
+		}))
+		defer server.Close()
+		c, err = sofa.NewClient(sofa.ClientConfig{BaseURL: server.URL})
+		if err == nil {
+			_, err = c.GetRun(t.Context(), "probe")
+		}
+		if err != nil {
+			t.Fatalf("nil HTTPClient request failed: %v", err)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(body)), Request: &http.Request{}}
+}
+
+func testClientCreateAndList(t *testing.T) {
+	t.Parallel()
+	plan := fixturePlan(t)
+	s := newScript(t, createRun(t, http.StatusCreated, derivedID, plan, nil),
+		listRuns(runBody(derivedID, "RUNNING", updatedAt)))
+	c := s.client(t, "", nil)
+	created, createErr := c.CreateRun(t.Context(), sofa.CreateRunRequest{RunID: derivedID, PlanFile: plan})
+	listed, listErr := c.ListRuns(t.Context())
+	_ = []any{created, createErr, listed, listErr}
+	t.Skip("pending implementation in next worker")
+	if createErr != nil || created.RunID != derivedID || listErr != nil || len(listed) != 1 || listed[0].RunID != derivedID {
+		t.Fatalf("client create/list = %+v, %v / %+v, %v", created, createErr, listed, listErr)
+	}
+	s.requireDone(t)
+}
+
 func testResponseBodyLimit(t *testing.T) {
 	t.Parallel()
 	const limit = 4 << 20
@@ -600,7 +703,6 @@ func testResponseBodyLimit(t *testing.T) {
 	_ = []any{good, err}
 	t.Skip("pending implementation in next worker")
 	// PENDING_IMPL: a valid response is accepted at the exact byte limit and rejected one byte over.
-	_, _ = c.CreateRun(t.Context(), sofa.CreateRunRequest{})
 	if err != nil || good.RunID != id {
 		t.Fatalf("response at 4 MiB failed: run=%+v err=%v", good, err)
 	}
@@ -682,22 +784,24 @@ func testReconcilePriority(t *testing.T) {
 func testReconcileInFlight(t *testing.T) {
 	t.Parallel()
 	const id = "in-flight"
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	unblock := func() { once.Do(func() { close(release) }) }
+	entered, release, getEntered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var postOnce, releaseOnce, getOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	defer unblock()
 	plan := fixturePlan(t)
 	post := createRun(t, 502, id, plan, nil)
 	check := post.check
 	post.check = func(r *http.Request) {
 		check(r)
-		close(entered)
+		postOnce.Do(func() { close(entered) })
 		select {
 		case <-release:
 		case <-r.Context().Done():
 		}
 	}
-	s := newScript(t, post, getRun(id, 200))
+	get := getRun(id, 200)
+	get.check = func(*http.Request) { getOnce.Do(func() { close(getEntered) }) }
+	s := newScript(t, post, get)
 	h := s.action(t, "static-in-flight")
 	req := actionRequest(t, plan, id, nil)
 	done := make(chan error, 1)
@@ -705,24 +809,39 @@ func testReconcileInFlight(t *testing.T) {
 		_, err := h.Execute(t.Context(), req)
 		done <- err
 	}()
-	var earlyErr error
-	var reachedHTTP bool
 	select {
 	case <-entered:
-		reachedHTTP = true
-	case earlyErr = <-done:
-	}
-	// PENDING_IMPL: Reconcile must see the dynamic route before POST returns, with no lock held across I/O.
-	if !reachedHTTP {
+	case earlyErr := <-done:
 		if earlyErr == nil {
 			t.Fatal("Execute returned without error before the POST entered the server")
 		}
 		t.Skip("pending implementation in next worker")
+	case <-time.After(2 * time.Second):
+		t.Fatal("POST did not enter handler")
 	}
-	t.Skip("pending implementation in next worker")
-	got, err := h.Reconcile(t.Context(), opID, "")
+	reconcileCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	reconciled := make(chan struct {
+		receipt spi.ActionReceipt
+		err     error
+	}, 1)
+	go func() {
+		receipt, err := h.Reconcile(reconcileCtx, opID, "")
+		reconciled <- struct {
+			receipt spi.ActionReceipt
+			err     error
+		}{receipt, err}
+	}()
+	select {
+	case <-getEntered:
+		// The GET reached the fixture while POST remains held at release.
+	case <-reconcileCtx.Done():
+		unblock()
+		t.Fatalf("Reconcile did not reach GET while POST was blocked: %v", reconcileCtx.Err())
+	}
 	unblock()
-	requireReceipt(t, got, err, spi.ActionStatusSucceeded, remoteHead+id)
+	out := <-reconciled
+	requireReceipt(t, out.receipt, out.err, spi.ActionStatusSucceeded, remoteHead+id)
 	if err := <-done; err == nil {
 		t.Error("POST 502 should report OutcomeLost after concurrent reconciliation")
 	}
@@ -941,9 +1060,10 @@ func testCursorNormalization(t *testing.T) {
 	const first = "run-1"
 	initial := wireCursor{Seen: map[string]string{first: "RUNNING|" + updatedAt}, Order: []string{"ghost", first, first}}
 	body := runBody("run-3", "RUNNING", updatedAt) + "," + runBody(first, "RUNNING", updatedAt) + "," + runBody("run-2", "RUNNING", updatedAt)
-	s := newScript(t, listRuns(body), listRuns(body))
+	s := newScript(t, listRuns(body), listRuns(body), listRuns(runBody(first, "RUNNING", updatedAt)))
 	result, err := s.poller(t, "")(t.Context(), string(encode(t, initial)))
-	_ = []any{result, err}
+	emptyResult, emptyErr := s.poller(t, "")(t.Context(), `{}`)
+	_ = []any{result, err, emptyResult, emptyErr}
 	t.Skip("pending implementation in next worker")
 	// PENDING_IMPL: loaded order is normalized without replay and new runs are observed in ID order.
 	checkPollEvents(t, result, err, "run-2", "run-3")
@@ -952,13 +1072,10 @@ func testCursorNormalization(t *testing.T) {
 	if !slices.Equal(state.Order, want) {
 		t.Errorf("normalized order = %v, want %v", state.Order, want)
 	}
-	runs, err := s.client(t, "", nil).ListRuns(t.Context())
-	var ids []string
-	for _, run := range runs {
-		ids = append(ids, run.RunID)
-	}
-	if err != nil || !slices.Equal(ids, want) {
-		t.Errorf("ListRuns IDs = %v, error %v; want %v", ids, err, want)
+	checkPollEvents(t, emptyResult, emptyErr, first)
+	emptyState := decodeCursor(t, pollCursor(t, emptyResult, emptyErr))
+	if emptyState.Seen[first] == "" || len(emptyState.Order) != len(emptyState.Seen) {
+		t.Fatalf("empty cursor did not reload run-1 consistently: %+v", emptyState)
 	}
 	s.requireDone(t)
 }
@@ -1097,4 +1214,26 @@ func assertSchemas(t *testing.T, p plugin.Provider, schemas *lang.SchemaRegistry
 			}
 		}
 	}
+}
+
+func testNilClockFallback(t *testing.T) {
+	t.Parallel()
+	const id = "nil-clock"
+	s := newScript(t, getRun(id, 200))
+	deps := s.deps()
+	deps.Now = nil
+	poll, err := sofa.NewProvider().NewPoller(collectorSpec(s.config(t, id, "")), deps)
+	if err != nil {
+		t.Fatalf("construct nil-clock poller: %v", err)
+	}
+	result, pollErr := poll(t.Context(), "")
+	_ = []any{result, pollErr}
+	t.Skip("pending implementation in next worker")
+	if pollErr != nil || len(result.Events) != 1 || result.Events[0].ObservedAt.IsZero() {
+		t.Fatalf("nil-clock poll = %+v, %v; want one event with non-zero ObservedAt", result, pollErr)
+	}
+	if err := result.Events[0].Validate(); err != nil {
+		t.Fatalf("nil-clock event invalid: %v", err)
+	}
+	s.requireDone(t)
 }
