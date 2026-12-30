@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -70,9 +72,6 @@ const hclSuffix = ".nerv.hcl"
 const adapterDiagnostic = "[NERV005] Nib adapter required"
 const plaintextSource = watchChain + `provider "github" { token_ref = "fixture-plaintext" }`
 
-// Keep the assertions reachable to static analysis while the manager is a stub.
-var pendingImplementation = true
-
 func TestWatchManager_Adversarial(t *testing.T) {
 	// Probe 1: OfflineHandoff, OnlineAdd, LoaderOwnedRow, Archive, and ConcurrentOperations exercise sibling calls and durable state.
 	// Probe 2: UnitIDs, DuplicateAdd, and UnknownArchive check the shared disk and store namespace and the path fence.
@@ -102,6 +101,24 @@ func TestWatchManager_Adversarial(t *testing.T) {
 	t.Run("CanceledOperations", testCanceledOperations)
 	t.Run("QueuedCancellation", testQueuedCancellation)
 	t.Run("EngineRetire", testEngineRetire)
+	t.Run("ArchivedResumeAfterMove", testArchivedResumeAfterMove)
+	t.Run("InterruptedArchiveResume", testInterruptedArchiveResume)
+	t.Run("ArchiveRetryMetadata", testArchiveRetryMetadata)
+	t.Run("SyncRefreshedRecord", testSyncRefreshedRecord)
+	t.Run("AddPostCommitEnrichment", testAddPostCommitEnrichment)
+	t.Run("OfflinePublishAfterCommit", testOfflinePublishAfterCommit)
+	t.Run("ConcurrentAddClaim", testConcurrentAddClaim)
+	t.Run("StaleClaimRecovery", testStaleClaimRecovery)
+	t.Run("StaleClaimDirectAdd", testStaleClaimDirectAdd)
+	t.Run("LiveClaimProtected", testLiveClaimProtected)
+	t.Run("AtomicClaimPublication", testAtomicClaimPublication)
+	t.Run("ArchivedDiskCollision", testArchivedDiskCollision)
+	t.Run("SpecialFileSync", testSpecialFileSync)
+	t.Run("RootContainment", testRootContainment)
+	t.Run("WindowsRenamePreservesDestination", testWindowsRenamePreservesDestination)
+	t.Run("AddFallbackCompensation", testAddFallbackCompensation)
+	t.Run("ArchiveRejectsNonFile", testArchiveRejectsNonFile)
+	t.Run("ConstructorTypedNil", testConstructorTypedNil)
 }
 
 type loadCall struct {
@@ -237,12 +254,9 @@ func testEmptySync(t *testing.T) {
 		must(t, os.RemoveAll(filepath.Join(f.root, "active")))
 		assertAbsent(t, filepath.Join(f.root, "active"))
 		entries, err := m.SyncActive(t.Context())
-		// PENDING_IMPL: a missing active directory produces an empty, non-nil batch.
-		if pendingImplementation {
-			t.Skip("pending implementation in next worker")
-		}
 		must(t, err)
 		assertIDs(t, entries)
+		assertAbsent(t, f.root)
 		assertLoads(t, spy)
 		list, err := m.List(t.Context())
 		must(t, err)
@@ -252,10 +266,6 @@ func testEmptySync(t *testing.T) {
 		f := newFixture(t)
 		m := f.manager(t, nil)
 		entries, err := m.SyncActive(t.Context())
-		// PENDING_IMPL: SyncActive requires a loader in offline mode.
-		if pendingImplementation {
-			t.Skip("pending implementation in next worker")
-		}
 		wantError(t, err, watch.ErrNilLoader)
 		if entries != nil {
 			t.Fatalf("SyncActive without loader = %v, want nil entries", entries)
@@ -273,10 +283,6 @@ func testOfflineHandoff(t *testing.T) {
 	onlineLoader := &loaderSpy{}
 	assertClean(t, f)
 	entry, err := offline.Add(t.Context(), input, "")
-	// PENDING_IMPL: offline Add copies a valid watch and a fresh online manager loads it once.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	assertActiveAdd(t, f, id, entry, plan.PlanRevision)
 	must(t, os.Remove(input)) // The daemon can only read the managed copy.
@@ -301,10 +307,6 @@ func testOnlineAdd(t *testing.T) {
 	m := f.manager(t, spy)
 	assertClean(t, f)
 	entry, err := m.Add(t.Context(), input, id)
-	// PENDING_IMPL: online Add calls the loader, fills missing store state, and marks the unit loaded.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	assertActiveAdd(t, f, id, entry, plan.PlanRevision)
 	entries, err := m.SyncActive(t.Context())
@@ -322,10 +324,6 @@ func testDefaultClock(t *testing.T) {
 	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: f.units, Registry: f.registry})
 	assertClean(t, f)
 	entry, err := m.Add(t.Context(), input, id)
-	// PENDING_IMPL: offline Add uses the default clock and returns the timestamps persisted by the store.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	rec := getUnit(t, f, id)
 	path := f.path("active", id)
@@ -359,10 +357,6 @@ func testLoaderOwnedRow(t *testing.T) {
 	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
 	assertClean(t, f)
 	entry, err := m.Add(t.Context(), input, id)
-	// PENDING_IMPL: Manager.Add preserves and returns the loader's row without writing another one.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	path := f.path("active", id)
 	want := store.UnitRecord{UnitID: id, SourcePath: path, PlanRevision: plan.PlanRevision,
@@ -395,10 +389,6 @@ func testArchive(t *testing.T) {
 	assertAbsent(t, f.path("archived", id))
 	assertAbsent(t, f.meta(id))
 	err := m.Archive(t.Context(), id, reason)
-	// PENDING_IMPL: Archive moves both the file and the store path and writes the first retirement metadata.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	originalMeta := assertArchived(t, f, m, before, reason, archivedAt)
 	now = now.Add(time.Hour)
@@ -420,10 +410,6 @@ func testUnitIDs(t *testing.T) {
 	for _, id := range []string{"A", "a-Z_0.1", strings.Repeat("x", 64), "COM0", "LPT10", "console"} {
 		t.Run("allow/"+id, func(t *testing.T) {
 			err := watch.ValidateUnitID(id)
-			// PENDING_IMPL: valid IDs, including exact length limit and near-miss device names, are accepted.
-			if pendingImplementation {
-				t.Skip("pending implementation in next worker")
-			}
 			must(t, err)
 		})
 	}
@@ -435,10 +421,6 @@ func testUnitIDs(t *testing.T) {
 	for _, id := range invalid {
 		t.Run(fmt.Sprintf("reject/%q", id), func(t *testing.T) {
 			err := watch.ValidateUnitID(id)
-			// PENDING_IMPL: malformed IDs and all reserved device names return the sentinel.
-			if pendingImplementation {
-				t.Skip("pending implementation in next worker")
-			}
 			wantError(t, err, watch.ErrInvalidUnitID)
 		})
 	}
@@ -453,10 +435,6 @@ func testUnitIDs(t *testing.T) {
 		archiveErr := m.Archive(t.Context(), "../escape", "bad id")
 		hiddenInput := f.source(t, ".hidden"+hclSuffix, watchChain)
 		_, inferredErr := m.Add(t.Context(), hiddenInput, "")
-		// PENDING_IMPL: Add and Archive validate explicit and inferred IDs before touching paths.
-		if pendingImplementation {
-			t.Skip("pending implementation in next worker")
-		}
 		wantError(t, addErr, watch.ErrInvalidUnitID)
 		wantError(t, archiveErr, watch.ErrInvalidUnitID)
 		wantError(t, inferredErr, watch.ErrInvalidUnitID)
@@ -498,10 +476,6 @@ func testDuplicateAdd(t *testing.T) {
 			before, err := f.units.ListUnits(t.Context())
 			must(t, err)
 			_, err = m.Add(t.Context(), input, id)
-			// PENDING_IMPL: each persisted collision independently prevents reactivation or overwrite.
-			if pendingImplementation {
-				t.Skip("pending implementation in next worker")
-			}
 			wantError(t, err, watch.ErrWatchAlreadyExists)
 			after, err := f.units.ListUnits(t.Context())
 			must(t, err)
@@ -524,22 +498,28 @@ func testDuplicateAdd(t *testing.T) {
 func testUnknownArchive(t *testing.T) {
 	t.Parallel()
 	const id = "orphan"
-	f := newFixture(t)
-	m := f.manager(t, nil)
-	active := f.path("active", id)
-	archiveDir := filepath.Join(f.root, "archived")
-	writeFile(t, active, watchChain)
-	must(t, os.RemoveAll(archiveDir))
-	assertNoUnit(t, f, id)
-	err := m.Archive(t.Context(), id, "should not move")
-	// PENDING_IMPL: an orphaned file may not move until its store row exists.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
-	wantError(t, err, watch.ErrWatchNotFound)
-	assertBytes(t, active, watchChain)
-	assertAbsent(t, archiveDir)
-	assertNoUnit(t, f, id)
+	t.Run("existing root", func(t *testing.T) {
+		f := newFixture(t)
+		m := f.manager(t, nil)
+		active := f.path("active", id)
+		archiveDir := filepath.Join(f.root, "archived")
+		writeFile(t, active, watchChain)
+		must(t, os.RemoveAll(archiveDir))
+		assertNoUnit(t, f, id)
+		err := m.Archive(t.Context(), id, "should not move")
+		wantError(t, err, watch.ErrWatchNotFound)
+		assertBytes(t, active, watchChain)
+		assertAbsent(t, archiveDir)
+		assertNoUnit(t, f, id)
+	})
+	t.Run("missing root", func(t *testing.T) {
+		f := newFixture(t)
+		m := f.manager(t, nil)
+		assertAbsent(t, f.root)
+		err := m.Archive(t.Context(), id, "should not create root")
+		wantError(t, err, watch.ErrWatchNotFound)
+		assertAbsent(t, f.root)
+	})
 }
 
 func testCrashRecovery(t *testing.T) {
@@ -562,10 +542,6 @@ func testCrashRecovery(t *testing.T) {
 				writeFile(t, f.meta(id), metadata)
 			}
 			entries, err := syncWithDeadline(t, m)
-			// PENDING_IMPL: recovery moves the orphan without reentering the operation gate, loading it, or replacing metadata.
-			if pendingImplementation {
-				t.Skip("pending implementation in next worker")
-			}
 			must(t, err)
 			assertIDs(t, entries)
 			if got := assertArchived(t, f, m, before, reason, at); existingMeta && got != metadata {
@@ -588,10 +564,6 @@ func testWarmCrashRecovery(t *testing.T) {
 	spy := &loaderSpy{}
 	m := f.manager(t, spy)
 	entries, err := syncWithDeadline(t, m)
-	// PENDING_IMPL: load through this manager before retiring in the store and testing reconciliation.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	assertIDs(t, entries, id)
 	assertLoads(t, spy, loadCall{id, before.SourcePath, plan})
@@ -627,10 +599,6 @@ func testIsolatedSync(t *testing.T) {
 	writeFile(t, f.path("active", ".hidden"), alpha)
 	writeFile(t, filepath.Join(f.root, "active", "unmanaged.txt"), "not HCL")
 	entries, err := m.SyncActive(t.Context())
-	// PENDING_IMPL: both valid plans load independently and all corrupt or invalid filenames are reported.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	assertSyncErrors(t, err)
 	assertIDs(t, entries, "alpha", "zulu")
 	assertLoads(t, spy, loadCall{"alpha", f.path("active", "alpha"), aPlan}, loadCall{"zulu", f.path("active", "zulu"), zPlan})
@@ -670,10 +638,6 @@ func testCompilerPolicy(t *testing.T) {
 				RootDir: f.root, Units: f.units, Registry: f.registry, Loader: spy, Now: watchTime, NibEnabled: nibEnabled,
 			})
 			entries, err := m.SyncActive(t.Context())
-			// PENDING_IMPL: SyncActive applies the configured compiler policy without blocking a valid sibling.
-			if pendingImplementation {
-				t.Skip("pending implementation in next worker")
-			}
 			normalLoad := loadCall{normalID, normalPath, normalPlan}
 			if nibEnabled {
 				must(t, err)
@@ -698,10 +662,6 @@ func testCompilerPolicy(t *testing.T) {
 		})
 		assertClean(t, f)
 		entry, err := m.Add(t.Context(), input, taskID)
-		// PENDING_IMPL: Add accepts the same task when the adapter flag is explicitly enabled.
-		if pendingImplementation {
-			t.Skip("pending implementation in next worker")
-		}
 		must(t, err)
 		path := f.path("active", taskID)
 		assertBytes(t, path, source)
@@ -744,10 +704,6 @@ func testInvalidSource(t *testing.T) {
 			activeDir := filepath.Join(f.root, "active")
 			must(t, os.RemoveAll(activeDir))
 			_, err := m.Add(t.Context(), input, id)
-			// PENDING_IMPL: source validation precedes disk writes, store writes, and loader calls.
-			if pendingImplementation {
-				t.Skip("pending implementation in next worker")
-			}
 			assertDiagnostic(t, err, tc.diagnostic)
 			assertAbsent(t, activeDir)
 			assertClean(t, f)
@@ -768,10 +724,6 @@ func testInvalidSourcePrewrite(t *testing.T) {
 	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
 	assertUnchanged := observeDirectory(t, filepath.Dir(sibling.SourcePath))
 	_, err := m.Add(t.Context(), input, id)
-	// PENDING_IMPL: rejecting plaintext leaves even a populated staging directory untouched.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	assertDiagnostic(t, err, "[NERV006]")
 	assertUnchanged()
 	units.assertNoWrites(t)
@@ -819,10 +771,6 @@ func testLoadRollback(t *testing.T) {
 	m := f.manager(t, spy)
 	assertClean(t, f)
 	_, err := m.Add(t.Context(), input, id)
-	// PENDING_IMPL: loader failure removes the copied source and leaves no store entry or loaded marker.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, err, loadErr)
 	if !sawManagedCopy {
 		t.Error("loader did not see the source bytes in place")
@@ -849,10 +797,6 @@ func testSyncLoadRetry(t *testing.T) {
 	spy := &loaderSpy{onLoad: func(context.Context, loadCall) error { return loadErr }}
 	m := f.manager(t, spy)
 	entries, err := m.SyncActive(t.Context())
-	// PENDING_IMPL: an unsuccessful load leaves this Manager able to discover the watch again.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, err, loadErr)
 	assertIDs(t, entries)
 	assertBytes(t, before.SourcePath, watchChain)
@@ -872,31 +816,45 @@ func testSyncLoadRetry(t *testing.T) {
 
 type unitStoreSpy struct {
 	store.UnitStore
-	upsertErr error
-	getFailID string
-	getErr    error
-	failedGet atomic.Bool
-	upserts   atomic.Int32
-	archives  atomic.Int32
+	upsertErr       error
+	upsertFailOnce  atomic.Bool
+	getFailID       string
+	getErr          error
+	getFailAt       int
+	getCalls        atomic.Int32
+	archiveErr      error
+	archiveFailOnce atomic.Bool
+	upserts         atomic.Int32
+	archives        atomic.Int32
 }
 
 func (s *unitStoreSpy) UpsertUnit(ctx context.Context, rec store.UnitRecord) error {
 	s.upserts.Add(1)
-	if s.upsertErr != nil {
+	if s.upsertErr != nil && s.upsertFailOnce.CompareAndSwap(false, true) {
 		return s.upsertErr
 	}
 	return s.UnitStore.UpsertUnit(ctx, rec)
 }
 
 func (s *unitStoreSpy) GetUnit(ctx context.Context, id string) (store.UnitRecord, bool, error) {
-	if s.getErr != nil && id == s.getFailID && s.failedGet.CompareAndSwap(false, true) {
-		return store.UnitRecord{}, false, s.getErr
+	if s.getErr != nil && id == s.getFailID {
+		call := int(s.getCalls.Add(1))
+		want := s.getFailAt
+		if want == 0 {
+			want = 1
+		}
+		if call == want {
+			return store.UnitRecord{}, false, s.getErr
+		}
 	}
 	return s.UnitStore.GetUnit(ctx, id)
 }
 
 func (s *unitStoreSpy) ArchiveUnit(ctx context.Context, id, reason string, at time.Time) error {
 	s.archives.Add(1)
+	if s.archiveErr != nil && s.archiveFailOnce.CompareAndSwap(false, true) {
+		return s.archiveErr
+	}
 	return s.UnitStore.ArchiveUnit(ctx, id, reason, at)
 }
 
@@ -918,10 +876,6 @@ func testStoreRollback(t *testing.T) {
 	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Now: watchTime})
 	assertClean(t, f)
 	_, err := m.Add(t.Context(), input, id)
-	// PENDING_IMPL: a failed offline UpsertUnit leaves no source or record behind and can be retried.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, err, writeErr)
 	if got := units.upserts.Load(); got != 1 {
 		t.Fatalf("UpsertUnit calls = %d, want 1", got)
@@ -952,10 +906,6 @@ func testLookupFailure(t *testing.T) {
 		spy := &loaderSpy{}
 		m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
 		entries, err := syncWithDeadline(t, m)
-		// PENDING_IMPL: a failed lookup must neither load nor archive the affected watch, but its sibling can load.
-		if pendingImplementation {
-			t.Skip("pending implementation in next worker")
-		}
 		wantError(t, err, readErr)
 		assertIDs(t, entries, sibling)
 		siblingLoad := loadCall{sibling, normal.SourcePath, normalPlan}
@@ -981,10 +931,6 @@ func testLookupFailure(t *testing.T) {
 		m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
 		assertClean(t, f)
 		_, err := m.Add(t.Context(), input, id)
-		// PENDING_IMPL: a failed lookup is not permission to publish, persist, or load a watch.
-		if pendingImplementation {
-			t.Skip("pending implementation in next worker")
-		}
 		wantError(t, err, readErr)
 		assertClean(t, f)
 		assertLoads(t, spy)
@@ -1004,10 +950,6 @@ func testCanceledOperations(t *testing.T) {
 	_, addErr := m.Add(ctx, input, "new-watch")
 	_, syncErr := m.SyncActive(ctx)
 	archiveErr := m.Archive(ctx, before.UnitID, "ignore canceled request")
-	// PENDING_IMPL: canceled operations leave preexisting records and files intact and never call the loader.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, addErr, context.Canceled)
 	wantError(t, syncErr, context.Canceled)
 	wantError(t, archiveErr, context.Canceled)
@@ -1093,10 +1035,6 @@ func assertQueuedCancellation(t *testing.T, contend func(context.Context, *watch
 	// Wait until the contender settles with a live context. Since the loader is
 	// held, an early cancellation check cannot account for the later result.
 	synctest.Wait()
-	// PENDING_IMPL: the contender parks on admission and can cancel before the holder releases.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	if !holderEntered {
 		t.Fatal("holder Add did not reach the loader")
 	}
@@ -1169,10 +1107,6 @@ func testConcurrentOperations(t *testing.T) {
 		},
 	}
 	results := runConcurrent(t, ops)
-	// PENDING_IMPL: concurrent operations serialize the duplicate Add and leave exactly one durable outcome per unit.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
-	}
 	duplicates := 0
 	for _, result := range results {
 		if result.name == "add" && errors.Is(result.err, watch.ErrWatchAlreadyExists) {
@@ -1324,10 +1258,6 @@ func testEngineRetire(t *testing.T) {
 	}
 	if rec := getUnit(t, f, id); rec.Status != store.UnitStatusArchived || rec.RetireReason != reason {
 		t.Fatalf("Engine did not persist retirement before Manager.Archive: %+v", rec)
-	}
-	// PENDING_IMPL: the real retire callback moves the source and exposes the archived path through Store and List.
-	if pendingImplementation {
-		t.Skip("pending implementation in next worker")
 	}
 	must(t, err)
 	assertArchived(t, f, m, before, reason, watchTime())
@@ -1521,4 +1451,792 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func testArchivedResumeAfterMove(t *testing.T) {
+	t.Parallel()
+	const id, reason = "moved-watch", "retired before restart"
+	at := watchTime().Add(time.Minute)
+	for _, existingMeta := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing metadata=%t", existingMeta), func(t *testing.T) {
+			f := newFixture(t)
+			before := f.seedActive(t, id)
+			archivedPath := f.path("archived", id)
+			must(t, os.MkdirAll(filepath.Dir(archivedPath), 0o700))
+			must(t, os.Rename(before.SourcePath, archivedPath))
+			must(t, f.units.ArchiveUnit(t.Context(), id, reason, at))
+			assertAbsent(t, before.SourcePath)
+			var originalMeta string
+			if existingMeta {
+				originalMeta = writeArchiveMeta(t, f.meta(id), reason, at)
+			}
+			spy := &loaderSpy{}
+			m := f.manager(t, spy)
+			for range 2 {
+				entries, err := syncWithDeadline(t, m)
+				must(t, err)
+				assertIDs(t, entries)
+				if got := assertArchived(t, f, m, before, reason, at); existingMeta && got != originalMeta {
+					t.Fatalf("resume changed existing metadata: got %q want %q", got, originalMeta)
+				}
+				assertLoads(t, spy)
+			}
+		})
+	}
+}
+
+func testInterruptedArchiveResume(t *testing.T) {
+	t.Parallel()
+	const id, reason = "interrupted-active", "first retirement"
+	at := watchTime().Add(time.Minute)
+	for _, existingMeta := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing metadata=%t", existingMeta), func(t *testing.T) {
+			f := newFixture(t)
+			before := f.seedActive(t, id)
+			archivedPath := f.path("archived", id)
+			must(t, os.MkdirAll(filepath.Dir(archivedPath), 0o700))
+			must(t, os.Rename(before.SourcePath, archivedPath))
+			var originalMeta string
+			if existingMeta {
+				originalMeta = writeArchiveMeta(t, f.meta(id), reason, at)
+			}
+			spy := &loaderSpy{}
+			m := newManager(t, watch.ManagerOptions{
+				RootDir: f.root, Units: f.units, Registry: f.registry, Loader: spy, Now: func() time.Time { return at },
+			})
+			for range 2 {
+				entries, err := syncWithDeadline(t, m)
+				must(t, err)
+				assertIDs(t, entries)
+				wantReason := before.RetireReason
+				if existingMeta {
+					wantReason = reason
+				}
+				if got := assertArchived(t, f, m, before, wantReason, at); existingMeta && got != originalMeta {
+					t.Fatalf("resume changed existing metadata: got %q want %q", got, originalMeta)
+				}
+				assertLoads(t, spy)
+			}
+		})
+	}
+}
+
+func testArchiveRetryMetadata(t *testing.T) {
+	t.Parallel()
+	const id, firstReason, retryReason = "retry-archive", "first retirement", "different reason"
+	f := newFixture(t)
+	before := f.seedActive(t, id)
+	now := watchTime()
+	archiveErr := errors.New("injected archive store failure")
+	units := &unitStoreSpy{UnitStore: f.units, archiveErr: archiveErr}
+	m := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: units, Registry: f.registry, Now: func() time.Time { return now },
+	})
+	err := m.Archive(t.Context(), id, firstReason)
+	wantError(t, err, archiveErr)
+	sidecar := readFile(t, f.meta(id))
+	assertBytes(t, f.path("archived", id), watchChain)
+	if rec := getUnit(t, f, id); rec.Status != store.UnitStatusActive || rec.SourcePath != before.SourcePath {
+		t.Fatalf("failed archive changed the active row: %+v", rec)
+	}
+	now = now.Add(time.Hour)
+	must(t, m.Archive(t.Context(), id, retryReason))
+	if got := readFile(t, f.meta(id)); got != sidecar {
+		t.Fatalf("retry changed archive metadata: got %q want %q", got, sidecar)
+	}
+	assertArchived(t, f, m, before, firstReason, watchTime())
+}
+
+func testSyncRefreshedRecord(t *testing.T) {
+	t.Parallel()
+	t.Run("EngineRefresh", func(t *testing.T) {
+		const id = "refresh-watch"
+		f := newFixture(t)
+		input := f.source(t, id+hclSuffix, watchChain)
+		offline := newManager(t, watch.ManagerOptions{
+			RootDir: f.root, Units: f.units, Registry: f.registry, Now: watchTime,
+		})
+		_, err := offline.Add(t.Context(), input, id)
+		must(t, err)
+		revised := strings.ReplaceAll(watchChain, `"run-207"`, `"run-999"`)
+		plan := f.compile(t, id, revised)
+		path := f.path("active", id)
+		writeFile(t, path, revised)
+		loadTime := watchTime().Add(time.Hour)
+		host := manualCollector{sinks: make(chan spi.EventSink, 1)}
+		eng, err := engine.NewEngine(engine.EngineConfig{
+			Store: f.units, Collectors: host, Runner: replay.NewFakeActionRunner(), Now: func() time.Time { return loadTime },
+		})
+		must(t, err)
+		t.Cleanup(func() { must(t, eng.Stop(context.Background())) })
+		m := newManager(t, watch.ManagerOptions{
+			RootDir: f.root, Units: f.units, Registry: f.registry, Loader: eng, Now: func() time.Time { return loadTime },
+		})
+		entries, err := m.SyncActive(t.Context())
+		must(t, err)
+		assertIDs(t, entries, id)
+		rec := getUnit(t, f, id)
+		if rec.PlanRevision != plan.PlanRevision || rec.SourcePath != path || !rec.UpdatedAt.Equal(loadTime) {
+			t.Fatalf("Engine did not refresh row: %+v", rec)
+		}
+		assertEntry(t, entries[0], rec)
+	})
+	t.Run("PostLoadReadFailure", func(t *testing.T) {
+		const id = "disk-only-watch"
+		f := newFixture(t)
+		plan := f.compile(t, id, watchChain)
+		path := f.path("active", id)
+		writeFile(t, path, watchChain)
+		readErr := errors.New("injected post-load read failure")
+		units := &unitStoreSpy{UnitStore: f.units, getFailID: id, getErr: readErr, getFailAt: 2}
+		spy := &loaderSpy{onLoad: func(ctx context.Context, call loadCall) error {
+			return units.UpsertUnit(ctx, store.UnitRecord{
+				UnitID: call.id, SourcePath: call.path, PlanRevision: call.plan.PlanRevision,
+				Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: watchTime(), UpdatedAt: watchTime(),
+			})
+		}}
+		m := newManager(t, watch.ManagerOptions{
+			RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime,
+		})
+		entries, err := syncWithDeadline(t, m)
+		wantError(t, err, readErr)
+		assertIDs(t, entries, id)
+		assertLoads(t, spy, loadCall{id, path, plan})
+		entries, err = syncWithDeadline(t, m)
+		must(t, err)
+		assertIDs(t, entries)
+		assertLoads(t, spy, loadCall{id, path, plan})
+		if rec := getUnit(t, f, id); rec.Status != store.UnitStatusActive || rec.SourcePath != path {
+			t.Fatalf("loader-persisted row missing or changed: %+v", rec)
+		}
+	})
+}
+
+func testAddPostCommitEnrichment(t *testing.T) {
+	t.Parallel()
+	const id = "canceled-add"
+	f := newFixture(t)
+	input := f.source(t, id+hclSuffix, watchChain)
+	host := manualCollector{sinks: make(chan spi.EventSink, 1)}
+	eng, err := engine.NewEngine(engine.EngineConfig{
+		Store: f.units, Collectors: host, Runner: replay.NewFakeActionRunner(), Now: watchTime,
+	})
+	must(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	loader := &cancelAfterLoadLoader{inner: eng, cancel: cancel}
+	m := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: f.units, Registry: f.registry, Loader: loader, Now: watchTime,
+	})
+	entry, err := m.Add(ctx, input, id)
+	must(t, err)
+	path := f.path("active", id)
+	assertBytes(t, path, watchChain)
+	rec := getUnit(t, f, id)
+	if rec.Status != store.UnitStatusActive || rec.SourcePath != path {
+		t.Fatalf("post-commit enrichment lost active row: %+v", rec)
+	}
+	assertEntry(t, entry, rec)
+	must(t, eng.Stop(context.Background()))
+	host2 := manualCollector{sinks: make(chan spi.EventSink, 1)}
+	eng2, err := engine.NewEngine(engine.EngineConfig{
+		Store: f.units, Collectors: host2, Runner: replay.NewFakeActionRunner(), Now: watchTime,
+	})
+	must(t, err)
+	t.Cleanup(func() { must(t, eng2.Stop(context.Background())) })
+	m2 := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: f.units, Registry: f.registry, Loader: eng2, Now: watchTime,
+	})
+	entries, err := m2.SyncActive(t.Context())
+	must(t, err)
+	assertIDs(t, entries, id)
+	assertBytes(t, path, watchChain)
+}
+
+func testOfflinePublishAfterCommit(t *testing.T) {
+	t.Parallel()
+	const id = "staged-watch"
+	f := newFixture(t)
+	input := f.source(t, id+hclSuffix, watchChain)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	gate := &gatedUnitStore{UnitStore: f.units, gateID: id, entered: entered, release: release}
+	offline := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: gate, Registry: f.registry, Now: watchTime,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	addDone := make(chan error, 1)
+	go func() {
+		_, err := offline.Add(ctx, input, id)
+		addDone <- err
+	}()
+	await(t, ctx, entered, "offline Add store gate")
+	loader := &countingLoader{}
+	online := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: f.units, Registry: f.registry, Loader: loader, Now: watchTime,
+	})
+	host := manualCollector{sinks: make(chan spi.EventSink, 1)}
+	eng, err := engine.NewEngine(engine.EngineConfig{
+		Store: f.units, Collectors: host, Runner: replay.NewFakeActionRunner(), Now: watchTime,
+		OnUnitRetired: func(ctx context.Context, unitID, why string) error {
+			return online.Archive(ctx, unitID, why)
+		},
+	})
+	must(t, err)
+	t.Cleanup(func() { must(t, eng.Stop(context.Background())) })
+	loader.inner = eng
+	entries, err := syncWithDeadline(t, online)
+	must(t, err)
+	assertIDs(t, entries)
+	if loader.loads.Load() != 0 {
+		t.Fatalf("daemon loaded an uncommitted offline Add: %d loads", loader.loads.Load())
+	}
+	assertNoUnit(t, f, id)
+	assertAbsent(t, f.path("active", id))
+	close(release)
+	must(t, await(t, ctx, addDone, "offline Add completion"))
+	entries, err = syncWithDeadline(t, online)
+	must(t, err)
+	assertIDs(t, entries, id)
+	if loader.loads.Load() != 1 {
+		t.Fatalf("daemon loads after commit = %d, want 1", loader.loads.Load())
+	}
+	sink := await(t, ctx, host.sinks, "Engine collector sink")
+	done := make(chan error, 1)
+	go func() { done <- sink(ctx, runEvent("FAILED")) }()
+	err = await(t, ctx, done, "Engine retirement event")
+	must(t, err)
+	rec := getUnit(t, f, id)
+	archivedPath := f.path("archived", id)
+	if rec.Status != store.UnitStatusArchived || rec.SourcePath != archivedPath {
+		t.Fatalf("retired staged watch row = %+v, want archived at %s", rec, archivedPath)
+	}
+	assertBytes(t, archivedPath, watchChain)
+	assertAbsent(t, f.path("active", id))
+	if loader.loads.Load() != 1 {
+		t.Fatalf("total loads = %d, want 1", loader.loads.Load())
+	}
+}
+
+func testConcurrentAddClaim(t *testing.T) {
+	t.Parallel()
+	const id = "claimed-watch"
+	f := newFixture(t)
+	firstHCL := strings.ReplaceAll(watchChain, `"run-207"`, `"run-111"`)
+	secondHCL := strings.ReplaceAll(watchChain, `"run-207"`, `"run-222"`)
+	firstPlan := f.compile(t, id, firstHCL)
+	firstInput := f.source(t, "first"+hclSuffix, firstHCL)
+	secondInput := f.source(t, "second"+hclSuffix, secondHCL)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	gate := &gatedUnitStore{UnitStore: f.units, gateID: id, entered: entered, release: release}
+	first := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: gate, Registry: f.registry, Now: watchTime,
+	})
+	second := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: f.units, Registry: f.registry, Now: watchTime,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := first.Add(ctx, firstInput, id)
+		firstDone <- err
+	}()
+	await(t, ctx, entered, "first Add store gate")
+	_, err := second.Add(ctx, secondInput, id)
+	wantError(t, err, watch.ErrWatchAlreadyExists)
+	close(release)
+	must(t, await(t, ctx, firstDone, "first Add completion"))
+	path := f.path("active", id)
+	assertBytes(t, path, firstHCL)
+	rec := getUnit(t, f, id)
+	if rec.PlanRevision != firstPlan.PlanRevision || rec.SourcePath != path || rec.Status != store.UnitStatusActive {
+		t.Fatalf("winner row = %+v, want revision %s at %s", rec, firstPlan.PlanRevision, path)
+	}
+}
+
+func testStaleClaimRecovery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "malformed", raw: "{not-json"},
+		{name: "incomplete", raw: `{"pid": 123}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "stale-claim"
+			f := newFixture(t)
+			claimPath := filepath.Join(f.root, ".claims", id+".claim")
+			writeFile(t, claimPath, tc.raw)
+			spy := &loaderSpy{}
+			m := f.manager(t, spy)
+			entries, err := m.SyncActive(t.Context())
+			must(t, err)
+			assertIDs(t, entries)
+			assertAbsent(t, claimPath)
+			plan := f.compile(t, id, watchChain)
+			input := f.source(t, id+hclSuffix, watchChain)
+			entry, err := m.Add(t.Context(), input, id)
+			must(t, err)
+			assertActiveAdd(t, f, id, entry, plan.PlanRevision)
+			assertAbsent(t, claimPath)
+			assertLoads(t, spy, loadCall{id, f.path("active", id), plan})
+		})
+	}
+}
+
+func testStaleClaimDirectAdd(t *testing.T) {
+	t.Parallel()
+	const id = "direct-stale"
+	f := newFixture(t)
+	claimPath := filepath.Join(f.root, ".claims", id+".claim")
+	writeFile(t, claimPath, "")
+	spy := &loaderSpy{}
+	m := f.manager(t, spy)
+	plan := f.compile(t, id, watchChain)
+	input := f.source(t, id+hclSuffix, watchChain)
+	entry, err := m.Add(t.Context(), input, id)
+	must(t, err)
+	assertActiveAdd(t, f, id, entry, plan.PlanRevision)
+	assertAbsent(t, claimPath)
+	assertLoads(t, spy, loadCall{id, f.path("active", id), plan})
+}
+
+func testLiveClaimProtected(t *testing.T) {
+	t.Parallel()
+	const id = "live-claim"
+	for _, tc := range []struct {
+		name          string
+		pid           int
+		createdAt     time.Time
+		wantReclaimed bool
+	}{
+		{name: "foreign live pid", pid: os.Getppid(), createdAt: time.Now().UTC()},
+		{name: "same pid fresh", pid: os.Getpid(), createdAt: time.Now().UTC()},
+		{name: "same pid stale", pid: os.Getpid(), createdAt: time.Now().Add(-time.Hour).UTC(), wantReclaimed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			claimPath := filepath.Join(f.root, ".claims", id+".claim")
+			raw, err := json.Marshal(map[string]any{
+				"pid": tc.pid, "token": uint64(7), "created_at": tc.createdAt,
+			})
+			must(t, err)
+			writeFile(t, claimPath, string(raw))
+			spy := &loaderSpy{}
+			m := f.manager(t, spy)
+			entries, err := m.SyncActive(t.Context())
+			must(t, err)
+			assertIDs(t, entries)
+			input := f.source(t, id+hclSuffix, watchChain)
+			if tc.wantReclaimed {
+				assertAbsent(t, claimPath)
+				plan := f.compile(t, id, watchChain)
+				entry, addErr := m.Add(t.Context(), input, id)
+				must(t, addErr)
+				assertActiveAdd(t, f, id, entry, plan.PlanRevision)
+				assertLoads(t, spy, loadCall{id, f.path("active", id), plan})
+				return
+			}
+			assertBytes(t, claimPath, string(raw))
+			_, err = m.Add(t.Context(), input, id)
+			wantError(t, err, watch.ErrWatchAlreadyExists)
+			assertBytes(t, claimPath, string(raw))
+			assertNoUnit(t, f, id)
+			assertAbsent(t, f.path("active", id))
+			assertLoads(t, spy)
+		})
+	}
+}
+
+func testAtomicClaimPublication(t *testing.T) {
+	t.Parallel()
+	const id = "atomic-claim"
+	f := newFixture(t)
+	input := f.source(t, id+hclSuffix, watchChain)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	gate := &gatedUnitStore{UnitStore: f.units, gateID: id, entered: entered, release: release}
+	m := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: gate, Registry: f.registry, Now: watchTime,
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	type addResult struct {
+		entry watch.WatchEntry
+		err   error
+	}
+	done := make(chan addResult, 1)
+	go func() {
+		entry, err := m.Add(ctx, input, id)
+		done <- addResult{entry: entry, err: err}
+	}()
+	await(t, ctx, entered, "claim publication store gate")
+	claimsDir := filepath.Join(f.root, ".claims")
+	claimPath := filepath.Join(claimsDir, id+".claim")
+	raw := readFile(t, claimPath)
+	var info struct {
+		PID       int       `json:"pid"`
+		Token     uint64    `json:"token"`
+		CreatedAt time.Time `json:"created_at"`
+	}
+	must(t, json.Unmarshal([]byte(raw), &info))
+	if info.PID != os.Getpid() || info.Token == 0 || info.CreatedAt.IsZero() {
+		t.Fatalf("in-flight claim = %s, want complete owner metadata", raw)
+	}
+	entries, err := os.ReadDir(claimsDir)
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name() != id+".claim" {
+		t.Fatalf("claims directory during Add = %v, want only %s.claim", entries, id)
+	}
+	close(release)
+	got := await(t, ctx, done, "gated Add completion")
+	must(t, got.err)
+	assertAbsent(t, claimPath)
+	plan := f.compile(t, id, watchChain)
+	assertActiveAdd(t, f, id, got.entry, plan.PlanRevision)
+}
+
+func testArchivedDiskCollision(t *testing.T) {
+	t.Parallel()
+	const id, sibling = "collision", "healthy"
+	f := newFixture(t)
+	originalArchive := watchChain
+	candidate := strings.ReplaceAll(watchChain, `"run-207"`, `"run-999"`)
+	archivedPath := f.path("archived", id)
+	activePath := f.path("active", id)
+	siblingPath := f.path("active", sibling)
+	writeFile(t, archivedPath, originalArchive)
+	writeFile(t, activePath, candidate)
+	writeFile(t, siblingPath, watchChain)
+	siblingPlan := f.compile(t, sibling, watchChain)
+	spy := &loaderSpy{}
+	m := f.manager(t, spy)
+	entries, err := syncWithDeadline(t, m)
+	wantError(t, err, watch.ErrWatchAlreadyExists)
+	assertIDs(t, entries, sibling)
+	assertLoads(t, spy, loadCall{sibling, siblingPath, siblingPlan})
+	assertBytes(t, archivedPath, originalArchive)
+	assertBytes(t, activePath, candidate)
+	assertNoUnit(t, f, id)
+	assertNoUnit(t, f, sibling)
+}
+
+func testSpecialFileSync(t *testing.T) {
+	t.Parallel()
+	const special, sibling = "a", "z"
+	f := newFixture(t)
+	specialPath := f.path("active", special)
+	if runtime.GOOS == "windows" {
+		must(t, os.MkdirAll(specialPath, 0o700))
+	} else {
+		must(t, os.MkdirAll(filepath.Dir(specialPath), 0o700))
+		cmd := exec.Command("mkfifo", specialPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("mkfifo %s: %v: %s", specialPath, err, out)
+		}
+	}
+	siblingPath := f.path("active", sibling)
+	writeFile(t, siblingPath, watchChain)
+	siblingPlan := f.compile(t, sibling, watchChain)
+	spy := &loaderSpy{}
+	m := f.manager(t, spy)
+	entries, err := syncWithDeadline(t, m)
+	if err == nil || !strings.Contains(err.Error(), special+hclSuffix) {
+		t.Fatalf("SyncActive error = %v, want per-file error naming %s", err, special+hclSuffix)
+	}
+	assertIDs(t, entries, sibling)
+	assertLoads(t, spy, loadCall{sibling, siblingPath, siblingPlan})
+	entries, err = syncWithDeadline(t, m)
+	if err == nil || !strings.Contains(err.Error(), special+hclSuffix) {
+		t.Fatalf("second SyncActive error = %v, want per-file error naming %s", err, special+hclSuffix)
+	}
+	assertIDs(t, entries)
+	assertLoads(t, spy, loadCall{sibling, siblingPath, siblingPlan})
+}
+
+func testRootContainment(t *testing.T) {
+	t.Parallel()
+	t.Run("Archive redirected archived", func(t *testing.T) {
+		const id = "contained-archive"
+		f := newFixture(t)
+		before := f.seedActive(t, id)
+		outside := t.TempDir()
+		keep := filepath.Join(outside, "keep.txt")
+		writeFile(t, keep, "outside bytes")
+		if !makeSymlink(t, outside, filepath.Join(f.root, "archived")) {
+			return
+		}
+		m := f.manager(t, nil)
+		err := m.Archive(t.Context(), id, "should be contained")
+		if err == nil {
+			t.Fatal("Archive through redirected archived/ succeeded")
+		}
+		assertBytes(t, keep, "outside bytes")
+		assertAbsent(t, filepath.Join(outside, id+hclSuffix))
+		assertBytes(t, before.SourcePath, watchChain)
+		assertUnitRecord(t, f, before)
+	})
+	t.Run("Add redirected active", func(t *testing.T) {
+		const id = "contained-add"
+		for _, online := range []bool{false, true} {
+			t.Run(fmt.Sprintf("online=%t", online), func(t *testing.T) {
+				f := newFixture(t)
+				outside := t.TempDir()
+				keep := filepath.Join(outside, "keep.txt")
+				writeFile(t, keep, "outside bytes")
+				if !makeSymlink(t, outside, filepath.Join(f.root, "active")) {
+					return
+				}
+				input := f.source(t, id+hclSuffix, watchChain)
+				spy := &loaderSpy{}
+				var loader watch.UnitLoader = spy
+				if !online {
+					loader = nil
+				}
+				m := f.manager(t, loader)
+				_, err := m.Add(t.Context(), input, id)
+				if err == nil {
+					t.Fatal("Add through redirected active/ succeeded")
+				}
+				assertBytes(t, keep, "outside bytes")
+				assertAbsent(t, filepath.Join(outside, id+hclSuffix))
+				assertNoUnit(t, f, id)
+				assertLoads(t, spy)
+			})
+		}
+	})
+}
+
+func testWindowsRenamePreservesDestination(t *testing.T) {
+	t.Parallel()
+	const id = "rename-guard"
+	f := newFixture(t)
+	before := f.seedActive(t, id)
+	archivedPath := f.path("archived", id)
+	writeFile(t, archivedPath, "prior archived bytes")
+	m := f.manager(t, nil)
+	if runtime.GOOS == "windows" {
+		held, err := os.Open(before.SourcePath)
+		must(t, err)
+		defer func() { _ = held.Close() }()
+		if err := m.Archive(t.Context(), id, "should fail while source is held"); err == nil {
+			t.Fatal("Archive succeeded while active source was held open")
+		}
+	} else {
+		must(t, os.Remove(archivedPath))
+		must(t, os.MkdirAll(archivedPath, 0o700))
+		writeFile(t, filepath.Join(archivedPath, "sentinel.txt"), "keep destination")
+		if err := m.Archive(t.Context(), id, "should fail over non-empty destination"); err == nil {
+			t.Fatal("Archive replaced a non-empty archived directory")
+		}
+		assertBytes(t, filepath.Join(archivedPath, "sentinel.txt"), "keep destination")
+		assertBytes(t, before.SourcePath, watchChain)
+		assertUnitRecord(t, f, before)
+		return
+	}
+	assertBytes(t, before.SourcePath, watchChain)
+	assertBytes(t, archivedPath, "prior archived bytes")
+	assertUnitRecord(t, f, before)
+}
+
+func testAddFallbackCompensation(t *testing.T) {
+	t.Parallel()
+	const id = "compensated-add"
+	f := newFixture(t)
+	input := f.source(t, id+hclSuffix, watchChain)
+	upsertErr := errors.New("injected fallback upsert failure")
+	units := &unitStoreSpy{UnitStore: f.units, upsertErr: upsertErr}
+	loader := newLiveLoader()
+	m := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: units, Registry: f.registry, Loader: loader, Now: watchTime,
+	})
+	var reentrantErr error
+	loader.onUnload = func(ctx context.Context, unitID string) {
+		reentrantErr = m.Archive(ctx, unitID, "reentrant rollback")
+	}
+	_, err := m.Add(t.Context(), input, id)
+	wantError(t, err, upsertErr)
+	if loader.isLive(id) {
+		t.Fatal("failed fallback upsert left a live loader registration")
+	}
+	if reentrantErr == nil || !errors.Is(reentrantErr, watch.ErrWatchNotFound) {
+		t.Fatalf("reentrant retirement callback = %v, want ErrWatchNotFound without deadlock", reentrantErr)
+	}
+	assertNoUnit(t, f, id)
+	assertAbsent(t, f.path("active", id))
+	assertAbsent(t, f.path("archived", id))
+	assertAbsent(t, f.meta(id))
+	entry, err := m.Add(t.Context(), input, id)
+	must(t, err)
+	if !loader.isLive(id) {
+		t.Fatal("retry did not register the live unit")
+	}
+	assertActiveAdd(t, f, id, entry, f.compile(t, id, watchChain).PlanRevision)
+}
+
+func testArchiveRejectsNonFile(t *testing.T) {
+	t.Parallel()
+	const id = "directory-source"
+	f := newFixture(t)
+	before := f.seedActive(t, id)
+	must(t, os.Remove(before.SourcePath))
+	must(t, os.MkdirAll(before.SourcePath, 0o700))
+	sentinel := filepath.Join(before.SourcePath, "sentinel.txt")
+	writeFile(t, sentinel, "keep directory")
+	m := f.manager(t, nil)
+	err := m.Archive(t.Context(), id, "should reject directory")
+	if err == nil {
+		t.Fatal("Archive moved a directory as a watch source")
+	}
+	assertBytes(t, sentinel, "keep directory")
+	info, statErr := os.Lstat(before.SourcePath)
+	must(t, statErr)
+	if !info.IsDir() {
+		t.Fatalf("active source %s is no longer a directory", before.SourcePath)
+	}
+	assertAbsent(t, f.path("archived", id))
+	assertAbsent(t, f.meta(id))
+	assertUnitRecord(t, f, before)
+}
+
+func testConstructorTypedNil(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	var nilUnits *store.MemStore
+	if _, err := watch.NewManager(watch.ManagerOptions{RootDir: f.root, Units: nilUnits, Registry: f.registry}); err == nil {
+		t.Fatal("NewManager accepted typed nil UnitStore")
+	}
+	var nilEngine *engine.Engine
+	m, err := watch.NewManager(watch.ManagerOptions{
+		RootDir: f.root, Units: f.units, Registry: f.registry, Loader: nilEngine,
+	})
+	must(t, err)
+	entries, err := m.SyncActive(t.Context())
+	wantError(t, err, watch.ErrNilLoader)
+	if entries != nil {
+		t.Fatalf("typed nil loader SyncActive = %v, want nil entries", entries)
+	}
+}
+
+type gatedUnitStore struct {
+	store.UnitStore
+	gateID  string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *gatedUnitStore) UpsertUnit(ctx context.Context, rec store.UnitRecord) error {
+	if rec.UnitID == s.gateID {
+		s.once.Do(func() { close(s.entered) })
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.UnitStore.UpsertUnit(ctx, rec)
+}
+
+type liveLoader struct {
+	mu       sync.Mutex
+	live     map[string]bool
+	onUnload func(context.Context, string)
+}
+
+func newLiveLoader() *liveLoader {
+	return &liveLoader{live: make(map[string]bool)}
+}
+
+func (l *liveLoader) LoadUnit(_ context.Context, id, _ string, plan *lang.CompiledPlan) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if plan == nil {
+		return errors.New("loader received nil plan")
+	}
+	if l.live[id] {
+		return fmt.Errorf("duplicate live registration for %q", id)
+	}
+	l.live[id] = true
+	return nil
+}
+
+func (l *liveLoader) UnloadUnit(ctx context.Context, id, _ string) error {
+	if l.onUnload != nil {
+		l.onUnload(ctx, id)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.live, id)
+	return nil
+}
+
+func (l *liveLoader) isLive(id string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.live[id]
+}
+
+type cancelAfterLoadLoader struct {
+	inner  watch.UnitLoader
+	cancel context.CancelFunc
+}
+
+func (l *cancelAfterLoadLoader) LoadUnit(ctx context.Context, id, path string, plan *lang.CompiledPlan) error {
+	if err := l.inner.LoadUnit(ctx, id, path, plan); err != nil {
+		return err
+	}
+	l.cancel()
+	return nil
+}
+
+func (l *cancelAfterLoadLoader) UnloadUnit(ctx context.Context, id, reason string) error {
+	return l.inner.UnloadUnit(ctx, id, reason)
+}
+
+type countingLoader struct {
+	inner watch.UnitLoader
+	loads atomic.Int32
+}
+
+func (l *countingLoader) LoadUnit(ctx context.Context, id, path string, plan *lang.CompiledPlan) error {
+	if err := l.inner.LoadUnit(ctx, id, path, plan); err != nil {
+		return err
+	}
+	l.loads.Add(1)
+	return nil
+}
+
+func (l *countingLoader) UnloadUnit(ctx context.Context, id, reason string) error {
+	return l.inner.UnloadUnit(ctx, id, reason)
+}
+
+func makeSymlink(t *testing.T, target, link string) bool {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Logf("symlink not supported: %v", err)
+		return false
+	}
+	return true
+}
+
+func writeArchiveMeta(t *testing.T, path, reason string, at time.Time) string {
+	t.Helper()
+	raw, err := json.MarshalIndent(struct {
+		RetireReason string    `json:"retire_reason"`
+		ArchivedAt   time.Time `json:"archived_at"`
+	}{RetireReason: reason, ArchivedAt: at}, "", "  ")
+	must(t, err)
+	raw = append(raw, '\n')
+	writeFile(t, path, string(raw))
+	return string(raw)
 }
