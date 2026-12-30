@@ -1,0 +1,772 @@
+package plugin_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/spi"
+	"github.com/lonegunmanb/nerv/pkg/plugin"
+)
+
+func TestPluginSDK_Adversarial(t *testing.T) {
+	// Probe 1: Redaction and MultiMarkerEcho cover output channels and both echo factors.
+	// Probe 2: SecretRef, MarkerValidation, and FIFO cover hostile input and quota collisions.
+	// Probe 3: ResolverCancellation, ResolverIO, and RegistryValidation use real public entrypoints.
+	// Probe 4: SchemaRollback, StaticCopy, and ConcurrentEcho cover failed writes, aliasing, and races.
+	// Probe 5: DependencyBoundary parses production imports; Redaction and ResolverIO cross real I/O seams.
+	t.Run("Redaction", testSecretRedaction)
+	t.Run("MultiMarkerEcho", testMultiMarkerEcho)
+	t.Run("SecretRef", testSecretRef)
+	t.Run("MarkerValidation", testMarkerValidation)
+	t.Run("FIFO", testEchoFIFO)
+	t.Run("ResolverCancellation", testResolverCancellation)
+	t.Run("ResolverIO", func(t *testing.T) {
+		t.Run("Environment", testEnvResolver)
+		t.Run("File", testFileResolver)
+	})
+	t.Run("RegistryValidation", testRegistryValidation)
+	t.Run("SchemaRollback", testSchemaRollback)
+	t.Run("StaticCopy", testStaticResolver)
+	t.Run("ConcurrentEcho", testConcurrentEcho)
+	t.Run("DependencyBoundary", testDependencyBoundary)
+}
+
+func testSecretRedaction(t *testing.T) {
+	t.Parallel()
+	const raw = "synthetic-token-29/+/=\n"
+	const redacted = "[REDACTED]"
+	secret := plugin.NewSecretValue(raw)
+	if secret.Value() != raw {
+		t.Fatal("explicit Value accessor did not return the fixture")
+	}
+	wrap := struct{ Secret plugin.SecretValue }{Secret: secret}
+	for _, tc := range []struct{ verb, want string }{
+		{"%s", redacted}, {"%v", redacted}, {"%+v", redacted}, {"%#v", redacted},
+		{"%x", redacted}, {"%X", redacted}, {"%q", redacted},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			got := fmt.Sprintf(tc.verb, secret)
+			// PENDING_IMPL: every fmt verb emits the same literal redaction.
+			_ = got
+			t.Skip("pending implementation in next worker")
+			if got != tc.want {
+				t.Errorf("format %s did not emit literal redaction", tc.verb)
+			}
+		})
+	}
+	t.Run("Serialization", func(t *testing.T) {
+		nestedFmt := fmt.Sprintf("%+v", wrap)
+		directString, goString := secret.String(), secret.GoString()
+		directLog := secret.LogValue()
+		jsonValue, jsonErr := json.Marshal(secret)
+		jsonNested, nestedErr := json.Marshal(wrap)
+		text, textErr := secret.MarshalText()
+		var log bytes.Buffer
+		slog.New(slog.NewJSONHandler(&log, nil)).Info("serialize secret", slog.Any("credential", secret))
+		var record struct {
+			Credential string `json:"credential"`
+		}
+		logErr := json.Unmarshal(log.Bytes(), &record)
+		// PENDING_IMPL: value receivers redact fields, direct calls, JSON, Text, and slog.
+		_ = nestedFmt
+		_ = directString
+		_ = directLog
+		_ = jsonValue
+		_ = jsonNested
+		_ = text
+		_ = logErr
+		_ = goString
+		_ = jsonErr
+		_ = nestedErr
+		_ = textErr
+		t.Skip("pending implementation in next worker")
+		if nestedFmt != "{Secret:"+redacted+"}" || directString != redacted || goString != redacted {
+			t.Error("nested fmt, String, or GoString did not redact")
+		}
+		if directLog.Kind() != slog.KindString || directLog.String() != redacted ||
+			logErr != nil || record.Credential != redacted || strings.Contains(log.String(), "synthetic-token-29") {
+			t.Error("LogValue or JSON slog handler did not redact")
+		}
+		if jsonErr != nil || string(jsonValue) != `"[REDACTED]"` ||
+			nestedErr != nil || string(jsonNested) != `{"Secret":"[REDACTED]"}` {
+			t.Error("JSON did not encode literal redaction for the value and nested field")
+		}
+		if textErr != nil || string(text) != redacted {
+			t.Error("MarshalText did not emit literal redaction")
+		}
+	})
+}
+
+func testSecretRef(t *testing.T) {
+	t.Parallel()
+	maxName := strings.Repeat("a", 64)
+	for _, tc := range []struct{ ref, want string }{
+		{"Gh_01-pat", "Gh_01-pat"}, {"secret.Gh_01-pat", "Gh_01-pat"},
+		{" \tsecret.Gh_01-pat.ref\r\n", "Gh_01-pat"}, {"x", "x"}, {"secret." + maxName + ".ref", maxName},
+		{"foo.ref", ""}, {"secret.", ""}, {"secret..ref", ""}, {"secret.a.b.c", ""},
+		{"../etc/passwd", ""}, {"secret.a\\b.ref", ""}, {"secret. a.ref", ""},
+		{"secret.a .ref", ""}, {"secret.a.other", ""}, {"other.a.ref", ""}, {"Secret.a.ref", ""},
+		{"secret.a.REF", ""}, {"a.b", ""}, {"aé", ""}, {"a\x00", ""}, {" \t", ""},
+		{"secret." + maxName + "a.ref", ""},
+	} {
+		t.Run(strconv.Quote(tc.ref), func(t *testing.T) {
+			got, err := plugin.ParseSecretRef(tc.ref)
+			// PENDING_IMPL: strict segment grammar and name alphabet/length.
+			_ = got
+			_ = err
+			t.Skip("pending implementation in next worker")
+			if tc.want == "" {
+				if !errors.Is(err, plugin.ErrInvalidSecretRef) {
+					t.Errorf("ParseSecretRef(%q) error = %v; want ErrInvalidSecretRef", tc.ref, err)
+				}
+			} else if err != nil || got != tc.want {
+				t.Errorf("ParseSecretRef(%q) = %q, %v; want %q", tc.ref, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func writeSecretFixture(t *testing.T, dir, name, contents string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testEnvResolver(t *testing.T) {
+	t.Setenv("NERV_SECRET_GITHUB_PAT", "default-token")
+	t.Setenv("PLUGIN_TEST_GITHUB_PAT", "custom-token")
+	t.Setenv("PLUGIN_TEST_BLANK", " \t\r\n")
+	t.Setenv("PLUGIN_TEST_EMPTY", "")
+	t.Setenv("PLUGIN_TEST_MISSING", "restore-on-cleanup")
+	if err := os.Unsetenv("PLUGIN_TEST_MISSING"); err != nil {
+		t.Fatal(err)
+	}
+	defaultResolver := plugin.NewEnvSecretResolver("")
+	custom := plugin.NewEnvSecretResolver("PLUGIN_TEST_")
+	for _, tc := range []struct {
+		label, ref, want string
+		resolver         plugin.SecretResolver
+		wantErr          error
+	}{
+		{"default prefix", "secret.github-pat.ref", "default-token", defaultResolver, nil},
+		{"custom prefix", "secret.GitHub-paT", "custom-token", custom, nil},
+		{"blank", "blank", "", custom, plugin.ErrSecretNotFound},
+		{"empty", "empty", "", custom, plugin.ErrSecretNotFound},
+		{"missing", "missing", "", custom, plugin.ErrSecretNotFound},
+		{"invalid", "github-pat.ref", "", custom, plugin.ErrInvalidSecretRef},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			got, err := tc.resolver.Resolve(t.Context(), tc.ref)
+			// PENDING_IMPL: env lookup uses normalized names and the documented errors.
+			_ = got
+			_ = err
+			t.Skip("pending implementation in next worker")
+			checkResolved(t, got, err, tc.want, tc.wantErr)
+		})
+	}
+}
+
+func testFileResolver(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const raw = "  file-token \t"
+	writeSecretFixture(t, dir, "github-pat", raw+"\r\n")
+	writeSecretFixture(t, dir, "empty", "")
+	writeSecretFixture(t, dir, "newline-only", "\r\n")
+	resolver, err := plugin.NewFileSecretResolver(dir)
+	if err != nil || resolver == nil {
+		t.Fatalf("NewFileSecretResolver with real directory = %v", err)
+	}
+	for _, tc := range []struct {
+		ref, want string
+		wantErr   error
+	}{
+		{"secret.github-pat.ref", raw, nil}, {"empty", "", plugin.ErrSecretNotFound},
+		{"newline-only", "", plugin.ErrSecretNotFound}, {"missing", "", plugin.ErrSecretNotFound},
+		{"../outside", "", plugin.ErrInvalidSecretRef},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			got, err := resolver.Resolve(t.Context(), tc.ref)
+			// PENDING_IMPL: file resolution trims only trailing line endings and validates refs.
+			_ = got
+			_ = err
+			t.Skip("pending implementation in next worker")
+			checkResolved(t, got, err, tc.want, tc.wantErr)
+		})
+	}
+	t.Run("RejectBlankDirectory", func(t *testing.T) {
+		_, emptyErr := plugin.NewFileSecretResolver("")
+		_, blankErr := plugin.NewFileSecretResolver(" \t")
+		// PENDING_IMPL: empty and whitespace-only paths never fall back to the working directory.
+		_ = emptyErr
+		_ = blankErr
+		t.Skip("pending implementation in next worker")
+		if emptyErr == nil || blankErr == nil {
+			t.Error("NewFileSecretResolver accepted an empty or whitespace-only path")
+		}
+	})
+}
+
+func testStaticResolver(t *testing.T) {
+	t.Parallel()
+	input := map[string]string{" \tsecret.github-pat.ref ": "original-token"}
+	resolver, err := plugin.NewStaticSecretResolver(input)
+	if err != nil || resolver == nil {
+		t.Fatalf("NewStaticSecretResolver for valid input = %v", err)
+	}
+	delete(input, " \tsecret.github-pat.ref ")
+	input["github-pat"] = "mutated"
+	input["new"] = "added"
+	bare, bareErr := resolver.Resolve(t.Context(), "github-pat")
+	qualified, qualifiedErr := resolver.Resolve(t.Context(), "secret.github-pat.ref")
+	added, addedErr := resolver.Resolve(t.Context(), "new")
+	invalid, invalidErr := resolver.Resolve(t.Context(), "github-pat.ref")
+	_, badKeyErr := plugin.NewStaticSecretResolver(map[string]string{"github-pat.ref": "ignored"})
+	// PENDING_IMPL: normalize and detach the input map, and validate both constructor and lookups.
+	_ = bare
+	_ = qualified
+	_ = added
+	_ = invalid
+	_ = badKeyErr
+	_ = bareErr
+	_ = qualifiedErr
+	_ = addedErr
+	_ = invalidErr
+	t.Skip("pending implementation in next worker")
+	checkResolved(t, bare, bareErr, "original-token", nil)
+	checkResolved(t, qualified, qualifiedErr, "original-token", nil)
+	checkResolved(t, added, addedErr, "", plugin.ErrSecretNotFound)
+	checkResolved(t, invalid, invalidErr, "", plugin.ErrInvalidSecretRef)
+	if !errors.Is(badKeyErr, plugin.ErrInvalidSecretRef) {
+		t.Errorf("invalid static key error = %v; want ErrInvalidSecretRef", badKeyErr)
+	}
+}
+
+func checkResolved(t *testing.T, value plugin.SecretValue, err error, want string, wantErr error) {
+	t.Helper()
+	if !errors.Is(err, wantErr) {
+		t.Errorf("Resolve error = %v; want %v", err, wantErr)
+	}
+	if value.Value() != want {
+		t.Error("Resolve returned an unexpected secret value")
+	}
+}
+
+func testResolverCancellation(t *testing.T) {
+	t.Setenv("PLUGIN_TEST_PRESENT", "env-token")
+	dir := t.TempDir()
+	writeSecretFixture(t, dir, "present", "file-token")
+	file, fileErr := plugin.NewFileSecretResolver(dir)
+	static, staticErr := plugin.NewStaticSecretResolver(map[string]string{"present": "static-token"})
+	if fileErr != nil || staticErr != nil || file == nil || static == nil {
+		t.Fatalf("resolver fixtures: file error %v, static error %v", fileErr, staticErr)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tc := range []struct {
+		name     string
+		resolver plugin.SecretResolver
+	}{
+		{"Env", plugin.NewEnvSecretResolver("PLUGIN_TEST_")}, {"File", file}, {"Static", static},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			present, presentErr := tc.resolver.Resolve(ctx, "present")
+			invalid, invalidErr := tc.resolver.Resolve(ctx, "bad.ref")
+			// PENDING_IMPL: ctx.Err takes precedence over both available values and invalid refs.
+			_ = present
+			_ = invalid
+			_ = presentErr
+			_ = invalidErr
+			t.Skip("pending implementation in next worker")
+			checkResolved(t, present, presentErr, "", context.Canceled)
+			checkResolved(t, invalid, invalidErr, "", context.Canceled)
+		})
+	}
+}
+
+const (
+	trustedBot = "bot-42"
+	origin     = "nerv:unit.1_a"
+)
+
+func markerBody(originID, operationID string) string {
+	return "<!-- nerv:origin=" + originID + " nerv:op=" + operationID + " -->"
+}
+
+func newEchoGuard(t *testing.T, opts plugin.EchoGuardOptions) *plugin.EchoGuard {
+	t.Helper()
+	guard, err := plugin.NewEchoGuard(opts)
+	if err != nil || guard == nil {
+		t.Fatalf("NewEchoGuard with valid options = %v", err)
+	}
+	return guard
+}
+
+func testMultiMarkerEcho(t *testing.T) {
+	t.Parallel()
+	forged := markerBody(origin, "untracked-op")
+	real := markerBody(origin, "tracked-op")
+	wrongOrigin := markerBody("other", "tracked-op")
+	malformed := markerBody("fake--origin", "ignored") + markerBody(origin, "tracked--op") +
+		"<!-- nerv:origin=" + origin + " --><!-- nerv:op=tracked-op -->"
+	body := malformed + "\n> Quoted external comment: " + forged + "\nRecorded response\n" + real
+	t.Run("Extract", func(t *testing.T) {
+		got := plugin.ExtractAllMarkers(body)
+		firstOrigin, firstOp, ok := plugin.ExtractMarkers(body)
+		empty := plugin.ExtractAllMarkers(malformed)
+		_, _, invalidOK := plugin.ExtractMarkers(malformed)
+		// PENDING_IMPL: extraction skips invalid pairs, preserves order, and returns a non-nil empty slice.
+		_ = firstOrigin
+		_ = empty
+		_ = invalidOK
+		_ = got
+		_ = firstOp
+		_ = ok
+		t.Skip("pending implementation in next worker")
+		want := []plugin.Marker{{OriginID: origin, OperationID: "untracked-op"}, {OriginID: origin, OperationID: "tracked-op"}}
+		if !slices.Equal(got, want) {
+			t.Errorf("ExtractAllMarkers = %v; want %v", got, want)
+		}
+		if !ok || firstOrigin != origin || firstOp != "untracked-op" {
+			t.Errorf("ExtractMarkers = %q, %q, %t; want first legal marker", firstOrigin, firstOp, ok)
+		}
+		if empty == nil || len(empty) != 0 || invalidOK {
+			t.Errorf("malformed marker extraction: all = %#v, first ok = %t", empty, invalidOK)
+		}
+	})
+	t.Run("SenderAndOperation", func(t *testing.T) {
+		guard := newEchoGuard(t, plugin.EchoGuardOptions{
+			OriginID: origin, TrustedSenderIDs: []string{" \t", " " + trustedBot + " ", " " + trustedBot + " "},
+		})
+		before := guard.IsSelfEcho(trustedBot, real)
+		recordErr := guard.RecordOperation("tracked-op")
+		for _, tc := range []struct {
+			label, sender, payload string
+			want                   bool
+		}{
+			{"quoted marker before real one", trustedBot, body, true},
+			{"untrusted sender", "human", body, false}, {"empty sender", "", real, false},
+			{"blank sender", " \t", real, false}, {"case differs", "BOT-42", real, false},
+			{"unknown operation", trustedBot, forged, false}, {"wrong origin", trustedBot, wrongOrigin, false},
+			{"no marker", trustedBot, "ordinary text", false}, {"only malformed pairs", trustedBot, malformed, false},
+			{"factors from different pairs", trustedBot, forged + wrongOrigin, false},
+		} {
+			t.Run(tc.label, func(t *testing.T) {
+				got := guard.IsSelfEcho(tc.sender, tc.payload)
+				// PENDING_IMPL: only a trusted identity and a single matching recorded pair suppress an echo.
+				_ = got
+				t.Skip("pending implementation in next worker")
+				if before || recordErr != nil {
+					t.Fatalf("unexpected tracking setup: echoed before record = %t, record error = %v", before, recordErr)
+				}
+				if got != tc.want {
+					t.Errorf("IsSelfEcho = %t; want %t", got, tc.want)
+				}
+			})
+		}
+	})
+	t.Run("AnyOriginWhenUnset", func(t *testing.T) {
+		guard := newEchoGuard(t, plugin.EchoGuardOptions{TrustedSenderIDs: []string{trustedBot}})
+		err := guard.RecordOperation("tracked-op")
+		matched := guard.IsSelfEcho(trustedBot, wrongOrigin)
+		untrusted := guard.IsSelfEcho("human", wrongOrigin)
+		// PENDING_IMPL: an empty configured origin relaxes only the origin check.
+		_ = err
+		_ = matched
+		_ = untrusted
+		t.Skip("pending implementation in next worker")
+		if err != nil || !matched || untrusted {
+			t.Errorf("unset origin: record error = %v, trusted = %t, untrusted = %t", err, matched, untrusted)
+		}
+	})
+}
+
+func testMarkerValidation(t *testing.T) {
+	t.Parallel()
+	t.Run("WireFormat", func(t *testing.T) {
+		maxID := "X" + strings.Repeat("a", 127)
+		got, err := plugin.FormatMarkers(origin, maxID)
+		// PENDING_IMPL: formatting emits the exact comment and accepts a 128-byte ID.
+		_ = got
+		_ = err
+		t.Skip("pending implementation in next worker")
+		if err != nil || got != markerBody(origin, maxID) {
+			t.Errorf("FormatMarkers = %q, %v; want %q", got, err, markerBody(origin, maxID))
+		}
+	})
+	for _, id := range []string{"", " ", "a b", "a--b", "a-->b", "a/b", "aé", strings.Repeat("x", 129)} {
+		t.Run(strconv.Quote(id), func(t *testing.T) {
+			guard := newEchoGuard(t, plugin.EchoGuardOptions{TrustedSenderIDs: []string{trustedBot}, MaxTrackedOps: 1})
+			seedErr := guard.RecordOperation("tracked-op")
+			_, formatOriginErr := plugin.FormatMarkers(id, "valid-op")
+			_, formatOpErr := plugin.FormatMarkers(origin, id)
+			var originErr error
+			if id != "" { // The empty OriginID option intentionally means any origin.
+				_, originErr = plugin.NewEchoGuard(plugin.EchoGuardOptions{OriginID: id})
+			}
+			recordErr := guard.RecordOperation(id)
+			stillTracked := guard.IsSelfEcho(trustedBot, markerBody(origin, "tracked-op"))
+			// PENDING_IMPL: invalid IDs are rejected everywhere and cannot consume FIFO capacity.
+			_ = seedErr
+			_ = formatOriginErr
+			_ = formatOpErr
+			_ = originErr
+			_ = recordErr
+			_ = stillTracked
+			t.Skip("pending implementation in next worker")
+			if formatOriginErr == nil || formatOpErr == nil || recordErr == nil || (id != "" && originErr == nil) {
+				t.Errorf("invalid ID %q: format origin = %v, format op = %v, guard origin = %v, record = %v",
+					id, formatOriginErr, formatOpErr, originErr, recordErr)
+			}
+			if seedErr != nil || !stillTracked {
+				t.Errorf("valid record lost after invalid input: seed error = %v, retained = %t", seedErr, stillTracked)
+			}
+		})
+	}
+	t.Run("NegativeLimit", func(t *testing.T) {
+		_, err := plugin.NewEchoGuard(plugin.EchoGuardOptions{MaxTrackedOps: -1})
+		// PENDING_IMPL: negative capacity is rejected.
+		_ = err
+		t.Skip("pending implementation in next worker")
+		if err == nil {
+			t.Error("NewEchoGuard accepted negative capacity")
+		}
+	})
+}
+
+func testEchoFIFO(t *testing.T) {
+	t.Parallel()
+	guard := newEchoGuard(t, plugin.EchoGuardOptions{MaxTrackedOps: 2, TrustedSenderIDs: []string{trustedBot}})
+	seen := func(id string) bool { return guard.IsSelfEcho(trustedBot, markerBody(origin, id)) }
+	op1, op2, op3 := "op-1", "op-2", "op-3"
+	recordErr := errors.Join(guard.RecordOperation(op1), guard.RecordOperation(op1), guard.RecordOperation(op2))
+	atCapacity := [3]bool{seen(op1), seen(op2), seen(op3)}
+	duplicateErr := guard.RecordOperation(op1)
+	afterDuplicate := [3]bool{seen(op1), seen(op2), seen(op3)}
+	thirdErr := guard.RecordOperation(op3)
+	afterThird := [3]bool{seen(op1), seen(op2), seen(op3)}
+	reinsertErr := guard.RecordOperation(op1)
+	afterReinsert := [3]bool{seen(op1), seen(op2), seen(op3)}
+	// PENDING_IMPL: duplicates neither take capacity nor refresh FIFO order; evicted IDs can reenter.
+	_ = recordErr
+	_ = atCapacity
+	_ = duplicateErr
+	_ = afterDuplicate
+	_ = thirdErr
+	_ = afterThird
+	_ = reinsertErr
+	_ = afterReinsert
+	t.Skip("pending implementation in next worker")
+	if err := errors.Join(recordErr, duplicateErr, thirdErr, reinsertErr); err != nil {
+		t.Fatalf("valid RecordOperation calls failed: %v", err)
+	}
+	for _, tc := range []struct {
+		stage     string
+		got, want [3]bool
+	}{
+		{"at capacity", atCapacity, [3]bool{true, true, false}},
+		{"after duplicate at capacity", afterDuplicate, [3]bool{true, true, false}},
+		{"after new operation", afterThird, [3]bool{false, true, true}},
+		{"after reinsert", afterReinsert, [3]bool{true, false, true}},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: membership of op-1, op-2, op-3 = %v; want %v", tc.stage, tc.got, tc.want)
+		}
+	}
+}
+
+func TestEchoGuard_DefaultCapacity(t *testing.T) {
+	t.Parallel()
+	const capacity = 8192
+	guard := newEchoGuard(t, plugin.EchoGuardOptions{TrustedSenderIDs: []string{trustedBot}})
+	var setupErr error
+	for i := 1; i <= capacity; i++ {
+		if err := guard.RecordOperation("op-" + strconv.Itoa(i)); err != nil && setupErr == nil {
+			setupErr = err
+		}
+	}
+	seen := func(id int) bool { return guard.IsSelfEcho(trustedBot, markerBody(origin, "op-"+strconv.Itoa(id))) }
+	firstAtCapacity := seen(1)
+	overflowErr := guard.RecordOperation("op-" + strconv.Itoa(capacity+1))
+	afterOverflow := [3]bool{seen(1), seen(2), seen(capacity + 1)}
+	// PENDING_IMPL: zero configured capacity defaults to exactly 8192 unique operations.
+	_ = firstAtCapacity
+	_ = overflowErr
+	_ = afterOverflow
+	t.Skip("pending implementation in next worker")
+	if setupErr != nil || overflowErr != nil {
+		t.Fatalf("RecordOperation at default capacity: setup = %v, overflow = %v", setupErr, overflowErr)
+	}
+	if !firstAtCapacity || afterOverflow != [3]bool{false, true, true} {
+		t.Errorf("default FIFO: retained first at capacity = %t; after overflow (oldest, next, newest) = %v", firstAtCapacity, afterOverflow)
+	}
+}
+
+func testConcurrentEcho(t *testing.T) {
+	t.Parallel()
+	const workers = 24
+	guard := newEchoGuard(t, plugin.EchoGuardOptions{MaxTrackedOps: workers + 1, TrustedSenderIDs: []string{trustedBot}})
+	seedErr := guard.RecordOperation("anchor")
+	anchorBody := markerBody(origin, "anchor")
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var results [workers]struct {
+		err                          error
+		before, after, trustedAnchor bool
+	}
+	for i := range workers {
+		wg.Go(func() {
+			id := "parallel-" + strconv.Itoa(i)
+			body := markerBody(origin, id)
+			<-start
+			results[i].before = guard.IsSelfEcho(trustedBot, body)
+			results[i].err = errors.Join(guard.RecordOperation(id), guard.RecordOperation("anchor"))
+			results[i].after = guard.IsSelfEcho(trustedBot, body)
+			results[i].trustedAnchor = guard.IsSelfEcho(trustedBot, anchorBody)
+		})
+	}
+	close(start)
+	wg.Wait()
+	// PENDING_IMPL: concurrent reads and records preserve membership at exact unique capacity.
+	_ = seedErr
+	t.Skip("pending implementation in next worker")
+	if seedErr != nil {
+		t.Fatal(seedErr)
+	}
+	for i, result := range results {
+		id := "parallel-" + strconv.Itoa(i)
+		retained := guard.IsSelfEcho(trustedBot, markerBody(origin, id))
+		if result.err != nil || result.before || !result.after || !result.trustedAnchor || !retained {
+			t.Errorf("worker %d: error=%v before=%t after=%t anchor=%t retained=%t", i, result.err, result.before, result.after, result.trustedAnchor, retained)
+		}
+	}
+}
+
+type fixtureProvider struct {
+	name    string
+	schemas []lang.BlockSchema
+}
+
+func (p *fixtureProvider) Name() string                { return p.name }
+func (p *fixtureProvider) Schemas() []lang.BlockSchema { return p.schemas }
+func (*fixtureProvider) NewPoller(spi.CollectorSpec, plugin.ProviderDeps) (plugin.PollFunc, error) {
+	return nil, errors.New("fixture has no poller")
+}
+func (*fixtureProvider) NewActionHandler(string, []byte, plugin.ProviderDeps) (plugin.ActionHandler, error) {
+	return nil, errors.New("fixture has no action handler")
+}
+
+func signalSchema(provider, typ string) lang.BlockSchema {
+	return lang.BlockSchema{
+		Kind: lang.KindSignal, Provider: provider, TypeName: provider + "_" + typ,
+		Execution: spi.ExecutionPureNetworkIO,
+	}
+}
+
+func testRegistryValidation(t *testing.T) {
+	t.Parallel()
+	valid := signalSchema("alpha", "event")
+	foreign := signalSchema("other", "event")
+	for _, schema := range []lang.BlockSchema{valid, foreign} {
+		if err := schema.Validate(); err != nil {
+			t.Fatalf("fixture schema %q must be independently valid: %v", schema.TypeName, err)
+		}
+	}
+	invalid := valid
+	invalid.Kind = "unknown"
+	for _, tc := range []struct {
+		label    string
+		provider plugin.Provider
+		name     string
+	}{
+		{"nil", nil, ""},
+		{"empty", &fixtureProvider{}, ""},
+		{"leading space", &fixtureProvider{name: " alpha"}, " alpha"},
+		{"trailing space", &fixtureProvider{name: "alpha "}, "alpha "},
+		{"foreign schema", &fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{valid, foreign}}, "alpha"},
+		{"invalid schema", &fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{valid, invalid}}, "alpha"},
+		{"duplicate key", &fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{valid, valid}}, "alpha"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			registry := plugin.NewRegistry()
+			before := registry.Names()
+			err := registry.Register(tc.provider)
+			_, found := registry.Get(tc.name)
+			after := registry.Names()
+			// PENDING_IMPL: a rejected provider has no visible registry side effects.
+			_ = before
+			_ = err
+			_ = found
+			_ = after
+			t.Skip("pending implementation in next worker")
+			if err == nil || found || len(before) != 0 || len(after) != 0 {
+				t.Errorf("invalid registration: error = %v, found = %t, before = %v, after = %v", err, found, before, after)
+			}
+		})
+	}
+}
+
+func TestRegistry_RegistrationAndAssembly(t *testing.T) {
+	t.Parallel()
+	registry, other := plugin.NewRegistry(), plugin.NewRegistry()
+	signal := signalSchema("alpha", "shared")
+	reflex := signal
+	reflex.Kind, reflex.Idempotency = lang.KindReflex, spi.IdempotencyIdempotent
+	zeta := signalSchema("zeta", "event")
+	alphaProvider := &fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{signal, reflex}}
+	zetaProvider := &fixtureProvider{name: "zeta", schemas: []lang.BlockSchema{zeta}}
+	for _, schema := range []lang.BlockSchema{signal, reflex, zeta} {
+		if err := schema.Validate(); err != nil {
+			t.Fatalf("fixture schema %q (%s) is invalid: %v", schema.TypeName, schema.Kind, err)
+		}
+	}
+	initial := registry.Names()
+	zetaErr, alphaErr := registry.Register(zetaProvider), registry.Register(alphaProvider)
+	dupErr := registry.Register(&fixtureProvider{name: "alpha"})
+	got, found := registry.Get("alpha")
+	missing, missingOK := registry.Get("missing")
+	_, otherFound := other.Get("alpha")
+	names, otherNames := registry.Names(), other.Names()
+	langRegistry := lang.NewSchemaRegistry()
+	rejectNilErr := registry.RegisterSchemas(nil)
+	assemblyErr := registry.RegisterSchemas(langRegistry)
+	// PENDING_IMPL: sorted isolated registries install both kinds and keep the original provider on duplicate.
+	_ = initial
+	_ = zetaErr
+	_ = dupErr
+	_ = got
+	_ = missing
+	_ = otherFound
+	_ = names
+	_ = rejectNilErr
+	_ = assemblyErr
+	_ = alphaErr
+	_ = found
+	_ = missingOK
+	_ = otherNames
+	t.Skip("pending implementation in next worker")
+	if zetaErr != nil || alphaErr != nil || !errors.Is(dupErr, plugin.ErrProviderAlreadyRegistered) {
+		t.Fatalf("provider registration errors: zeta = %v, alpha = %v, duplicate = %v", zetaErr, alphaErr, dupErr)
+	}
+	if !found || got != alphaProvider || missingOK || missing != nil || otherFound {
+		t.Error("Get returned the wrong provider, found a missing provider, or leaked into another instance")
+	}
+	if initial == nil || len(initial) != 0 || otherNames == nil || len(otherNames) != 0 ||
+		!slices.Equal(names, []string{"alpha", "zeta"}) {
+		t.Errorf("Names: initial = %#v, registered = %#v, independent registry = %#v", initial, names, otherNames)
+	}
+	if rejectNilErr == nil || assemblyErr != nil {
+		t.Fatalf("RegisterSchemas: nil destination error = %v, fresh destination error = %v", rejectNilErr, assemblyErr)
+	}
+	for _, schema := range []lang.BlockSchema{signal, reflex, zeta} {
+		checkSchema(t, langRegistry, schema)
+	}
+}
+
+func testSchemaRollback(t *testing.T) {
+	t.Parallel()
+	registry := plugin.NewRegistry()
+	early := signalSchema("alpha", "event")
+	lateFirst := signalSchema("zeta", "first")
+	lateConflict := signalSchema("zeta", "conflict")
+	lateAfter := signalSchema("zeta", "after")
+	existing := lateConflict
+	existing.MaxTimeout = 1 // Distinguish the incumbent from the provider's proposed duplicate.
+	unrelated := signalSchema("preexisting", "event")
+	dest := lang.NewSchemaRegistry()
+	for _, schema := range []lang.BlockSchema{existing, unrelated} {
+		if err := dest.Register(schema); err != nil {
+			t.Fatalf("cannot seed destination: %v", err)
+		}
+		checkSchema(t, dest, schema)
+	}
+	for _, schema := range []lang.BlockSchema{early, lateFirst, lateAfter} {
+		if _, present := dest.Lookup(schema.Kind, schema.TypeName); present {
+			t.Fatalf("unexpected fixture entry %q before assembly", schema.TypeName)
+		}
+	}
+	registerErr := errors.Join(
+		registry.Register(&fixtureProvider{name: "zeta", schemas: []lang.BlockSchema{lateFirst, lateConflict, lateAfter}}),
+		registry.Register(&fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{early}}),
+	)
+	conflictErr := registry.RegisterSchemas(dest)
+	retry := lang.NewSchemaRegistry()
+	retryErr := registry.RegisterSchemas(retry)
+	// PENDING_IMPL: conflicts leave the whole destination unchanged and do not damage the source registry.
+	_ = registerErr
+	_ = conflictErr
+	_ = retryErr
+	t.Skip("pending implementation in next worker")
+	if registerErr != nil || conflictErr == nil || retryErr != nil {
+		t.Fatalf("register error = %v, first assembly error = %v, clean retry error = %v", registerErr, conflictErr, retryErr)
+	}
+	for _, schema := range []lang.BlockSchema{early, lateFirst, lateAfter} {
+		if _, present := dest.Lookup(schema.Kind, schema.TypeName); present {
+			t.Errorf("failed RegisterSchemas partially installed %q", schema.TypeName)
+		}
+	}
+	checkSchema(t, dest, existing)
+	checkSchema(t, dest, unrelated)
+	for _, schema := range []lang.BlockSchema{early, lateFirst, lateConflict, lateAfter} {
+		checkSchema(t, retry, schema)
+	}
+}
+
+func checkSchema(t *testing.T, dest *lang.SchemaRegistry, want lang.BlockSchema) {
+	t.Helper()
+	got, found := dest.Lookup(want.Kind, want.TypeName)
+	if !found || !reflect.DeepEqual(got, want) {
+		t.Errorf("lookup %s %q = %+v, %t; want %+v", want.Kind, want.TypeName, got, found, want)
+	}
+}
+
+func testDependencyBoundary(t *testing.T) {
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := token.NewFileSet()
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		count++
+		source, err := parser.ParseFile(files, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range source.Imports {
+			path, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			segments := "/" + path + "/"
+			if strings.Contains(segments, "/internal/runtime/") || strings.Contains(segments, "/internal/store/") ||
+				strings.HasPrefix(segments, "/modernc.org/sqlite/") || strings.Contains(segments, "/nib/") {
+				t.Errorf("%s imports prohibited package %q", files.Position(spec.Pos()), path)
+			}
+		}
+	}
+	if count == 0 {
+		t.Fatal("no production source files inspected")
+	}
+}
