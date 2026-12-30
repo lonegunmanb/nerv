@@ -133,14 +133,6 @@ func requirePlan(t *testing.T, r result, path string, nibRequired bool) *lang.Co
 	return plan
 }
 
-// The opt-in runs the pending contracts against the scaffold for red-first verification.
-func pendingCLI(t *testing.T) {
-	t.Helper()
-	if os.Getenv("NERV_TEST_PENDING_CLI") != "1" {
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -219,8 +211,6 @@ func TestCLI_ExitCodes(t *testing.T) {
 		dir := configDir(t, minimalHCL)
 		fixturePlan(t, dir, lang.NewSchemaRegistry(), false)
 		r := runCLI(t.Context(), cli.Options{}, "validate", dir, "--json")
-		// PENDING_IMPL: successful validation emits a single uncontaminated JSON object.
-		pendingCLI(t)
 		requireValid(t, r)
 	})
 	t.Run("empty and missing directories", testDirectoryExitCodes)
@@ -239,8 +229,6 @@ func testDirectoryExitCodes(t *testing.T) {
 			}
 			emptyResult := runCLI(t.Context(), cli.Options{}, configArgs(command, empty, out)...)
 			missingResult := runCLI(t.Context(), cli.Options{}, configArgs(command, missing, out)...)
-			// PENDING_IMPL: no config is exit 2; directory I/O is exit 1.
-			pendingCLI(t)
 			emptyResult.requireError(t, 2)
 			missingResult.requireError(t, 1)
 			requireAbsent(t, out)
@@ -286,8 +274,6 @@ func testStaticDiagnostics(t *testing.T) {
 				machine := runCLI(t.Context(), cli.Options{}, configArgs(command, dir, path, "--json")...)
 				requireAbsent(t, path)
 				text := runCLI(t.Context(), cli.Options{}, configArgs(command, dir, path)...)
-				// PENDING_IMPL: only the requested channel carries diagnostics; invalid plans are not written.
-				pendingCLI(t)
 				requireRejected(t, machine, command, tc.marker)
 				text.requireError(t, 2)
 				if count := strings.Count(strings.ToLower(text.stderr), strings.ToLower(tc.marker)); count != 1 {
@@ -318,8 +304,6 @@ func testNibFlagIsolation(t *testing.T) {
 					requireAbsent(t, blocked)
 				}
 			}
-			// PENDING_IMPL: default and explicit false both fail closed after an opt-in invocation.
-			pendingCLI(t)
 			requireValid(t, v)
 			requirePlan(t, p, allowed, true)
 			for i, r := range rejected {
@@ -358,8 +342,6 @@ reflex "fixture_act" "b" {
 	valid := runCLI(t.Context(), opts, "validate", dir, "--json")
 	first := runCLI(t.Context(), opts, "plan", dir, "--out", old, "--json")
 	second := runCLI(t.Context(), opts, "plan", dir, "--out", missing, "--json")
-	// PENDING_IMPL: compilation rejects a synchronous cycle without creating or replacing an archive.
-	pendingCLI(t)
 	requireValid(t, valid)
 	requireRejected(t, first, "plan", "cycle")
 	requireRejected(t, second, "plan", "cycle")
@@ -379,8 +361,6 @@ func testPlanWriteFailure(t *testing.T) {
 	sentinel := filepath.Join(target, "sentinel")
 	writeFile(t, sentinel, []byte("must survive"))
 	r := runCLI(t.Context(), cli.Options{}, "plan", dir, "--out", target, "--json")
-	// PENDING_IMPL: failed final write is a runtime error and cleans its staging file.
-	pendingCLI(t)
 	r.requireError(t, 1)
 	if got := string(readFile(t, sentinel)); got != "must survive" {
 		t.Fatalf("failed write changed the destination: %q", got)
@@ -400,8 +380,6 @@ func testCanceledCompilation(t *testing.T) {
 	cancel()
 	v := runCLI(ctx, cli.Options{}, "validate", dir, "--json")
 	p := runCLI(ctx, cli.Options{}, "plan", dir, "--out", path, "--json")
-	// PENDING_IMPL: canceled validate and plan forward the context and report exit 1.
-	pendingCLI(t)
 	for _, r := range []result{v, p} {
 		r.requireError(t, 1)
 		if !strings.Contains(r.stderr, context.Canceled.Error()) {
@@ -446,8 +424,6 @@ func testReplayFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := replay.NewFakeActionRunner()
 			r := replayCLI(t, cli.Options{Runner: runner}, tc.archive, tc.file, tc.flags...)
-			// PENDING_IMPL: only the defective input fails; no action reaches the injected runner.
-			pendingCLI(t)
 			r.requireError(t, tc.code)
 			if got := runner.Recorded(); len(got) != 0 {
 				t.Fatalf("replay failure dispatched actions: %+v", got)
@@ -492,8 +468,6 @@ func testDirBlobStore(t *testing.T) {
 	t.Run("reads canonical digest", func(t *testing.T) {
 		got, getErr := store.Get(t.Context(), digest)
 		ref, statErr := store.Stat(t.Context(), digest)
-		// PENDING_IMPL: both read methods resolve a valid digest to the same file.
-		pendingCLI(t)
 		wantRef := spi.BlobRef{Digest: digest, SizeBytes: int64(len(body)), ContentType: "application/octet-stream"}
 		if getErr != nil || statErr != nil || !bytes.Equal(got, body) || ref != wantRef {
 			t.Fatalf("Get=(%q,%v) Stat=(%+v,%v); want (%q,%+v)", got, getErr, ref, statErr, body, wantRef)
@@ -506,8 +480,6 @@ func testDirBlobStore(t *testing.T) {
 			t.Run(invalid, func(t *testing.T) {
 				got, getErr := store.Get(t.Context(), invalid)
 				ref, statErr := store.Stat(t.Context(), invalid)
-				// PENDING_IMPL: validation rejects malformed digests before filesystem lookup.
-				pendingCLI(t)
 				if getErr == nil || statErr == nil || len(got) != 0 || ref != (spi.BlobRef{}) ||
 					errors.Is(getErr, os.ErrNotExist) || errors.Is(statErr, os.ErrNotExist) {
 					t.Fatalf("invalid digest %q reached the filesystem or returned data: Get=(%q,%v) Stat=(%+v,%v)", invalid, got, getErr, ref, statErr)
@@ -534,8 +506,6 @@ func testDirBlobStore(t *testing.T) {
 		cancel()
 		got, getErr := store.Get(ctx, digest)
 		ref, statErr := store.Stat(ctx, digest)
-		// PENDING_IMPL: canceling the context prevents either read from accessing an existing blob.
-		pendingCLI(t)
 		if !errors.Is(getErr, context.Canceled) || !errors.Is(statErr, context.Canceled) || len(got) != 0 || ref != (spi.BlobRef{}) {
 			t.Fatalf("canceled Get=(%q,%v) Stat=(%+v,%v)", got, getErr, ref, statErr)
 		}
@@ -574,8 +544,6 @@ func testClaimCheck(t *testing.T) {
 	opts := cli.Options{Runner: blockedRunner}
 	bad := replayCLI(t, opts, archive, stream, "--blobs-dir", blobDir)
 	missing := replayCLI(t, opts, archive, stream)
-	// PENDING_IMPL: replay hydrates the matching file and rejects missing or mismatched blobs before dispatch.
-	pendingCLI(t)
 	assertHandoff(t, report(t, ok, plan.PlanRevision), "run-207")
 	assertSingleAction(t, runner.Recorded(), "sofa_new_run")
 	bad.requireError(t, 1)
@@ -611,8 +579,6 @@ func TestCLI_BinarySmoke(t *testing.T) {
 		stderr.Reset()
 		validate.Stdout, validate.Stderr = &stdout, &stderr
 		err := validate.Run()
-		// PENDING_IMPL: the executable validates a real file in the current directory.
-		pendingCLI(t)
 		if err != nil {
 			t.Fatalf("nerv validate: %v; stdout=%q stderr=%q", err, &stdout, &stderr)
 		}
@@ -658,8 +624,6 @@ func runMilestone(t *testing.T, source string, cases ...milestoneCase) {
 				t.Fatalf("replay fixture rejected: %v", err)
 			}
 			tc.check(t, want, fixtureRunner.Recorded())
-			// PENDING_IMPL: the same rules and events close the loop through validate, plan, and replay.
-			pendingCLI(t)
 			requireValid(t, v)
 			actual := requirePlan(t, p, archive, false)
 			tc.check(t, report(t, r, actual.PlanRevision), runner.Recorded())

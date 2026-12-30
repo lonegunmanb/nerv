@@ -2,13 +2,18 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 
+	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/spf13/cobra"
+	"github.com/zclconf/go-cty/cty"
 )
 
 const (
@@ -79,11 +84,131 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return Execute(ctx, args, stdout, stderr, Options{})
 }
 
-// DefaultStep1Registry is the placeholder for the Step 1 schema registrations.
-func DefaultStep1Registry() *lang.SchemaRegistry { return lang.NewSchemaRegistry() }
+func writeJSON(w io.Writer, value any) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(value)
+}
 
-var errPending = errors.New("nerv: pending implementation")
+func diagnosticItems(diags hcl.Diagnostics) []DiagnosticItem {
+	items := make([]DiagnosticItem, 0, len(diags))
+	for _, diag := range diags {
+		if diag == nil {
+			continue
+		}
+		items = append(items, DiagnosticItem{
+			Severity: diagnosticSeverity(diag.Severity),
+			Summary:  diag.Summary,
+			Detail:   diag.Detail,
+		})
+	}
+	return items
+}
 
-func pendingCommand(*cobra.Command, []string) error {
-	return &ExitError{Code: ExitRuntimeError, Err: errPending}
+func diagnosticSeverity(severity hcl.DiagnosticSeverity) string {
+	switch severity {
+	case hcl.DiagWarning:
+		return "warning"
+	case hcl.DiagError:
+		return "error"
+	default:
+		return "invalid"
+	}
+}
+
+// DefaultStep1Registry returns a fresh deterministic registry for the Step 1
+// schemas used by the validate, plan, and replay subcommands.
+func DefaultStep1Registry() *lang.SchemaRegistry {
+	reg := lang.NewSchemaRegistry()
+	schemas := append(step1PureNetworkSchemas(), step1OffloadSchemas()...)
+	for _, schema := range schemas {
+		if err := reg.Register(schema); err != nil {
+			panic(fmt.Sprintf("cli: register default step 1 schema %s/%s: %v", schema.Kind, schema.TypeName, err))
+		}
+	}
+	return reg
+}
+
+func step1PureNetworkSchemas() []lang.BlockSchema {
+	str, num, boolean := cty.String, cty.Number, cty.Bool
+	merge := step1Schema(lang.KindReflex, "github_merge_pr", map[string]cty.Type{
+		"repo": str, "pr_number": num, "expected_head_sha": str, "verify_labels": cty.List(str), "merge_method": str,
+	}, nil)
+	merge.Idempotency = spi.IdempotencyReconcilable
+	return []lang.BlockSchema{
+		step1Schema(lang.KindSignal, "sofa_run_event",
+			map[string]cty.Type{"run_id": str},
+			map[string]cty.Type{"run_id": str, "status": str, "terminal_at": str}),
+		step1Schema(lang.KindSignal, "github_pr_state",
+			map[string]cty.Type{"repo": str},
+			map[string]cty.Type{"pr_number": num, "updated_at_seq": num, "head_sha": str, "state": str, "labels": cty.List(str)}),
+		step1Schema(lang.KindSignal, "github_checks_rollup",
+			map[string]cty.Type{"repo": str},
+			map[string]cty.Type{"pr_number": num, "check_eval_seq": num, "head_sha": str, "all_required_passed": boolean}),
+		step1Schema(lang.KindSignal, "github_pr_review",
+			map[string]cty.Type{"repo": str, "reviewer": str},
+			map[string]cty.Type{"pr_number": num, "submitted_at_seq": num, "commit_sha": str, "verdict": str}),
+		step1Schema(lang.KindSignal, "mail_message",
+			map[string]cty.Type{"folder": str},
+			map[string]cty.Type{"body": str, "extracted_order_id": str, "occurred_at": str, "artifact_ref": str}),
+		step1Schema(lang.KindSignal, "logistics_carrier_event",
+			map[string]cty.Type{"region": str},
+			map[string]cty.Type{"order_id": str, "status": str, "status_seq": num, "occurred_at": str, "artifact_ref": str}),
+		step1Schema(lang.KindSignal, "erp_goods_receipt",
+			map[string]cty.Type{"warehouse_group": str},
+			map[string]cty.Type{"order_id": str, "occurred_at": str, "artifact_ref": str}),
+		step1Schema(lang.KindSignal, "github_issue_comment",
+			map[string]cty.Type{"repo": str},
+			map[string]cty.Type{"author_role": str, "body": str, "issue_number": num}),
+		step1JudgeSchema(),
+		step1Schema(lang.KindReflex, "github_issue_comment",
+			map[string]cty.Type{"repo": str, "issue_number": num, "body": str}, nil),
+		merge,
+		step1Schema(lang.KindReflex, "sofa_new_run",
+			map[string]cty.Type{"plan_file": str, "envs": cty.Map(str), "module_source": str, "variables": cty.Map(str)},
+			map[string]cty.Type{"run_id": str, "observed_at": str, "issue_number": num}),
+		step1Schema(lang.KindReflex, "mail_send_alert",
+			map[string]cty.Type{"to": cty.List(str), "subject": str, "attachments": cty.List(str)}, nil),
+	}
+}
+
+func step1OffloadSchemas() []lang.BlockSchema {
+	task := step1Schema(lang.KindTask, "nib_inspect_repo", nil, nil)
+	task.Execution = spi.ExecutionComplexOffload
+	task.MaxTimeout = 120 * time.Second
+	reflex := step1Schema(lang.KindReflex, "nib_run_task", map[string]cty.Type{"payload": cty.String}, nil)
+	reflex.Idempotency = spi.IdempotencyNonReplayable
+	reflex.Execution = spi.ExecutionComplexOffload
+	return []lang.BlockSchema{task, reflex}
+}
+
+func step1JudgeSchema() lang.BlockSchema {
+	schema := step1Schema(lang.KindJudge, "typesafe_noul", map[string]cty.Type{
+		"text":      cty.String,
+		"questions": cty.Map(cty.String),
+	}, nil)
+	schema.DynamicAnswerAttr = "questions"
+	schema.DynamicAnswerKind = lang.AnswerProb
+	return schema
+}
+
+func step1Schema(kind lang.BlockKind, typ string, attrs, outputs map[string]cty.Type) lang.BlockSchema {
+	provider, _, _ := strings.Cut(typ, "_")
+	schema := lang.BlockSchema{
+		Kind:      kind,
+		Provider:  provider,
+		TypeName:  typ,
+		Execution: spi.ExecutionPureNetworkIO,
+		Outputs:   outputs,
+	}
+	if kind == lang.KindReflex {
+		schema.Idempotency = spi.IdempotencyIdempotent
+	}
+	if len(attrs) > 0 {
+		schema.Attributes = make(map[string]lang.AttrSchema, len(attrs))
+		for name, attrType := range attrs {
+			schema.Attributes[name] = lang.AttrSchema{Name: name, Type: attrType}
+		}
+	}
+	return schema
 }

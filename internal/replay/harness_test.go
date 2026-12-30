@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -274,14 +275,15 @@ func testReplayPermutations(t *testing.T) {
 		t.Fatalf("permutation count: %d", len(matrix))
 	}
 	reports, errs := make([]replay.ReplayReport, len(matrix)), make([]error, len(matrix))
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	budget := replayPermutationBudget()
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	for i, perm := range matrix {
 		reports[i], errs[i] = runReplayFixture(t, ctx, cfg, perm.records, perm.wire)
 	}
 	deadlineErr := ctx.Err()
 	cancel()
 	if deadlineErr != nil {
-		t.Fatalf("all 24 replays must finish in <100 ms: %v", deadlineErr)
+		t.Fatalf("all 24 replays must finish within %s: %v", budget, deadlineErr)
 	}
 	want := replayJSON(t, reports[0])
 	for i, report := range reports {
@@ -293,6 +295,17 @@ func testReplayPermutations(t *testing.T) {
 		}
 	}
 	checkShipmentReport(t, cfg.Plan.PlanRevision, reports[0])
+}
+
+func replayPermutationBudget() time.Duration {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "-race" && setting.Value == "true" {
+				return time.Second
+			}
+		}
+	}
+	return 100 * time.Millisecond
 }
 
 func checkShipmentReport(t *testing.T, revision string, got replay.ReplayReport) {
