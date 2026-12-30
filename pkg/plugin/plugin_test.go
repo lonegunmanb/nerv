@@ -3,6 +3,7 @@ package plugin_test
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/tools/go/packages"
+
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
@@ -30,7 +33,7 @@ func TestPluginSDK_Adversarial(t *testing.T) {
 	// Probe 2: SecretRef, MarkerValidation, and FIFO cover hostile input and quota collisions.
 	// Probe 3: ResolverCancellation, ResolverIO, and RegistryValidation use real public entrypoints.
 	// Probe 4: SchemaRollback, StaticCopy, and ConcurrentEcho cover failed writes, aliasing, and races.
-	// Probe 5: DependencyBoundary parses production imports; Redaction and ResolverIO cross real I/O seams.
+	// Probe 5: DependencyBoundary parses production imports; ExternalProviderBoundary type-checks an external module; Redaction and ResolverIO cross real I/O seams.
 	t.Run("Redaction", testSecretRedaction)
 	t.Run("MultiMarkerEcho", testMultiMarkerEcho)
 	t.Run("SecretRef", testSecretRef)
@@ -47,6 +50,7 @@ func TestPluginSDK_Adversarial(t *testing.T) {
 	t.Run("StaticCopy", testStaticResolver)
 	t.Run("ConcurrentEcho", testConcurrentEcho)
 	t.Run("DependencyBoundary", testDependencyBoundary)
+	t.Run("ExternalProviderBoundary", testExternalProviderBoundary)
 }
 
 func testSecretRedaction(t *testing.T) {
@@ -64,9 +68,6 @@ func testSecretRedaction(t *testing.T) {
 	} {
 		t.Run(tc.verb, func(t *testing.T) {
 			got := fmt.Sprintf(tc.verb, secret)
-			// PENDING_IMPL: every fmt verb emits the same literal redaction.
-			_ = got
-			t.Skip("pending implementation in next worker")
 			if got != tc.want {
 				t.Errorf("format %s did not emit literal redaction", tc.verb)
 			}
@@ -85,19 +86,6 @@ func testSecretRedaction(t *testing.T) {
 			Credential string `json:"credential"`
 		}
 		logErr := json.Unmarshal(log.Bytes(), &record)
-		// PENDING_IMPL: value receivers redact fields, direct calls, JSON, Text, and slog.
-		_ = nestedFmt
-		_ = directString
-		_ = directLog
-		_ = jsonValue
-		_ = jsonNested
-		_ = text
-		_ = logErr
-		_ = goString
-		_ = jsonErr
-		_ = nestedErr
-		_ = textErr
-		t.Skip("pending implementation in next worker")
 		if nestedFmt != "{Secret:"+redacted+"}" || directString != redacted || goString != redacted {
 			t.Error("nested fmt, String, or GoString did not redact")
 		}
@@ -111,6 +99,32 @@ func testSecretRedaction(t *testing.T) {
 		}
 		if textErr != nil || string(text) != redacted {
 			t.Error("MarshalText did not emit literal redaction")
+		}
+	})
+	t.Run("PrivateField", func(t *testing.T) {
+		const privateRaw = "synthetic-private-credential-29"
+		type clientConfig struct {
+			credential plugin.SecretValue
+		}
+		cfg := clientConfig{credential: plugin.NewSecretValue(privateRaw)}
+		hexToken := hex.EncodeToString([]byte(privateRaw))
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X"} {
+			out := fmt.Sprintf(verb, cfg)
+			if strings.Contains(out, privateRaw) || strings.Contains(strings.ToLower(out), hexToken) {
+				t.Errorf("%s leaked a private SecretValue field: %q", verb, out)
+			}
+		}
+		var log bytes.Buffer
+		slog.New(slog.NewJSONHandler(&log, nil)).Info("client", slog.Any("config", cfg))
+		if strings.Contains(log.String(), privateRaw) {
+			t.Errorf("slog leaked a private SecretValue field: %s", log.String())
+		}
+		if cfg.credential.Value() != privateRaw {
+			t.Error("Value() did not preserve the private credential")
+		}
+		var zero plugin.SecretValue
+		if zero.Value() != "" || fmt.Sprintf("%+v", zero) != redacted {
+			t.Errorf("zero SecretValue: Value=%q, format=%q", zero.Value(), fmt.Sprintf("%+v", zero))
 		}
 	})
 }
@@ -129,10 +143,6 @@ func testSecretRef(t *testing.T) {
 	} {
 		t.Run(strconv.Quote(tc.ref), func(t *testing.T) {
 			got, err := plugin.ParseSecretRef(tc.ref)
-			// PENDING_IMPL: strict segment grammar and name alphabet/length.
-			_ = got
-			_ = err
-			t.Skip("pending implementation in next worker")
 			if tc.want == "" {
 				if !errors.Is(err, plugin.ErrInvalidSecretRef) {
 					t.Errorf("ParseSecretRef(%q) error = %v; want ErrInvalidSecretRef", tc.ref, err)
@@ -141,6 +151,55 @@ func testSecretRef(t *testing.T) {
 				t.Errorf("ParseSecretRef(%q) = %q, %v; want %q", tc.ref, got, err, tc.want)
 			}
 		})
+	}
+	t.Run("InvalidRefRedaction", func(t *testing.T) {
+		fixtures := []struct{ label, ref string }{
+			{"long PAT", "github_pat_QC_ONLY_" + strings.Repeat("x", 74)},
+			{"dotted bearer", "eyJhbGciOiJIUzI1NiJ9." + strings.Repeat("A", 80) + ".signature"},
+		}
+		dir := t.TempDir()
+		file, fileErr := plugin.NewFileSecretResolver(dir)
+		static, staticErr := plugin.NewStaticSecretResolver(map[string]string{"present": "value"})
+		if fileErr != nil || staticErr != nil || file == nil || static == nil {
+			t.Fatalf("resolver fixtures: file error %v, static error %v", fileErr, staticErr)
+		}
+		env := plugin.NewEnvSecretResolver("QC_")
+		for _, fixture := range fixtures {
+			t.Run(fixture.label, func(t *testing.T) {
+				_, parseErr := plugin.ParseSecretRef(fixture.ref)
+				checkInvalidSecretRefError(t, parseErr, fixture.ref)
+				for _, tc := range []struct {
+					name     string
+					resolver plugin.SecretResolver
+				}{
+					{"Env", env}, {"File", file}, {"Static", static},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						got, resolveErr := tc.resolver.Resolve(t.Context(), fixture.ref)
+						checkInvalidSecretRefError(t, resolveErr, fixture.ref)
+						if got.Value() != "" {
+							t.Error("Resolve returned a nonempty secret for an invalid reference")
+						}
+					})
+				}
+				_, staticKeyErr := plugin.NewStaticSecretResolver(map[string]string{fixture.ref: "value"})
+				checkInvalidSecretRefError(t, staticKeyErr, fixture.ref)
+			})
+		}
+	})
+}
+
+func checkInvalidSecretRefError(t *testing.T, err error, submitted string) {
+	t.Helper()
+	if !errors.Is(err, plugin.ErrInvalidSecretRef) {
+		t.Errorf("error = %v; want ErrInvalidSecretRef", err)
+	}
+	if err == nil {
+		t.Fatal("expected an invalid secret reference error")
+	}
+	printable := fmt.Sprintf("%v %+v %#v %q", err, err, err, err)
+	if strings.Contains(printable, submitted) {
+		t.Errorf("error leaked the submitted reference: %q", printable)
 	}
 }
 
@@ -176,10 +235,6 @@ func testEnvResolver(t *testing.T) {
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			got, err := tc.resolver.Resolve(t.Context(), tc.ref)
-			// PENDING_IMPL: env lookup uses normalized names and the documented errors.
-			_ = got
-			_ = err
-			t.Skip("pending implementation in next worker")
 			checkResolved(t, got, err, tc.want, tc.wantErr)
 		})
 	}
@@ -206,22 +261,47 @@ func testFileResolver(t *testing.T) {
 	} {
 		t.Run(tc.ref, func(t *testing.T) {
 			got, err := resolver.Resolve(t.Context(), tc.ref)
-			// PENDING_IMPL: file resolution trims only trailing line endings and validates refs.
-			_ = got
-			_ = err
-			t.Skip("pending implementation in next worker")
 			checkResolved(t, got, err, tc.want, tc.wantErr)
 		})
 	}
 	t.Run("RejectBlankDirectory", func(t *testing.T) {
 		_, emptyErr := plugin.NewFileSecretResolver("")
 		_, blankErr := plugin.NewFileSecretResolver(" \t")
-		// PENDING_IMPL: empty and whitespace-only paths never fall back to the working directory.
-		_ = emptyErr
-		_ = blankErr
-		t.Skip("pending implementation in next worker")
 		if emptyErr == nil || blankErr == nil {
 			t.Error("NewFileSecretResolver accepted an empty or whitespace-only path")
+		}
+	})
+	t.Run("ExactDirectoryAndWhitespaceContents", func(t *testing.T) {
+		root := t.TempDir()
+		plain := filepath.Join(root, "secrets")
+		spaced := filepath.Join(root, "secrets\u00a0")
+		if err := os.Mkdir(plain, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(spaced, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeSecretFixture(t, plain, "token", "wrong")
+		writeSecretFixture(t, spaced, "token", "right")
+		writeSecretFixture(t, plain, "legacy-password", " \t\r\n")
+		writeSecretFixture(t, plain, "crlf-only", "\r\n")
+		padded, paddedErr := plugin.NewFileSecretResolver(spaced)
+		regular, regularErr := plugin.NewFileSecretResolver(plain)
+		if paddedErr != nil || regularErr != nil || padded == nil || regular == nil {
+			t.Fatalf("resolver fixtures: padded error %v, regular error %v", paddedErr, regularErr)
+		}
+		token, tokenErr := padded.Resolve(t.Context(), "token")
+		password, passwordErr := regular.Resolve(t.Context(), "legacy-password")
+		crlfOnly, crlfErr := regular.Resolve(t.Context(), "crlf-only")
+		checkResolved(t, token, tokenErr, "right", nil)
+		checkResolved(t, password, passwordErr, " \t", nil)
+		checkResolved(t, crlfOnly, crlfErr, "", plugin.ErrSecretNotFound)
+	})
+	t.Run("ZeroValue", func(t *testing.T) {
+		var zero plugin.FileSecretResolver
+		got, err := zero.Resolve(t.Context(), "token")
+		if err == nil || got.Value() != "" {
+			t.Errorf("zero FileSecretResolver.Resolve = %q, %v; want an error", got.Value(), err)
 		}
 	})
 }
@@ -241,17 +321,6 @@ func testStaticResolver(t *testing.T) {
 	added, addedErr := resolver.Resolve(t.Context(), "new")
 	invalid, invalidErr := resolver.Resolve(t.Context(), "github-pat.ref")
 	_, badKeyErr := plugin.NewStaticSecretResolver(map[string]string{"github-pat.ref": "ignored"})
-	// PENDING_IMPL: normalize and detach the input map, and validate both constructor and lookups.
-	_ = bare
-	_ = qualified
-	_ = added
-	_ = invalid
-	_ = badKeyErr
-	_ = bareErr
-	_ = qualifiedErr
-	_ = addedErr
-	_ = invalidErr
-	t.Skip("pending implementation in next worker")
 	checkResolved(t, bare, bareErr, "original-token", nil)
 	checkResolved(t, qualified, qualifiedErr, "original-token", nil)
 	checkResolved(t, added, addedErr, "", plugin.ErrSecretNotFound)
@@ -291,12 +360,6 @@ func testResolverCancellation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			present, presentErr := tc.resolver.Resolve(ctx, "present")
 			invalid, invalidErr := tc.resolver.Resolve(ctx, "bad.ref")
-			// PENDING_IMPL: ctx.Err takes precedence over both available values and invalid refs.
-			_ = present
-			_ = invalid
-			_ = presentErr
-			_ = invalidErr
-			t.Skip("pending implementation in next worker")
 			checkResolved(t, present, presentErr, "", context.Canceled)
 			checkResolved(t, invalid, invalidErr, "", context.Canceled)
 		})
@@ -334,14 +397,6 @@ func testMultiMarkerEcho(t *testing.T) {
 		firstOrigin, firstOp, ok := plugin.ExtractMarkers(body)
 		empty := plugin.ExtractAllMarkers(malformed)
 		_, _, invalidOK := plugin.ExtractMarkers(malformed)
-		// PENDING_IMPL: extraction skips invalid pairs, preserves order, and returns a non-nil empty slice.
-		_ = firstOrigin
-		_ = empty
-		_ = invalidOK
-		_ = got
-		_ = firstOp
-		_ = ok
-		t.Skip("pending implementation in next worker")
 		want := []plugin.Marker{{OriginID: origin, OperationID: "untracked-op"}, {OriginID: origin, OperationID: "tracked-op"}}
 		if !slices.Equal(got, want) {
 			t.Errorf("ExtractAllMarkers = %v; want %v", got, want)
@@ -372,9 +427,6 @@ func testMultiMarkerEcho(t *testing.T) {
 		} {
 			t.Run(tc.label, func(t *testing.T) {
 				got := guard.IsSelfEcho(tc.sender, tc.payload)
-				// PENDING_IMPL: only a trusted identity and a single matching recorded pair suppress an echo.
-				_ = got
-				t.Skip("pending implementation in next worker")
 				if before || recordErr != nil {
 					t.Fatalf("unexpected tracking setup: echoed before record = %t, record error = %v", before, recordErr)
 				}
@@ -389,11 +441,6 @@ func testMultiMarkerEcho(t *testing.T) {
 		err := guard.RecordOperation("tracked-op")
 		matched := guard.IsSelfEcho(trustedBot, wrongOrigin)
 		untrusted := guard.IsSelfEcho("human", wrongOrigin)
-		// PENDING_IMPL: an empty configured origin relaxes only the origin check.
-		_ = err
-		_ = matched
-		_ = untrusted
-		t.Skip("pending implementation in next worker")
 		if err != nil || !matched || untrusted {
 			t.Errorf("unset origin: record error = %v, trusted = %t, untrusted = %t", err, matched, untrusted)
 		}
@@ -405,10 +452,6 @@ func testMarkerValidation(t *testing.T) {
 	t.Run("WireFormat", func(t *testing.T) {
 		maxID := "X" + strings.Repeat("a", 127)
 		got, err := plugin.FormatMarkers(origin, maxID)
-		// PENDING_IMPL: formatting emits the exact comment and accepts a 128-byte ID.
-		_ = got
-		_ = err
-		t.Skip("pending implementation in next worker")
 		if err != nil || got != markerBody(origin, maxID) {
 			t.Errorf("FormatMarkers = %q, %v; want %q", got, err, markerBody(origin, maxID))
 		}
@@ -425,14 +468,6 @@ func testMarkerValidation(t *testing.T) {
 			}
 			recordErr := guard.RecordOperation(id)
 			stillTracked := guard.IsSelfEcho(trustedBot, markerBody(origin, "tracked-op"))
-			// PENDING_IMPL: invalid IDs are rejected everywhere and cannot consume FIFO capacity.
-			_ = seedErr
-			_ = formatOriginErr
-			_ = formatOpErr
-			_ = originErr
-			_ = recordErr
-			_ = stillTracked
-			t.Skip("pending implementation in next worker")
 			if formatOriginErr == nil || formatOpErr == nil || recordErr == nil || (id != "" && originErr == nil) {
 				t.Errorf("invalid ID %q: format origin = %v, format op = %v, guard origin = %v, record = %v",
 					id, formatOriginErr, formatOpErr, originErr, recordErr)
@@ -444,11 +479,17 @@ func testMarkerValidation(t *testing.T) {
 	}
 	t.Run("NegativeLimit", func(t *testing.T) {
 		_, err := plugin.NewEchoGuard(plugin.EchoGuardOptions{MaxTrackedOps: -1})
-		// PENDING_IMPL: negative capacity is rejected.
-		_ = err
-		t.Skip("pending implementation in next worker")
 		if err == nil {
 			t.Error("NewEchoGuard accepted negative capacity")
+		}
+	})
+	t.Run("ZeroValueGuard", func(t *testing.T) {
+		var guard plugin.EchoGuard
+		if guard.IsSelfEcho(trustedBot, markerBody(origin, "zero-op")) {
+			t.Error("zero EchoGuard must not trust senders")
+		}
+		if err := guard.RecordOperation("zero-op"); err != nil {
+			t.Fatalf("zero EchoGuard RecordOperation = %v", err)
 		}
 	})
 }
@@ -466,16 +507,6 @@ func testEchoFIFO(t *testing.T) {
 	afterThird := [3]bool{seen(op1), seen(op2), seen(op3)}
 	reinsertErr := guard.RecordOperation(op1)
 	afterReinsert := [3]bool{seen(op1), seen(op2), seen(op3)}
-	// PENDING_IMPL: duplicates neither take capacity nor refresh FIFO order; evicted IDs can reenter.
-	_ = recordErr
-	_ = atCapacity
-	_ = duplicateErr
-	_ = afterDuplicate
-	_ = thirdErr
-	_ = afterThird
-	_ = reinsertErr
-	_ = afterReinsert
-	t.Skip("pending implementation in next worker")
 	if err := errors.Join(recordErr, duplicateErr, thirdErr, reinsertErr); err != nil {
 		t.Fatalf("valid RecordOperation calls failed: %v", err)
 	}
@@ -508,11 +539,6 @@ func TestEchoGuard_DefaultCapacity(t *testing.T) {
 	firstAtCapacity := seen(1)
 	overflowErr := guard.RecordOperation("op-" + strconv.Itoa(capacity+1))
 	afterOverflow := [3]bool{seen(1), seen(2), seen(capacity + 1)}
-	// PENDING_IMPL: zero configured capacity defaults to exactly 8192 unique operations.
-	_ = firstAtCapacity
-	_ = overflowErr
-	_ = afterOverflow
-	t.Skip("pending implementation in next worker")
 	if setupErr != nil || overflowErr != nil {
 		t.Fatalf("RecordOperation at default capacity: setup = %v, overflow = %v", setupErr, overflowErr)
 	}
@@ -546,9 +572,6 @@ func testConcurrentEcho(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	// PENDING_IMPL: concurrent reads and records preserve membership at exact unique capacity.
-	_ = seedErr
-	t.Skip("pending implementation in next worker")
 	if seedErr != nil {
 		t.Fatal(seedErr)
 	}
@@ -611,12 +634,14 @@ func testRegistryValidation(t *testing.T) {
 	}
 	invalid := valid
 	invalid.Kind = "unknown"
+	var typedNil *fixtureProvider
 	for _, tc := range []struct {
 		label    string
 		provider plugin.Provider
 		name     string
 	}{
 		{"nil", nil, ""},
+		{"typed nil", typedNil, ""},
 		{"empty", &fixtureProvider{}, ""},
 		{"leading space", &fixtureProvider{name: " alpha"}, " alpha"},
 		{"trailing space", &fixtureProvider{name: "alpha "}, "alpha "},
@@ -630,12 +655,6 @@ func testRegistryValidation(t *testing.T) {
 			err := registry.Register(tc.provider)
 			_, found := registry.Get(tc.name)
 			after := registry.Names()
-			// PENDING_IMPL: a rejected provider has no visible registry side effects.
-			_ = before
-			_ = err
-			_ = found
-			_ = after
-			t.Skip("pending implementation in next worker")
 			if err == nil || found || len(before) != 0 || len(after) != 0 {
 				t.Errorf("invalid registration: error = %v, found = %t, before = %v, after = %v", err, found, before, after)
 			}
@@ -659,14 +678,6 @@ func TestProvider_FactoryContract(t *testing.T) {
 	pollResult, pollCallErr := poller(t.Context(), "cursor-29")
 	handler, actionErr := provider.NewActionHandler("fixture_action", actionConfig, deps)
 	receipt, executeErr := handler.Execute(t.Context(), spi.ActionRequest{})
-	// PENDING_IMPL: provider factories receive the complete injected arguments and return usable fixture values.
-	_ = pollErr
-	_ = pollResult
-	_ = pollCallErr
-	_ = actionErr
-	_ = receipt
-	_ = executeErr
-	t.Skip("pending implementation in next worker")
 	if pollErr != nil || pollCallErr != nil || pollResult.NextCursor != "cursor-29:fixture" {
 		t.Errorf("NewPoller result = %+v, factory error = %v, call error = %v", pollResult, pollErr, pollCallErr)
 	}
@@ -710,21 +721,6 @@ func TestRegistry_RegistrationAndAssembly(t *testing.T) {
 	langRegistry := lang.NewSchemaRegistry()
 	rejectNilErr := registry.RegisterSchemas(nil)
 	assemblyErr := registry.RegisterSchemas(langRegistry)
-	// PENDING_IMPL: sorted isolated registries install both kinds and keep the original provider on duplicate.
-	_ = initial
-	_ = zetaErr
-	_ = dupErr
-	_ = got
-	_ = missing
-	_ = otherFound
-	_ = names
-	_ = rejectNilErr
-	_ = assemblyErr
-	_ = alphaErr
-	_ = found
-	_ = missingOK
-	_ = otherNames
-	t.Skip("pending implementation in next worker")
 	if zetaErr != nil || alphaErr != nil || !errors.Is(dupErr, plugin.ErrProviderAlreadyRegistered) {
 		t.Fatalf("provider registration errors: zeta = %v, alpha = %v, duplicate = %v", zetaErr, alphaErr, dupErr)
 	}
@@ -772,11 +768,6 @@ func testSchemaRollback(t *testing.T) {
 	conflictErr := registry.RegisterSchemas(dest)
 	retry := lang.NewSchemaRegistry()
 	retryErr := registry.RegisterSchemas(retry)
-	// PENDING_IMPL: conflicts leave the whole destination unchanged and do not damage the source registry.
-	_ = registerErr
-	_ = conflictErr
-	_ = retryErr
-	t.Skip("pending implementation in next worker")
 	if registerErr != nil || conflictErr == nil || retryErr != nil {
 		t.Fatalf("register error = %v, first assembly error = %v, clean retry error = %v", registerErr, conflictErr, retryErr)
 	}
@@ -809,10 +800,6 @@ func testProviderSchemaCollision(t *testing.T) {
 	beta.schemas = []lang.BlockSchema{collisionAlpha, distinctBeta}
 	dest := lang.NewSchemaRegistry()
 	assemblyErr := registry.RegisterSchemas(dest)
-	// PENDING_IMPL: source-provider key collisions are rejected before any schema is installed.
-	_ = registerErr
-	_ = assemblyErr
-	t.Skip("pending implementation in next worker")
 	if registerErr != nil || assemblyErr == nil {
 		t.Fatalf("provider registration error = %v, source collision assembly error = %v", registerErr, assemblyErr)
 	}
@@ -863,5 +850,127 @@ func testDependencyBoundary(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("no production source files inspected")
+	}
+}
+
+func testExternalProviderBoundary(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "external provider")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	goMod := fmt.Sprintf("module example.com/nerv-external-provider\n\ngo 1.27\n\nrequire github.com/lonegunmanb/nerv v0.0.0\n\nreplace github.com/lonegunmanb/nerv => %q\n", filepath.ToSlash(root))
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const fixture = `package main
+
+import (
+	"context"
+
+	"github.com/lonegunmanb/nerv/pkg/plugin"
+)
+
+type provider struct{}
+type handler struct{}
+
+func (provider) Name() string { return "external" }
+func (provider) Schemas() []plugin.BlockSchema {
+	return []plugin.BlockSchema{{
+		Kind:       plugin.KindSignal,
+		Provider:   "external",
+		TypeName:   "external_event",
+		Execution:  plugin.ExecutionPureNetworkIO,
+		Attributes: map[string]plugin.AttrSchema{},
+	}}
+}
+func (provider) NewPoller(spec plugin.CollectorSpec, deps plugin.ProviderDeps) (plugin.PollFunc, error) {
+	return func(context.Context, string) (plugin.PollResult, error) {
+		return plugin.PollResult{Events: []plugin.EventEnvelope{{SignalType: "external_event"}}, NextCursor: spec.ID}, nil
+	}, nil
+}
+func (provider) NewActionHandler(actionType string, cfgJSON []byte, deps plugin.ProviderDeps) (plugin.ActionHandler, error) {
+	return handler{}, nil
+}
+func (handler) Execute(ctx context.Context, req plugin.ActionRequest) (plugin.ActionReceipt, error) {
+	return plugin.ActionReceipt{OperationID: req.ActionType, Status: plugin.ActionStatusSucceeded}, nil
+}
+func (handler) Reconcile(ctx context.Context, operationID, remoteRef string) (plugin.ActionReceipt, error) {
+	return plugin.ActionReceipt{OperationID: operationID, RemoteRef: remoteRef, Status: plugin.ActionStatusSucceeded}, nil
+}
+
+var _ plugin.Provider = provider{}
+var _ plugin.ActionHandler = handler{}
+
+func main() {
+	registry := plugin.NewRegistry()
+	if err := registry.Register(provider{}); err != nil {
+		panic(err)
+	}
+	dest := &plugin.SchemaRegistry{}
+	if err := registry.RegisterSchemas(dest); err != nil {
+		panic(err)
+	}
+	if _, ok := dest.Lookup(plugin.KindSignal, "external_event"); !ok {
+		panic("external_event was not registered")
+	}
+	registered, ok := registry.Get("external")
+	if !ok {
+		panic("external provider was not registered")
+	}
+	poller, err := registered.NewPoller(plugin.CollectorSpec{ID: "collector-1", Provider: "external", SignalType: "external_event"}, plugin.ProviderDeps{})
+	if err != nil {
+		panic(err)
+	}
+	result, err := poller(context.Background(), "")
+	if err != nil || len(result.Events) != 1 || result.Events[0].SignalType != "external_event" || result.NextCursor != "collector-1" {
+		panic("unexpected PollResult")
+	}
+	actionHandler, err := registered.NewActionHandler("external_action", nil, plugin.ProviderDeps{})
+	if err != nil {
+		panic(err)
+	}
+	receipt, err := actionHandler.Execute(context.Background(), plugin.ActionRequest{ActionType: "external_action"})
+	if err != nil || receipt.Status != plugin.ActionStatusSucceeded {
+		panic("unexpected Execute receipt")
+	}
+	reconciled, err := actionHandler.Reconcile(context.Background(), "op-1", "remote-1")
+	if err != nil || reconciled.RemoteRef != "remote-1" {
+		panic("unexpected Reconcile receipt")
+	}
+}
+`
+	fixturePath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(fixturePath, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source, err := parser.ParseFile(token.NewFileSet(), fixturePath, nil, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range source.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != "context" && path != "github.com/lonegunmanb/nerv/pkg/plugin" {
+			t.Errorf("external fixture imports non-public package %q", path)
+		}
+	}
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedTypes | packages.NeedSyntax,
+		Dir:  dir,
+		Env:  append(os.Environ(), "GOWORK=off", "GOPACKAGESDRIVER=off", "GOFLAGS=-mod=mod", "GOPROXY=off", "GOSUMDB=off"),
+	}
+	pkgs, loadErr := packages.Load(cfg, ".")
+	if loadErr != nil || len(pkgs) != 1 {
+		t.Fatalf("external provider fixture load: packages=%d, err=%v", len(pkgs), loadErr)
+	}
+	if errs := pkgs[0].Errors; len(errs) != 0 {
+		t.Fatalf("external provider fixture type-check failed: %v", errs)
 	}
 }
