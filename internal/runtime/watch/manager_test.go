@@ -12,7 +12,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/lang"
@@ -65,20 +67,24 @@ task "fixture_read" "read" {
 `
 
 const hclSuffix = ".nerv.hcl"
+const adapterDiagnostic = "[NERV005] Nib adapter required"
+const plaintextSource = watchChain + `provider "github" { token_ref = "fixture-plaintext" }`
 
 // Keep the assertions reachable to static analysis while the manager is a stub.
 var pendingImplementation = true
 
 func TestWatchManager_Adversarial(t *testing.T) {
-	// Probe 1: EmptySync, OfflineHandoff, OnlineAdd, Archive, and ConcurrentOperations exercise sibling calls and durable state.
+	// Probe 1: OfflineHandoff, OnlineAdd, LoaderOwnedRow, Archive, and ConcurrentOperations exercise sibling calls and durable state.
 	// Probe 2: UnitIDs, DuplicateAdd, and UnknownArchive check the shared disk and store namespace and the path fence.
-	// Probe 3: CrashRecovery and IsolatedSync use persisted rows, file bytes, and actual load calls as independent oracles.
-	// Probe 4: InvalidSource, LoadRollback, StoreRollback, and CanceledOperations verify failures leave no partial state.
-	// Probe 5: EngineRetire crosses real HCL, event, Engine, and filesystem seams using MemStore.
+	// Probe 3: CrashRecovery, IsolatedSync, and CompilerPolicy check persisted rows, actual load calls, and per-file compile behavior.
+	// Probe 4: InvalidSource, InvalidSourcePrewrite, LoadRollback, SyncLoadRetry, StoreRollback, LookupFailure, CanceledOperations, and QueuedCancellation check failure isolation.
+	// Probe 5: EngineRetire crosses HCL, event, Engine, and disk seams; DefaultClock uses the offline production defaults.
 	t.Parallel()
 	t.Run("EmptySync", testEmptySync)
 	t.Run("OfflineHandoff", testOfflineHandoff)
+	t.Run("DefaultClock", testDefaultClock)
 	t.Run("OnlineAdd", testOnlineAdd)
+	t.Run("LoaderOwnedRow", testLoaderOwnedRow)
 	t.Run("Archive", testArchive)
 	t.Run("ConcurrentOperations", testConcurrentOperations)
 	t.Run("UnitIDs", testUnitIDs)
@@ -86,10 +92,15 @@ func TestWatchManager_Adversarial(t *testing.T) {
 	t.Run("UnknownArchive", testUnknownArchive)
 	t.Run("CrashRecovery", testCrashRecovery)
 	t.Run("IsolatedSync", testIsolatedSync)
+	t.Run("CompilerPolicy", testCompilerPolicy)
 	t.Run("InvalidSource", testInvalidSource)
+	t.Run("InvalidSourcePrewrite", testInvalidSourcePrewrite)
 	t.Run("LoadRollback", testLoadRollback)
+	t.Run("SyncLoadRetry", testSyncLoadRetry)
 	t.Run("StoreRollback", testStoreRollback)
+	t.Run("LookupFailure", testLookupFailure)
 	t.Run("CanceledOperations", testCanceledOperations)
+	t.Run("QueuedCancellation", testQueuedCancellation)
 	t.Run("EngineRetire", testEngineRetire)
 }
 
@@ -187,12 +198,17 @@ func (f watchFixture) source(t *testing.T, filename, text string) string {
 
 func (f watchFixture) compile(t *testing.T, id, text string) *lang.CompiledPlan {
 	t.Helper()
+	return f.compileWith(t, id, text, lang.ValidateOptions{})
+}
+
+func (f watchFixture) compileWith(t *testing.T, id, text string, opts lang.ValidateOptions) *lang.CompiledPlan {
+	t.Helper()
 	loaded, diags, err := lang.LoadSourceBytes(id+hclSuffix, []byte(text))
 	must(t, err)
 	if diags.HasErrors() {
 		t.Fatalf("invalid HCL fixture: %s", lang.FormatDiagnostics(diags))
 	}
-	plan, diags, err := lang.CompileModule(loaded, f.registry, lang.ValidateOptions{})
+	plan, diags, err := lang.CompileModule(loaded, f.registry, opts)
 	must(t, err)
 	if diags.HasErrors() || plan == nil || plan.PlanRevision == "" {
 		t.Fatalf("fixture did not compile: %s", lang.FormatDiagnostics(diags))
@@ -295,6 +311,75 @@ func testOnlineAdd(t *testing.T) {
 	must(t, err)
 	assertIDs(t, entries)
 	assertLoads(t, spy, loadCall{id, f.path("active", id), plan})
+}
+
+func testDefaultClock(t *testing.T) {
+	t.Parallel()
+	const id = "default-clock"
+	f := newFixture(t)
+	plan := f.compile(t, id, watchChain)
+	input := f.source(t, id+hclSuffix, watchChain)
+	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: f.units, Registry: f.registry})
+	assertClean(t, f)
+	entry, err := m.Add(t.Context(), input, id)
+	// PENDING_IMPL: offline Add uses the default clock and returns the timestamps persisted by the store.
+	if pendingImplementation {
+		t.Skip("pending implementation in next worker")
+	}
+	must(t, err)
+	rec := getUnit(t, f, id)
+	path := f.path("active", id)
+	if rec.CreatedAt.IsZero() || rec.UpdatedAt.IsZero() || !rec.CreatedAt.Equal(rec.UpdatedAt) {
+		t.Fatalf("new watch has invalid timestamps: %+v", rec)
+	}
+	if rec.Status != store.UnitStatusActive || rec.PlanRevision != plan.PlanRevision || rec.SourcePath != path || rec.AuthzEpoch != 1 {
+		t.Fatalf("unexpected offline record: %+v", rec)
+	}
+	assertBytes(t, path, watchChain)
+	assertEntry(t, entry, rec)
+}
+
+func testLoaderOwnedRow(t *testing.T) {
+	t.Parallel()
+	const id = "loader-owned"
+	f := newFixture(t)
+	plan := f.compile(t, id, watchChain)
+	input := f.source(t, id+hclSuffix, watchChain)
+	units := &unitStoreSpy{UnitStore: f.units}
+	loaderTime := watchTime().Add(time.Hour)
+	spy := &loaderSpy{onLoad: func(ctx context.Context, call loadCall) error {
+		if call.plan == nil {
+			return errors.New("loader received nil plan")
+		}
+		return units.UpsertUnit(ctx, store.UnitRecord{
+			UnitID: call.id, SourcePath: call.path, PlanRevision: call.plan.PlanRevision,
+			Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: loaderTime, UpdatedAt: loaderTime,
+		})
+	}}
+	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
+	assertClean(t, f)
+	entry, err := m.Add(t.Context(), input, id)
+	// PENDING_IMPL: Manager.Add preserves and returns the loader's row without writing another one.
+	if pendingImplementation {
+		t.Skip("pending implementation in next worker")
+	}
+	must(t, err)
+	path := f.path("active", id)
+	want := store.UnitRecord{UnitID: id, SourcePath: path, PlanRevision: plan.PlanRevision,
+		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: loaderTime, UpdatedAt: loaderTime}
+	assertBytes(t, path, watchChain)
+	assertUnitRecord(t, f, want)
+	assertEntry(t, entry, want)
+	if got := units.upserts.Load(); got != 1 {
+		t.Fatalf("Add made %d upserts, want only the loader's upsert", got)
+	}
+	entries, err := m.SyncActive(t.Context())
+	must(t, err)
+	assertIDs(t, entries)
+	assertLoads(t, spy, loadCall{id, path, plan})
+	if got := units.upserts.Load(); got != 1 {
+		t.Fatalf("total upserts after SyncActive = %d, want 1", got)
+	}
 }
 
 func testArchive(t *testing.T) {
@@ -492,6 +577,34 @@ func testCrashRecovery(t *testing.T) {
 			assertLoads(t, spy)
 		})
 	}
+	t.Run("already loaded by this manager", testWarmCrashRecovery)
+}
+
+func testWarmCrashRecovery(t *testing.T) {
+	const id, reason = "warm-watch", "retirement persisted before callback failed"
+	f := newFixture(t)
+	before := f.seedActive(t, id)
+	plan := f.compile(t, id, watchChain)
+	spy := &loaderSpy{}
+	m := f.manager(t, spy)
+	entries, err := syncWithDeadline(t, m)
+	// PENDING_IMPL: load through this manager before retiring in the store and testing reconciliation.
+	if pendingImplementation {
+		t.Skip("pending implementation in next worker")
+	}
+	must(t, err)
+	assertIDs(t, entries, id)
+	assertLoads(t, spy, loadCall{id, before.SourcePath, plan})
+	at := watchTime().Add(time.Minute)
+	must(t, f.units.ArchiveUnit(t.Context(), id, reason, at))
+	assertBytes(t, before.SourcePath, watchChain)
+	assertAbsent(t, f.path("archived", id))
+	assertAbsent(t, f.meta(id))
+	entries, err = syncWithDeadline(t, m)
+	must(t, err)
+	assertIDs(t, entries)
+	assertLoads(t, spy, loadCall{id, before.SourcePath, plan})
+	assertArchived(t, f, m, before, reason, at)
 }
 
 func testIsolatedSync(t *testing.T) {
@@ -539,6 +652,64 @@ func assertSyncErrors(t *testing.T, err error) {
 	}
 }
 
+func testCompilerPolicy(t *testing.T) {
+	t.Parallel()
+	const taskID, normalID = "task-watch", "usual-watch"
+	const source = watchChain + offloadedTask
+	for _, nibEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SyncActive adapter=%t", nibEnabled), func(t *testing.T) {
+			f := newFixture(t)
+			taskPlan := f.compileWith(t, taskID, source, lang.ValidateOptions{NibEnabled: true})
+			normalPlan := f.compile(t, normalID, watchChain)
+			assertCompilerRejection(t, f, taskID, source, adapterDiagnostic)
+			taskPath, normalPath := f.path("active", taskID), f.path("active", normalID)
+			writeFile(t, taskPath, source)
+			writeFile(t, normalPath, watchChain)
+			spy := &loaderSpy{}
+			m := newManager(t, watch.ManagerOptions{
+				RootDir: f.root, Units: f.units, Registry: f.registry, Loader: spy, Now: watchTime, NibEnabled: nibEnabled,
+			})
+			entries, err := m.SyncActive(t.Context())
+			// PENDING_IMPL: SyncActive applies the configured compiler policy without blocking a valid sibling.
+			if pendingImplementation {
+				t.Skip("pending implementation in next worker")
+			}
+			normalLoad := loadCall{normalID, normalPath, normalPlan}
+			if nibEnabled {
+				must(t, err)
+				assertIDs(t, entries, taskID, normalID)
+				assertLoads(t, spy, loadCall{taskID, taskPath, taskPlan}, normalLoad)
+			} else {
+				assertDiagnostic(t, err, adapterDiagnostic)
+				assertIDs(t, entries, normalID)
+				assertLoads(t, spy, normalLoad)
+				assertNoUnit(t, f, taskID)
+			}
+			assertBytes(t, taskPath, source)
+		})
+	}
+	t.Run("Add with adapter", func(t *testing.T) {
+		f := newFixture(t)
+		plan := f.compileWith(t, taskID, source, lang.ValidateOptions{NibEnabled: true})
+		input := f.source(t, taskID+hclSuffix, source)
+		spy := &loaderSpy{}
+		m := newManager(t, watch.ManagerOptions{
+			RootDir: f.root, Units: f.units, Registry: f.registry, Loader: spy, Now: watchTime, NibEnabled: true,
+		})
+		assertClean(t, f)
+		entry, err := m.Add(t.Context(), input, taskID)
+		// PENDING_IMPL: Add accepts the same task when the adapter flag is explicitly enabled.
+		if pendingImplementation {
+			t.Skip("pending implementation in next worker")
+		}
+		must(t, err)
+		path := f.path("active", taskID)
+		assertBytes(t, path, source)
+		assertLoads(t, spy, loadCall{taskID, path, plan})
+		assertEntry(t, entry, getUnit(t, f, taskID))
+	})
+}
+
 func testInvalidSource(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -547,14 +718,19 @@ func testInvalidSource(t *testing.T) {
 		{"directory", "folder" + hclSuffix, "", ""},
 		{"wrong suffix", "watch.hcl", watchChain, ""},
 		{"malformed HCL", "bad" + hclSuffix, "nerv {\n", ""},
-		{"plaintext secret", "secret" + hclSuffix, watchChain + `provider "github" { token_ref = "fixture-plaintext" }`, "[NERV006]"},
-		{"task without adapter", "task" + hclSuffix, watchChain + offloadedTask, "[NERV005] Nib adapter required"},
+		{"plaintext secret", "secret" + hclSuffix, plaintextSource, "[NERV006]"},
+		{"task without adapter online", "task" + hclSuffix, watchChain + offloadedTask, adapterDiagnostic},
+		{"task without adapter offline", "task" + hclSuffix, watchChain + offloadedTask, adapterDiagnostic},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const id = "rejected"
 			f := newFixture(t)
 			spy := &loaderSpy{}
-			m := f.manager(t, spy)
+			var loader watch.UnitLoader = spy
+			if tc.name == "task without adapter offline" {
+				loader = nil
+			}
+			m := f.manager(t, loader)
 			input := filepath.Join(f.inputs, tc.filename)
 			if tc.source == "" {
 				must(t, os.Mkdir(input, 0o700))
@@ -572,13 +748,44 @@ func testInvalidSource(t *testing.T) {
 			if pendingImplementation {
 				t.Skip("pending implementation in next worker")
 			}
-			if err == nil || (tc.diagnostic != "" && !strings.Contains(err.Error(), tc.diagnostic)) {
-				t.Fatalf("Add error = %v, want a rejection with diagnostic %q", err, tc.diagnostic)
-			}
+			assertDiagnostic(t, err, tc.diagnostic)
 			assertAbsent(t, activeDir)
 			assertClean(t, f)
 			assertLoads(t, spy)
 		})
+	}
+}
+
+func testInvalidSourcePrewrite(t *testing.T) {
+	t.Parallel()
+	const id = "rejected-secret"
+	f := newFixture(t)
+	sibling := f.seedActive(t, "sibling")
+	input := f.source(t, id+hclSuffix, plaintextSource)
+	assertCompilerRejection(t, f, id, plaintextSource, "[NERV006]")
+	units := &unitStoreSpy{UnitStore: f.units}
+	spy := &loaderSpy{}
+	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
+	assertUnchanged := observeDirectory(t, filepath.Dir(sibling.SourcePath))
+	_, err := m.Add(t.Context(), input, id)
+	// PENDING_IMPL: rejecting plaintext leaves even a populated staging directory untouched.
+	if pendingImplementation {
+		t.Skip("pending implementation in next worker")
+	}
+	assertDiagnostic(t, err, "[NERV006]")
+	assertUnchanged()
+	units.assertNoWrites(t)
+	assertLoads(t, spy)
+	assertAbsent(t, f.path("active", id))
+	assertNoUnit(t, f, id)
+	assertBytes(t, sibling.SourcePath, watchChain)
+	assertUnitRecord(t, f, sibling)
+}
+
+func assertDiagnostic(t *testing.T, err error, diagnostic string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), diagnostic) {
+		t.Fatalf("error = %v, want a rejection with diagnostic %q", err, diagnostic)
 	}
 }
 
@@ -621,26 +828,83 @@ func testLoadRollback(t *testing.T) {
 		t.Error("loader did not see the source bytes in place")
 	}
 	assertClean(t, f)
-	assertLoads(t, spy, loadCall{id, f.path("active", id), plan})
+	path := f.path("active", id)
+	assertLoads(t, spy, loadCall{id, path, plan})
 	spy.onLoad = nil
-	entry, err := m.Add(t.Context(), input, id)
+	writeFile(t, path, watchChain)
+	entries, err := m.SyncActive(t.Context())
 	must(t, err)
-	assertActiveAdd(t, f, id, entry, plan.PlanRevision)
-	assertLoads(t, spy, loadCall{id, f.path("active", id), plan}, loadCall{id, f.path("active", id), plan})
+	assertIDs(t, entries, id)
+	assertBytes(t, path, watchChain)
+	assertLoads(t, spy, loadCall{id, path, plan}, loadCall{id, path, plan})
 }
 
-type failingUnitStore struct {
+func testSyncLoadRetry(t *testing.T) {
+	t.Parallel()
+	const id = "retry-watch"
+	f := newFixture(t)
+	before := f.seedActive(t, id)
+	plan := f.compile(t, id, watchChain)
+	loadErr := errors.New("injected startup load failure")
+	spy := &loaderSpy{onLoad: func(context.Context, loadCall) error { return loadErr }}
+	m := f.manager(t, spy)
+	entries, err := m.SyncActive(t.Context())
+	// PENDING_IMPL: an unsuccessful load leaves this Manager able to discover the watch again.
+	if pendingImplementation {
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, err, loadErr)
+	assertIDs(t, entries)
+	assertBytes(t, before.SourcePath, watchChain)
+	assertUnitRecord(t, f, before)
+	call := loadCall{id, before.SourcePath, plan}
+	assertLoads(t, spy, call)
+	spy.onLoad = nil
+	entries, err = m.SyncActive(t.Context())
+	must(t, err)
+	assertIDs(t, entries, id)
+	assertLoads(t, spy, call, call)
+	entries, err = m.SyncActive(t.Context())
+	must(t, err)
+	assertIDs(t, entries)
+	assertLoads(t, spy, call, call)
+}
+
+type unitStoreSpy struct {
 	store.UnitStore
-	err     error
-	upserts int
+	upsertErr error
+	getFailID string
+	getErr    error
+	failedGet atomic.Bool
+	upserts   atomic.Int32
+	archives  atomic.Int32
 }
 
-func (s *failingUnitStore) UpsertUnit(ctx context.Context, rec store.UnitRecord) error {
-	s.upserts++
-	if s.err != nil {
-		return s.err
+func (s *unitStoreSpy) UpsertUnit(ctx context.Context, rec store.UnitRecord) error {
+	s.upserts.Add(1)
+	if s.upsertErr != nil {
+		return s.upsertErr
 	}
 	return s.UnitStore.UpsertUnit(ctx, rec)
+}
+
+func (s *unitStoreSpy) GetUnit(ctx context.Context, id string) (store.UnitRecord, bool, error) {
+	if s.getErr != nil && id == s.getFailID && s.failedGet.CompareAndSwap(false, true) {
+		return store.UnitRecord{}, false, s.getErr
+	}
+	return s.UnitStore.GetUnit(ctx, id)
+}
+
+func (s *unitStoreSpy) ArchiveUnit(ctx context.Context, id, reason string, at time.Time) error {
+	s.archives.Add(1)
+	return s.UnitStore.ArchiveUnit(ctx, id, reason, at)
+}
+
+func (s *unitStoreSpy) assertNoWrites(t *testing.T) {
+	t.Helper()
+	if upserts, archives := s.upserts.Load(), s.archives.Load(); upserts != 0 || archives != 0 {
+		t.Fatalf("unexpected store writes: %d upserts and %d archives", upserts, archives)
+	}
 }
 
 func testStoreRollback(t *testing.T) {
@@ -650,7 +914,7 @@ func testStoreRollback(t *testing.T) {
 	plan := f.compile(t, id, watchChain)
 	input := f.source(t, "incoming"+hclSuffix, watchChain)
 	writeErr := errors.New("injected store failure")
-	units := &failingUnitStore{UnitStore: f.units, err: writeErr}
+	units := &unitStoreSpy{UnitStore: f.units, upsertErr: writeErr}
 	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Now: watchTime})
 	assertClean(t, f)
 	_, err := m.Add(t.Context(), input, id)
@@ -659,14 +923,73 @@ func testStoreRollback(t *testing.T) {
 		t.Skip("pending implementation in next worker")
 	}
 	wantError(t, err, writeErr)
-	if units.upserts != 1 {
-		t.Fatalf("UpsertUnit calls = %d, want 1", units.upserts)
+	if got := units.upserts.Load(); got != 1 {
+		t.Fatalf("UpsertUnit calls = %d, want 1", got)
 	}
 	assertClean(t, f)
-	units.err = nil
+	units.upsertErr = nil
 	entry, err := m.Add(t.Context(), input, id)
 	must(t, err)
 	assertActiveAdd(t, f, id, entry, plan.PlanRevision)
+}
+
+func testLookupFailure(t *testing.T) {
+	t.Parallel()
+	t.Run("SyncActive with stale archived row", func(t *testing.T) {
+		const id, sibling, reason = "retired-watch", "sibling", "original retirement"
+		f := newFixture(t)
+		before := f.seedActive(t, id)
+		normal := f.seedActive(t, sibling)
+		normalPlan := f.compile(t, sibling, watchChain)
+		at := watchTime().Add(time.Minute)
+		must(t, f.units.ArchiveUnit(t.Context(), id, reason, at))
+		stale := getUnit(t, f, id)
+		if stale.Status != store.UnitStatusArchived || stale.SourcePath != before.SourcePath {
+			t.Fatalf("fixture requires an archived row pointing at active/: %+v", stale)
+		}
+		readErr := errors.New("injected lookup failure for retired watch")
+		units := &unitStoreSpy{UnitStore: f.units, getFailID: id, getErr: readErr}
+		spy := &loaderSpy{}
+		m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
+		entries, err := syncWithDeadline(t, m)
+		// PENDING_IMPL: a failed lookup must neither load nor archive the affected watch, but its sibling can load.
+		if pendingImplementation {
+			t.Skip("pending implementation in next worker")
+		}
+		wantError(t, err, readErr)
+		assertIDs(t, entries, sibling)
+		siblingLoad := loadCall{sibling, normal.SourcePath, normalPlan}
+		assertLoads(t, spy, siblingLoad)
+		assertBytes(t, before.SourcePath, watchChain)
+		assertAbsent(t, f.path("archived", id))
+		assertAbsent(t, f.meta(id))
+		assertUnitRecord(t, f, stale)
+		units.assertNoWrites(t)
+		entries, err = syncWithDeadline(t, m) // The injected lookup failure is now spent.
+		must(t, err)
+		assertIDs(t, entries)
+		assertLoads(t, spy, siblingLoad)
+		assertArchived(t, f, m, before, reason, at)
+	})
+	t.Run("Add for an unused ID", func(t *testing.T) {
+		const id = "new-watch"
+		f := newFixture(t)
+		input := f.source(t, id+hclSuffix, watchChain)
+		readErr := errors.New("injected initial lookup failure")
+		units := &unitStoreSpy{UnitStore: f.units, getFailID: id, getErr: readErr}
+		spy := &loaderSpy{}
+		m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
+		assertClean(t, f)
+		_, err := m.Add(t.Context(), input, id)
+		// PENDING_IMPL: a failed lookup is not permission to publish, persist, or load a watch.
+		if pendingImplementation {
+			t.Skip("pending implementation in next worker")
+		}
+		wantError(t, err, readErr)
+		assertClean(t, f)
+		assertLoads(t, spy)
+		units.assertNoWrites(t)
+	})
 }
 
 func testCanceledOperations(t *testing.T) {
@@ -696,6 +1019,129 @@ func testCanceledOperations(t *testing.T) {
 		t.Fatalf("canceled operations changed record: %+v", rec)
 	}
 	assertLoads(t, spy)
+}
+
+func testQueuedCancellation(t *testing.T) {
+	t.Parallel()
+	ops := []struct {
+		name string
+		run  func(context.Context, *watch.Manager, string) error
+	}{
+		{"Add", func(ctx context.Context, m *watch.Manager, input string) error {
+			_, err := m.Add(ctx, input, "other")
+			return err
+		}},
+		{"SyncActive", func(ctx context.Context, m *watch.Manager, _ string) error {
+			_, err := m.SyncActive(ctx)
+			return err
+		}},
+		{"Archive", func(ctx context.Context, m *watch.Manager, _ string) error {
+			return m.Archive(ctx, "existing", "should not retire")
+		}},
+	}
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { assertQueuedCancellation(t, op.run) })
+		})
+	}
+}
+
+func assertQueuedCancellation(t *testing.T, contend func(context.Context, *watch.Manager, string) error) {
+	t.Helper()
+	f := newFixture(t)
+	existing := f.seedActive(t, "existing")
+	input := f.source(t, "incoming"+hclSuffix, watchChain)
+	holderPlan := f.compile(t, "holder", watchChain)
+	otherPlan := f.compile(t, "other", watchChain)
+	units := &unitStoreSpy{UnitStore: f.units}
+	entered := make(chan struct{})
+	signalEntered := sync.OnceFunc(func() { close(entered) })
+	release := make(chan struct{})
+	releaseHolder := sync.OnceFunc(func() { close(release) })
+	defer releaseHolder()
+	spy := &loaderSpy{onLoad: func(ctx context.Context, call loadCall) error {
+		if call.id == "holder" {
+			signalEntered()
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}}
+	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: units, Registry: f.registry, Loader: spy, Now: watchTime})
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	holderDone := make(chan error, 1)
+	go func() {
+		_, err := m.Add(ctx, input, "holder")
+		holderDone <- err
+	}()
+	synctest.Wait()
+	holderEntered := false
+	select {
+	case <-entered:
+		holderEntered = true
+	default:
+	}
+	assertUnchanged := observeDirectory(t, filepath.Dir(existing.SourcePath))
+	contenderCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	contenderDone := make(chan error, 1)
+	go func() { contenderDone <- contend(contenderCtx, m, input) }()
+	// Wait until the contender settles with a live context. Since the loader is
+	// held, an early cancellation check cannot account for the later result.
+	synctest.Wait()
+	// PENDING_IMPL: the contender parks on admission and can cancel before the holder releases.
+	if pendingImplementation {
+		t.Skip("pending implementation in next worker")
+	}
+	if !holderEntered {
+		t.Fatal("holder Add did not reach the loader")
+	}
+	must(t, contenderCtx.Err())
+	select {
+	case err := <-contenderDone:
+		t.Fatalf("contender returned before cancellation while holder was blocked: %v", err)
+	default:
+	}
+	cancel()
+	synctest.Wait()
+	select {
+	case err := <-contenderDone:
+		wantError(t, err, context.Canceled)
+	default:
+		t.Fatal("canceled contender remained blocked while holder still owned admission")
+	}
+	select {
+	case err := <-holderDone:
+		t.Fatalf("holder finished before release: %v", err)
+	default:
+	}
+	assertUnchanged()
+	assertCanceledContenderState(t, f, units, existing)
+	holderLoad := loadCall{"holder", f.path("active", "holder"), holderPlan}
+	assertLoads(t, spy, holderLoad)
+	releaseHolder()
+	must(t, await(t, ctx, holderDone, "holder Add completion"))
+	freshCtx, stopFresh := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopFresh()
+	other, err := m.Add(freshCtx, input, "other")
+	must(t, err)
+	assertActiveAdd(t, f, "other", other, otherPlan.PlanRevision)
+	assertLoads(t, spy, holderLoad, loadCall{"other", f.path("active", "other"), otherPlan})
+}
+
+func assertCanceledContenderState(t *testing.T, f watchFixture, units *unitStoreSpy, existing store.UnitRecord) {
+	t.Helper()
+	units.assertNoWrites(t)
+	assertAbsent(t, f.path("active", "other"))
+	assertNoUnit(t, f, "other")
+	assertAbsent(t, f.path("archived", existing.UnitID))
+	assertAbsent(t, f.meta(existing.UnitID))
+	assertBytes(t, existing.SourcePath, watchChain)
+	assertUnitRecord(t, f, existing)
 }
 
 func testConcurrentOperations(t *testing.T) {
@@ -1004,6 +1450,13 @@ func getUnit(t *testing.T, f watchFixture, id string) store.UnitRecord {
 	return rec
 }
 
+func assertUnitRecord(t *testing.T, f watchFixture, want store.UnitRecord) {
+	t.Helper()
+	if got := getUnit(t, f, want.UnitID); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored unit = %+v, want %+v", got, want)
+	}
+}
+
 func assertNoUnit(t *testing.T, f watchFixture, id string) {
 	t.Helper()
 	rec, found, err := f.units.GetUnit(t.Context(), id)
@@ -1030,6 +1483,22 @@ func assertBytes(t *testing.T, path, want string) {
 	t.Helper()
 	if got := readFile(t, path); got != want {
 		t.Fatalf("file %s = %q, want %q", path, got, want)
+	}
+}
+
+// Creating and removing a staging file changes the directory mtime even if no file remains.
+func observeDirectory(t *testing.T, path string) func() {
+	t.Helper()
+	must(t, os.Chtimes(path, watchTime(), watchTime()))
+	before, err := os.Stat(path)
+	must(t, err)
+	return func() {
+		t.Helper()
+		after, err := os.Stat(path)
+		must(t, err)
+		if !before.ModTime().Equal(after.ModTime()) {
+			t.Fatalf("directory %s was mutated: mtime changed from %s to %s", path, before.ModTime(), after.ModTime())
+		}
 	}
 }
 
