@@ -511,22 +511,39 @@ func testGoGenDrift(t *testing.T) {
 }
 
 func TestGenGo_CLI(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "specgen")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, "./cmd/specgen")
-	cmd.Env = goCodegenEnv()
-	if out, err := cmd.CombinedOutput(); err != nil {
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./cmd/specgen")
+	build.Env = goCodegenEnv()
+	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build specgen: %v\n%s", err, out)
 	}
-	cmd = exec.CommandContext(ctx, bin, "--help")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("specgen --help: %v\n%s", err, out)
-	}
+
+	t.Run("help exits zero and exposes flags", func(t *testing.T) {
+		out, err := invokeSpecgenCLI(t.Context(), bin, "--help")
+		if err != nil {
+			t.Fatalf("specgen --help: %v\n%s", err, out)
+		}
+		for _, flagName := range []string{"-spec", "-go-out", "-tla-out", "-check"} {
+			if !strings.Contains(string(out), flagName) {
+				t.Fatalf("specgen --help output %q is missing %s", out, flagName)
+			}
+		}
+	})
+
+	t.Run("missing required flags exits nonzero", func(t *testing.T) {
+		out, err := invokeSpecgenCLI(t.Context(), bin)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("specgen without arguments = (%v, %q), want exit code 1", err, out)
+		}
+		if !strings.Contains(string(out), "--spec") {
+			t.Fatalf("specgen without arguments output %q is missing required-flag diagnostic", out)
+		}
+	})
 }
 
 func readGoGenFile(t *testing.T, path string) []byte {

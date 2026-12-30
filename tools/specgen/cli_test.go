@@ -20,7 +20,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		}
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest, "--pkg", "override", "--out-pkg-path", genRequestPkg}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		if code != 0 || !bytes.Equal(readGoGenFile(t, dest), want) {
 			t.Fatalf("RunCLI = %d, stderr=%q; output did not match generated source", code, stderr.String())
 		}
@@ -37,7 +36,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		writeFixture(t, dest, string(crlf))
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest, "--check"}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		if code != 0 || !bytes.Equal(readGoGenFile(t, dest), crlf) {
 			t.Fatalf("RunCLI = %d, stderr=%q; --check changed or rejected CRLF output", code, stderr.String())
 		}
@@ -55,7 +53,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		writeFixture(t, dest, string(edited))
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest, "--check"}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		if code == 0 || !strings.Contains(stderr.String(), "drifted") {
 			t.Fatalf("RunCLI = %d, stderr=%q; want nonzero drift diagnostic", code, stderr.String())
 		}
@@ -65,7 +62,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		specPath, dest := staleSamePackageFixture(t)
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		generated := readGoGenFile(t, dest)
 		if code != 0 || !bytes.Contains(generated, []byte("Enabled")) || bytes.Contains(generated, []byte("ctrl.Ready")) {
 			t.Fatalf("RunCLI = %d, stderr=%q; stale output was not regenerated", code, stderr.String())
@@ -77,7 +73,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		before := readGoGenFile(t, dest)
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest, "--check"}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		if code == 0 || !strings.Contains(stderr.String(), "drifted") || !bytes.Equal(before, readGoGenFile(t, dest)) {
 			t.Fatalf("RunCLI = %d, stderr=%q; stale check should report drift without writing", code, stderr.String())
 		}
@@ -87,7 +82,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		specPath, dest := staleSamePackageFixture(t)
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		generated := readGoGenFile(t, dest)
 		if code != 0 || !bytes.Contains(generated, []byte("Enabled")) || bytes.Contains(generated, []byte("ctrl.Ready")) {
 			t.Fatalf("RunCLI = %d, stderr=%q; stale source was not replaced", code, stderr.String())
@@ -102,7 +96,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		}
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		info, err := os.Lstat(dest)
 		if code == 0 || !strings.Contains(stderr.String(), "directory") || err != nil || !info.IsDir() {
 			t.Fatalf("RunCLI = %d, stderr=%q; directory output was not guarded", code, stderr.String())
@@ -115,7 +108,6 @@ func TestRunCLI_GoOutputBranches(t *testing.T) {
 		writeFixture(t, dest, "old contents\n")
 		var stdout, stderr bytes.Buffer
 		code := specgen.RunCLI([]string{"--spec", specPath, "--go-out", dest}, &stdout, &stderr)
-		t.Skip("pending implementation in next worker")
 		if code != 0 || !bytes.HasPrefix(readGoGenFile(t, dest), []byte(genHeader)) {
 			t.Fatalf("RunCLI = %d, stderr=%q; regular file was not overwritten", code, stderr.String())
 		}
