@@ -31,17 +31,18 @@ import (
 )
 
 const (
-	step2Pending = "nerv: Step 2 CLI is not implemented\n"
-	step2Repo    = "acme/nerv"
-	step2Poll    = "/repos/" + step2Repo + "/issues/comments"
-	step2Runs    = "/api/v1/runs"
-	step2Order   = "@themachine fix"
-	step2Reply   = "acknowledged: @themachine fix"
-	step2Bot     = "nerv-bot"
-	step2Origin  = "test-intake"
-	step2Run207  = "run-207"
-	step2GitAuth = "fixture-github-value"
-	step2SofAuth = "fixture-sofa-value"
+	step2Pending       = "nerv: Step 2 CLI is not implemented\n"
+	step2Repo          = "acme/nerv"
+	step2Poll          = "/repos/" + step2Repo + "/issues/comments"
+	step2Runs          = "/api/v1/runs"
+	step2Order         = "@themachine fix"
+	step2Reply         = "acknowledged: @themachine fix"
+	step2Bot           = "nerv-bot"
+	step2Origin        = "test-intake"
+	step2Run207        = "run-207"
+	step2GitAuth       = "fixture-github-value"
+	step2SofAuth       = "fixture-sofa-value"
+	step2StaticSofAuth = "fixture-bootstrap-value"
 )
 
 var step2Epoch = time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
@@ -157,9 +158,9 @@ func testStep2LiveRetire(t *testing.T) {
 		t.Fatalf("RUNNING upstream dispatched %d successor(s)", len(calls))
 	}
 	f.sofa.succeedUpstream()
-	d.until(t, "retire commits the archive", func() bool {
+	d.until(t, "retire commits the archive and the sibling action completes", func() bool {
 		entry := step2FindWatch(t, step2List(t, opts, state), "chain")
-		return entry.Status == store.UnitStatusArchived && filepath.Clean(entry.SourcePath) == archived
+		return entry.Status == store.UnitStatusArchived && filepath.Clean(entry.SourcePath) == archived && len(f.sofa.snapshot()) >= 2
 	})
 	d.stop(t)
 	step2AssertArchived(t, f, state, active, archived, original, entry.PlanRevision)
@@ -188,13 +189,29 @@ func step2AssertArchived(t *testing.T, f *step2Fixture, state, active, archived 
 		t.Fatal("archived rule differs from its original bytes")
 	}
 	calls := f.sofa.snapshot()
-	if len(calls) != 1 || calls[0].envs["UPSTREAM_RUN_ID"] != step2Run207 || calls[0].plan != "slice-208-plan" {
-		t.Fatalf("want exactly one successor with the upstream env and plan, got %+v", calls)
+	got := make(map[string]string)
+	for _, call := range calls {
+		got[call.envs["UPSTREAM_RUN_ID"]] = call.plan
+	}
+	// Both units use the same reflex address, but each must keep its own
+	// endpoint configuration, credential, plan and upstream event.
+	want := map[string]string{step2Run207: "slice-208-plan", "ready": "static-plan"}
+	if len(calls) != len(want) || !maps.Equal(got, want) || calls[0].id == calls[1].id {
+		t.Fatalf("want one independent run per unit, got %+v", calls)
 	}
 }
 
 func testStep2StorageAndValidation(t *testing.T) {
 	t.Parallel()
+	t.Run("fresh_registries", func(t *testing.T) {
+		t.Parallel()
+		if first := cli.DefaultStoreRegistry(); first == nil || first == cli.DefaultStoreRegistry() {
+			t.Fatal("each CLI invocation needs its own store registry")
+		}
+		if first := cli.DefaultProviderRegistry(); first == nil || first == cli.DefaultProviderRegistry() {
+			t.Fatal("each CLI invocation needs its own provider registry")
+		}
+	})
 	t.Run("exit_codes", testStep2ExitCodes)
 	t.Run("default_memory_daemon", testStep2MemoryDaemon)
 	t.Run("dsn_and_duplicate_add", testStep2DSNAndDuplicate)
@@ -490,7 +507,7 @@ func (d *step2Daemon) stop(t *testing.T) {
 	case <-d.done:
 		step2SkipPending(t, d.result)
 		d.result.requireCode(t, cli.ExitOK)
-		for _, secret := range []string{step2GitAuth, step2SofAuth} {
+		for _, secret := range []string{step2GitAuth, step2SofAuth, step2StaticSofAuth} {
 			if strings.Contains(d.result.stdout+d.result.stderr, secret) {
 				t.Fatal("daemon CLI output leaked resolved credentials")
 			}
@@ -555,7 +572,7 @@ func (f step2Transport) RoundTrip(r *http.Request) (*http.Response, error) { ret
 
 func (f *step2Fixture) options(t *testing.T) cli.Options {
 	t.Helper()
-	secrets, err := plugin.NewStaticSecretResolver(map[string]string{"gh": step2GitAuth, "sf": step2SofAuth})
+	secrets, err := plugin.NewStaticSecretResolver(map[string]string{"gh": step2GitAuth, "sf": step2SofAuth, "bootstrap": step2StaticSofAuth})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,13 +648,23 @@ reflex "github_comment_issue" "reply" {
 
 func (f *step2Fixture) staticSofaSource(t *testing.T) string {
 	t.Helper()
+	plan := filepath.Join(t.TempDir(), "static.sofaplan")
+	writeFile(t, plan, []byte("static-plan"))
 	return step2CompiledConfig(t, fmt.Sprintf(`
 signal "sofa_run_event" "bootstrap" {
   run_id = "ready"
-  base_url = %q
+  base_url = %[1]q
   token_ref = secret.sf.ref
 }
-`, f.sofa.server.URL))
+reflex "sofa_new_run" "start_slice_208" {
+  on = signal.sofa_run_event.bootstrap
+  when = self.event.status == "SUCCEEDED"
+  plan_file = %[2]q
+  base_url = %[1]q
+  token_ref = secret.bootstrap.ref
+  envs = { UPSTREAM_RUN_ID = self.event.run_id }
+}
+`, f.sofa.server.URL, filepath.ToSlash(plan)))
 }
 
 func (f *step2Fixture) chainSource(t *testing.T) string {
@@ -854,11 +881,11 @@ func (s *step2FakeSofa) succeedUpstream() {
 }
 
 func (s *step2FakeSofa) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if !step2CheckAuth(w, r, step2SofAuth) {
-		return
-	}
 	if r.Method == http.MethodPost && r.URL.Path == step2Runs {
 		s.create(w, r)
+		return
+	}
+	if !step2CheckAuth(w, r, step2SofAuth) {
 		return
 	}
 	id, ok := strings.CutPrefix(r.URL.Path, step2Runs+"/")
@@ -869,7 +896,7 @@ func (s *step2FakeSofa) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.gets[id]++
 	status, updated := "RUNNING", step2Epoch
-	if id == step2Run207 && s.succeeded {
+	if (id == step2Run207 || id == "ready") && s.succeeded {
 		status, updated = "SUCCEEDED", step2Epoch.Add(time.Second)
 	}
 	known := id == "ready" || id == step2Run207 || slices.ContainsFunc(s.posts, func(post step2SofaPost) bool { return post.id == id })
@@ -891,6 +918,13 @@ func (s *step2FakeSofa) create(w http.ResponseWriter, r *http.Request) {
 	var envs map[string]string
 	if id == "" || json.Unmarshal([]byte(r.FormValue("envs")), &envs) != nil {
 		http.Error(w, "invalid run_id or envs", http.StatusBadRequest)
+		return
+	}
+	token := step2SofAuth
+	if envs["UPSTREAM_RUN_ID"] == "ready" {
+		token = step2StaticSofAuth
+	}
+	if !step2CheckAuth(w, r, token) {
 		return
 	}
 	plan, _, err := r.FormFile("plan")
