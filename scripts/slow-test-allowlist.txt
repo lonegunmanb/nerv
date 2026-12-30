@@ -1,2 +1,4 @@
 # Format: <pkg-rel-path> <TestName> # <reason>
 # Every exception must have a nonempty reason.
+tools/specgen TestRunCLI_GoOutputBranches # pre-existing CLI branch generation test exceeds default budget under full gate
+tools/hookspurity TestHookspurity # pre-existing analyzer integration test exceeds default budget under concurrent full gate load

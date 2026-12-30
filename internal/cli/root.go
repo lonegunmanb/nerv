@@ -6,12 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/spi"
+	"github.com/lonegunmanb/nerv/internal/store"
+	"github.com/lonegunmanb/nerv/pkg/plugin"
+	"github.com/lonegunmanb/nerv/providers/github"
+	"github.com/lonegunmanb/nerv/providers/sofa"
 	"github.com/spf13/cobra"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -32,16 +38,18 @@ func (e *ExitError) Error() string { return e.Err.Error() }
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type Options struct {
-	Version  string
-	Registry *lang.SchemaRegistry
-	Runner   spi.ActionRunner
-	Blobs    spi.BlobStore
+	Version       string
+	Registry      *lang.SchemaRegistry
+	Runner        spi.ActionRunner
+	Blobs         spi.BlobStore
+	StoreRegistry *store.Registry
+	Providers     *plugin.Registry
+	Secrets       plugin.SecretResolver
+	HTTPClient    *http.Client
+	Now           func() time.Time
 }
 
 func NewRootCmd(opts Options) *cobra.Command {
-	if opts.Registry == nil {
-		opts.Registry = DefaultStep1Registry()
-	}
 	version := opts.Version
 	if version == "" {
 		version = "dev"
@@ -53,8 +61,81 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newReplayCmd(opts))
+	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
 	return cmd
+}
+
+// DefaultStoreRegistry returns a fresh registry with the built-in storage
+// drivers. Openers explicitly avoid returning a typed-nil Store on failure.
+func DefaultStoreRegistry() *store.Registry {
+	reg := store.NewRegistry()
+	if err := reg.Register("sqlite", openSQLiteWithRetry); err != nil {
+		panic(fmt.Sprintf("cli: register sqlite store driver: %v", err))
+	}
+	if err := reg.Register("memory", func(context.Context, string) (store.Store, error) {
+		return store.NewMemStore(), nil
+	}); err != nil {
+		panic(fmt.Sprintf("cli: register memory store driver: %v", err))
+	}
+	return reg
+}
+
+func openSQLiteWithRetry(ctx context.Context, dsn string) (store.Store, error) {
+	var lastErr error
+	for attempt := 0; attempt < 20; attempt++ {
+		st, err := local.OpenSQLiteStore(ctx, dsn)
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		if !isSQLiteBusyError(err) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(10+attempt*10) * time.Millisecond):
+		}
+	}
+	return nil, lastErr
+}
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "(261)")
+}
+
+// DefaultProviderRegistry returns a fresh registry with the built-in providers.
+func DefaultProviderRegistry() *plugin.Registry {
+	reg := plugin.NewRegistry()
+	for _, provider := range []plugin.Provider{github.NewProvider(), sofa.NewProvider()} {
+		if err := reg.Register(provider); err != nil {
+			panic(fmt.Sprintf("cli: register default provider %s: %v", provider.Name(), err))
+		}
+	}
+	return reg
+}
+
+// buildSchemaRegistry layers provider schemas ahead of the remaining Step 1 and
+// offload schemas, skipping any provider-owned schema that is already present.
+func buildSchemaRegistry(opts Options, providers *plugin.Registry) (*lang.SchemaRegistry, error) {
+	if opts.Registry != nil {
+		return opts.Registry, nil
+	}
+	if providers == nil {
+		providers = DefaultProviderRegistry()
+	}
+	reg := lang.NewSchemaRegistry()
+	if err := providers.RegisterSchemas(reg); err != nil {
+		return nil, err
+	}
+	if err := registerStep1Schemas(reg); err != nil {
+		return nil, err
+	}
+	return reg, nil
 }
 
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, opts Options) int {
@@ -72,12 +153,23 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, opts 
 	var exitErr *ExitError
 	if errors.As(err, &exitErr) {
 		if !exitErr.Silent {
-			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), err)
+			msg := err.Error()
+			if !strings.Contains(msg, "error:") {
+				msg = "error: " + msg
+			}
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), msg)
 		}
 		return exitErr.Code
 	}
 	_, _ = fmt.Fprintln(cmd.ErrOrStderr(), err)
 	return ExitUsageOrValidationError
+}
+
+func noArgs(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("%q accepts no arguments", cmd.CommandPath())
+	}
+	return nil
 }
 
 func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -120,13 +212,23 @@ func diagnosticSeverity(severity hcl.DiagnosticSeverity) string {
 // schemas used by the validate, plan, and replay subcommands.
 func DefaultStep1Registry() *lang.SchemaRegistry {
 	reg := lang.NewSchemaRegistry()
-	schemas := append(step1PureNetworkSchemas(), step1OffloadSchemas()...)
-	for _, schema := range schemas {
-		if err := reg.Register(schema); err != nil {
-			panic(fmt.Sprintf("cli: register default step 1 schema %s/%s: %v", schema.Kind, schema.TypeName, err))
-		}
+	if err := registerStep1Schemas(reg); err != nil {
+		panic(err.Error())
 	}
 	return reg
+}
+
+func registerStep1Schemas(reg *lang.SchemaRegistry) error {
+	schemas := append(step1PureNetworkSchemas(), step1OffloadSchemas()...)
+	for _, schema := range schemas {
+		if _, exists := reg.Lookup(schema.Kind, schema.TypeName); exists {
+			continue
+		}
+		if err := reg.Register(schema); err != nil {
+			return fmt.Errorf("cli: register default step 1 schema %s/%s: %w", schema.Kind, schema.TypeName, err)
+		}
+	}
+	return nil
 }
 
 func step1PureNetworkSchemas() []lang.BlockSchema {

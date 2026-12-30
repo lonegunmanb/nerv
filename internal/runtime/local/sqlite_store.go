@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/actorrt"
+	"github.com/lonegunmanb/nerv/internal/store"
 	_ "modernc.org/sqlite" // Register the pure Go SQLite driver.
 )
 
@@ -28,6 +29,27 @@ const (
     cursor_value TEXT NOT NULL,
     updated_at   INTEGER NOT NULL
 );`
+	managedUnitsSchema = `CREATE TABLE IF NOT EXISTS managed_units (
+    unit_id       TEXT PRIMARY KEY,
+    plan_revision TEXT NOT NULL,
+    source_path   TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    retire_reason TEXT NOT NULL DEFAULT '',
+    authz_epoch   INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    archived_at   INTEGER
+);`
+	actorRemindersSchema = `CREATE TABLE IF NOT EXISTS actor_reminders (
+    actor_type TEXT NOT NULL,
+    actor_id   TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    due_at     INTEGER NOT NULL,
+    tick_gen   INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (actor_type, actor_id, name)
+);`
+	actorRemindersDueIndex = `CREATE INDEX IF NOT EXISTS idx_actor_reminders_due ON actor_reminders (due_at);`
 )
 
 var sqlitePragmas = []string{
@@ -71,7 +93,13 @@ func initializeSQLite(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("local: execute %s: %w", pragma, err)
 		}
 	}
-	for _, schema := range []string{actorStateSchema, collectorCursorSchema} {
+	for _, schema := range []string{
+		actorStateSchema,
+		collectorCursorSchema,
+		managedUnitsSchema,
+		actorRemindersSchema,
+		actorRemindersDueIndex,
+	} {
 		if _, err := db.ExecContext(ctx, schema); err != nil {
 			return fmt.Errorf("local: initialize SQLite schema: %w", err)
 		}
@@ -84,7 +112,7 @@ func (s *SQLiteStore) LoadCursor(ctx context.Context, collectorID string) (strin
 		return "", false, err
 	}
 	if strings.TrimSpace(collectorID) == "" {
-		return "", false, errors.New("local: collector ID must not be blank")
+		return "", false, fmt.Errorf("%w: collector ID must not be blank", store.ErrInvalidArgument)
 	}
 	var cursor string
 	err := s.db.QueryRowContext(ctx,
@@ -104,7 +132,7 @@ func (s *SQLiteStore) SaveCursor(ctx context.Context, collectorID, cursor string
 		return err
 	}
 	if strings.TrimSpace(collectorID) == "" {
-		return errors.New("local: collector ID must not be blank")
+		return fmt.Errorf("%w: collector ID must not be blank", store.ErrInvalidArgument)
 	}
 	updatedAt := time.Now().UTC().UnixMilli()
 	_, err := s.db.ExecContext(ctx, `
@@ -122,10 +150,10 @@ ON CONFLICT(collector_id) DO UPDATE SET
 
 func (s *SQLiteStore) StateManager(actorType, actorID string) (actorrt.StateManager, error) {
 	if strings.TrimSpace(actorType) == "" {
-		return nil, errors.New("local: actor type must not be blank")
+		return nil, fmt.Errorf("%w: actor type must not be blank", store.ErrInvalidArgument)
 	}
 	if strings.TrimSpace(actorID) == "" {
-		return nil, errors.New("local: actor ID must not be blank")
+		return nil, fmt.Errorf("%w: actor ID must not be blank", store.ErrInvalidArgument)
 	}
 	return &SQLiteStateManager{
 		db:        s.db,
