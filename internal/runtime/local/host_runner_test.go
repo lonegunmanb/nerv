@@ -78,6 +78,15 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		})
 		_ = host.Start(context.Background(), collectorSpec("large", "provider", "signal"), discardSink)
 		_ = host.Start(context.Background(), collectorSpec("offload", "provider", "signal"), discardSink)
+		complexSpec := collectorSpec("complex", "provider", "signal")
+		complexSpec.Execution = spi.ExecutionComplexOffload
+		complexStartErr := host.Start(context.Background(), complexSpec, discardSink)
+		_ = host.RegisterPoller("provider", "inline", func(spi.CollectorSpec) (local.PollFunc, error) {
+			return func(context.Context, string) (local.PollResult, error) {
+				return local.PollResult{Events: []protocol.EventEnvelope{validEvent(strings.Repeat("i", 4096))}}, nil
+			}, nil
+		})
+		_ = host.Start(context.Background(), collectorSpec("inline", "provider", "inline"), discardSink)
 		runner, _ := local.NewLocalActionRunner(local.ActionRunnerOptions{MaxTimeout: time.Second})
 		req := validRequest("op-timeout")
 		req.Timeout = 2 * time.Second
@@ -91,6 +100,7 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		_, _ = local.NewLocalActionRunner(local.ActionRunnerOptions{DefaultTimeout: -time.Second})
 		_ = nilCursorErr
 		_ = invalidHostErr
+		_ = complexStartErr
 		_ = invalidRunnerErr
 		_ = negativeRunnerErr
 		_ = timeoutErr
@@ -109,6 +119,15 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		_ = host.Start(context.Background(), collectorSpec("retry-factory", "provider", "signal"), discardSink)
 		_ = host.RegisterPoller("provider", "signal", func(spi.CollectorSpec) (local.PollFunc, error) { return nil, nil })
 		_ = host.Start(context.Background(), collectorSpec("retry-nil", "provider", "signal"), discardSink)
+		failingHost, _ := local.NewLocalCollectorHost(local.CollectorHostOptions{Cursors: failingCursorStore{}, BaseBackoff: time.Millisecond, MaxBackoff: 2 * time.Millisecond})
+		_ = failingHost.RegisterPoller("provider", "fault", func(spi.CollectorSpec) (local.PollFunc, error) {
+			return func(context.Context, string) (local.PollResult, error) {
+				return local.PollResult{Events: []protocol.EventEnvelope{validEvent("payload")}, NextCursor: "uncommitted"}, nil
+			}, nil
+		})
+		_ = failingHost.Start(context.Background(), collectorSpec("sink-fails", "provider", "fault"), func(context.Context, protocol.EventEnvelope) error { return errors.New("injected sink failure") })
+		_ = failingHost.Start(context.Background(), collectorSpec("save-fails", "provider", "fault"), discardSink)
+		_ = failingHost.Close(context.Background())
 		runner, _ := local.NewLocalActionRunner(local.ActionRunnerOptions{})
 		_, missingHandlerErr := runner.Execute(context.Background(), validRequest("not-registered"))
 		_ = missingHandlerErr
@@ -139,6 +158,7 @@ func TestLocalHostRunner_Adversarial(t *testing.T) {
 		_ = host.Close(context.Background())
 		_, _, _ = mem.LoadCursor(context.Background(), "cold-id")
 		runner, _ := local.NewLocalActionRunner(local.ActionRunnerOptions{})
+		_ = runner.RegisterHandler("provider", "action", &recordingHandler{})
 		_ = runner.BindOperation("cold-op", "provider", "action")
 		_, _ = runner.Reconcile(context.Background(), "cold-op", "")
 		_, _ = runner.Reconcile(context.Background(), "cold-other", "provider.action:remote-1")
@@ -178,4 +198,14 @@ func (*recordingHandler) Execute(_ context.Context, req spi.ActionRequest) (spi.
 }
 func (*recordingHandler) Reconcile(_ context.Context, operationID, remoteRef string) (spi.ActionReceipt, error) {
 	return spi.ActionReceipt{OperationID: operationID, RemoteRef: remoteRef, Status: spi.ActionStatusSucceeded}, nil
+}
+
+// failingCursorStore injects persistence failures at the cursor seam.
+type failingCursorStore struct{}
+
+func (failingCursorStore) LoadCursor(context.Context, string) (string, bool, error) {
+	return "", false, errors.New("injected cursor load failure")
+}
+func (failingCursorStore) SaveCursor(context.Context, string, string) error {
+	return errors.New("injected cursor save failure")
 }
