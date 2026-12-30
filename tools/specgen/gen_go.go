@@ -137,15 +137,16 @@ type effectCallSig struct {
 }
 
 type actionNames struct {
-	used     map[string]bool
-	recv     string
-	ctx      string
-	req      string
-	env      string
-	nextCtrl string
-	modified string
-	enqueued string
-	err      string
+	used      map[string]bool
+	recv      string
+	ctx       string
+	req       string
+	env       string
+	nextCtrl  string
+	modified  string
+	enqueued  string
+	err       string
+	retryWake string
 }
 
 func newActionNames(action ActionIR) *actionNames {
@@ -209,6 +210,13 @@ func (g *goGenerator) ctxName() string {
 		return g.names.ctx
 	}
 	return "ctx"
+}
+
+func (g *goGenerator) retryWakeName() string {
+	if g.names != nil && g.names.retryWake != "" {
+		return g.names.retryWake
+	}
+	return "retryWake"
 }
 
 func (g *goGenerator) reqName() string {
@@ -844,6 +852,18 @@ func actionHasReminderCut(action ActionIR) bool {
 	return false
 }
 
+func actionHasRetrySchedule(action ActionIR) bool {
+	if !action.RetrySchedule {
+		return false
+	}
+	for _, stage := range action.Stages {
+		if stage.CutStmt != nil && stage.CutStmt.Kind == StmtScheduleReminder {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *goGenerator) hasEmitOrWake() bool {
 	return g.anyStmt(func(s StmtIR) bool {
 		return s.Kind == StmtEmit || s.Kind == StmtWakeSelf
@@ -1182,6 +1202,11 @@ func (g *goGenerator) renderAction(b *strings.Builder, action ActionIR) error {
 		sig += ") error {\n"
 	}
 	b.WriteString(sig)
+	if actionHasRetrySchedule(action) && g.feature.publisher {
+		g.names.retryWake = g.allocName("retryWake")
+		fmt.Fprintf(b, "\tvar %s func()\n", g.names.retryWake)
+		fmt.Fprintf(b, "\tdefer func() {\n\t\tif %s != nil {\n\t\t\t%s()\n\t\t}\n\t}()\n", g.names.retryWake, g.names.retryWake)
+	}
 	if action.SingleFlight {
 		g.renderSingleFlightEnter(b, action)
 	}
@@ -1900,9 +1925,38 @@ func (g *goGenerator) renderScheduleCut(b *strings.Builder, action ActionIR, stm
 		return errors.New("specgen: reminder cut present without reminder support")
 	}
 	recv := g.recvName()
+	ttl := g.renderExpr(stmt.TTL, scope)
+	if action.RetrySchedule {
+		scheduleErr := g.allocName("scheduleErr")
+		fmt.Fprintf(b, "%sif %s.reminders != nil {\n", indent, recv)
+		fmt.Fprintf(b, "%s\t%s := %s.reminders.Schedule(%s, %q, %s.actorID, %q, %s)\n",
+			indent, scheduleErr, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, ttl)
+		fmt.Fprintf(b, "%s\tif %s != nil {\n", indent, scheduleErr)
+		fmt.Fprintf(b, "%s\t\t%s = %s.reminders.Schedule(context.WithoutCancel(%s), %q, %s.actorID, %q, %s)\n",
+			indent, scheduleErr, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, ttl)
+		fmt.Fprintf(b, "%s\t}\n", indent)
+		if g.feature.publisher {
+			fmt.Fprintf(b, "%s\tif %s != nil && %s.pub != nil {\n", indent, scheduleErr, recv)
+			fmt.Fprintf(b, "%s\t\t%s = func() {\n", indent, g.retryWakeName())
+			fmt.Fprintf(b, "%s\t\t\t_ = %s.pub.PublishWake(context.WithoutCancel(%s), protocol.WakeEnvelope{\n", indent, recv, g.ctxName())
+			fmt.Fprintf(b, "%s\t\t\tTargetActorType: %q,\n", indent, g.resolvedActorType())
+			fmt.Fprintf(b, "%s\t\t\tTargetActorID: %s.actorID,\n", indent, recv)
+			fmt.Fprintf(b, "%s\t\t\tTargetMethod: %q,\n", indent, action.Name)
+			fmt.Fprintf(b, "%s\t\t\tReason: %q,\n", indent, "retry")
+			fmt.Fprintf(b, "%s\t\t\tAuthzEpoch: %s.resolveAuthzEpoch(%s),\n", indent, recv, g.nextCtrlName())
+			fmt.Fprintf(b, "%s\t\t})\n", indent)
+			fmt.Fprintf(b, "%s\t\t}\n", indent)
+			fmt.Fprintf(b, "%s\t}\n", indent)
+		}
+		fmt.Fprintf(b, "%s\tif %s != nil {\n", indent, scheduleErr)
+		g.renderReturnWithError(b, action, scheduleErr, indent+"\t\t")
+		fmt.Fprintf(b, "%s\t}\n", indent)
+		fmt.Fprintf(b, "%s}\n", indent)
+		return nil
+	}
 	fmt.Fprintf(b, "%sif %s.reminders != nil {\n", indent, recv)
 	fmt.Fprintf(b, "%s\tif err := %s.reminders.Schedule(%s, %q, %s.actorID, %q, %s); err != nil {\n",
-		indent, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, g.renderExpr(stmt.TTL, scope))
+		indent, recv, g.ctxName(), g.resolvedActorType(), recv, stmt.ReminderName, ttl)
 	g.renderReturnWithError(b, action, "err", indent+"\t\t")
 	fmt.Fprintf(b, "%s\t}\n%s}\n", indent, indent)
 	return nil

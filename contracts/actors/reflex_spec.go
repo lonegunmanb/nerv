@@ -41,6 +41,8 @@ type ReflexControl struct {
 	Mode                       ReflexIdempotencyMode
 	Revoked                    bool
 	StartedExecuteWhileRevoked bool
+	WakePending                bool
+	RetryPending               bool
 }
 
 type ReflexDispatchReq struct {
@@ -60,9 +62,10 @@ type ReflexRevokeResp struct {
 
 // ReflexStepResult carries the single result across the effects cut.
 type ReflexStepResult struct {
-	IsReconcile bool
-	Receipt     domain.ReceiptInput
-	Reconcile   domain.ReconcileInput
+	IsReconcile     bool
+	StateLoadFailed bool
+	Receipt         domain.ReceiptInput
+	Reconcile       domain.ReconcileInput
 }
 
 type ReflexDispatchOutcome string
@@ -117,28 +120,35 @@ func (s *Reflex) EvaluateAndDispatch(req ReflexDispatchReq) (ReflexDispatchResp,
 		s.BranchRequire(s.ctrl.Phase == ReflexIdle && !s.ctrl.Revoked)
 		s.ctrl.Phase = ReflexDispatched
 		s.ctrl.Mode = ReflexModeIdempotent
+		s.ctrl.WakePending = true
 	case OutcomeDispatchReconcilable:
 		s.BranchRequire(s.ctrl.Phase == ReflexIdle && !s.ctrl.Revoked)
 		s.ctrl.Phase = ReflexDispatched
 		s.ctrl.Mode = ReflexModeReconcilable
+		s.ctrl.WakePending = true
 	case OutcomeDispatchNonReplayable:
 		s.BranchRequire(s.ctrl.Phase == ReflexIdle && !s.ctrl.Revoked)
 		s.ctrl.Phase = ReflexDispatched
 		s.ctrl.Mode = ReflexModeNonReplayable
+		s.ctrl.WakePending = true
 	case OutcomeDispatchAborted:
 		s.BranchRequire(s.ctrl.Phase == ReflexIdle)
 		s.ctrl.Phase = ReflexAborted
 		return actorspec.DomainResp[ReflexDispatchResp](), nil
 	case OutcomeDispatchNoOp:
 		s.BranchRequire(s.ctrl.Phase != ReflexIdle)
-		return actorspec.DomainResp[ReflexDispatchResp](), nil
+		if !s.ctrl.WakePending && !s.ctrl.RetryPending {
+			return actorspec.DomainResp[ReflexDispatchResp](), nil
+		}
 	}
 	s.WakeSelf("RunStep", "dispatch")
+	s.ctrl.WakePending = false
 	return actorspec.DomainResp[ReflexDispatchResp](), nil
 }
 
 //nerv:trigger=wake
 //nerv:reminder=reflex_retry
+//nerv:schedule_retry
 func (s *Reflex) RunStep() error {
 	s.SingleFlight()
 	s.Require((s.ctrl.Phase == ReflexDispatched && !s.ctrl.Revoked) || s.ctrl.Phase == ReflexReconciling)
@@ -150,30 +160,39 @@ func (s *Reflex) RunStep() error {
 	switch actorspec.Eval(s.dom.ApplyStep(stepRes)) {
 	case OutcomeStepSucceeded:
 		s.ctrl.Phase = ReflexSucceeded
+		s.ctrl.RetryPending = false
 		s.Emit("reflex_to_downstream", "gate", "downstream", "ApplyEvent", "event_kind", "reflex.succeeded")
 		return nil
 	case OutcomeStepConflict:
 		s.ctrl.Phase = ReflexAborted
+		s.ctrl.RetryPending = false
 		return nil
 	case OutcomeStepFatalOrManual:
 		s.ctrl.Phase = ReflexManualReview
+		s.ctrl.RetryPending = false
 		return nil
 	case OutcomeStepUnknown:
 		s.BranchRequire(s.ctrl.Phase == ReflexDispatched && s.ctrl.Mode == ReflexModeNonReplayable)
 		s.ctrl.Phase = ReflexUnknown
+		s.ctrl.RetryPending = false
 		return nil
 	case OutcomeStepAbortedRevoked:
 		s.BranchRequire(s.ctrl.Revoked)
 		s.ctrl.Phase = ReflexAborted
+		s.ctrl.RetryPending = false
 		return nil
 	case OutcomeStepRetryExecute:
 		s.BranchRequire(!s.ctrl.Revoked && ((s.ctrl.Phase == ReflexDispatched && s.ctrl.Mode == ReflexModeIdempotent) || (s.ctrl.Phase == ReflexReconciling && s.ctrl.Mode == ReflexModeReconcilable)))
 		s.ctrl.Phase = ReflexDispatched
+		s.ctrl.RetryPending = true
 	case OutcomeStepContinueReconcile:
 		s.BranchRequire((s.ctrl.Phase == ReflexReconciling && s.ctrl.Mode != ReflexModeNonReplayable) || s.ctrl.Mode == ReflexModeReconcilable || (s.ctrl.Mode == ReflexModeIdempotent && s.ctrl.Revoked))
 		s.ctrl.Phase = ReflexReconciling
+		s.ctrl.RetryPending = true
 	}
 	s.ScheduleReminder(ReflexRetryReminder, DefaultReflexRetryTTL)
+	s.Require(s.ctrl.Phase == ReflexDispatched || s.ctrl.Phase == ReflexReconciling)
+	s.ctrl.RetryPending = false
 	return nil
 }
 

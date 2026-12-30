@@ -61,7 +61,7 @@ func NewReflexActor(actorID string, cfg ReflexActorConfig) *ReflexActor {
 		OnDeadLetter: cfg.OnDeadLetter,
 		InitEnvelope: func() actorrt.PersistedEnvelope[ReflexControl, struct{}] {
 			return actorrt.PersistedEnvelope[ReflexControl, struct{}]{
-				Control: ReflexControl{Phase: ReflexIdle, Mode: ReflexModeNonReplayable, Revoked: false, StartedExecuteWhileRevoked: false},
+				Control: ReflexControl{Phase: ReflexIdle, Mode: ReflexModeNonReplayable, Revoked: false, StartedExecuteWhileRevoked: false, WakePending: false, RetryPending: false},
 			}
 		},
 		SkipUnchangedSave: cfg.SkipUnchangedSave,
@@ -157,6 +157,8 @@ func (a *ReflexActor) EvaluateAndDispatch(ctx context.Context, req ReflexDispatc
 		modified = true
 		nextCtrl.Mode = ReflexModeIdempotent
 		modified = true
+		nextCtrl.WakePending = true
+		modified = true
 	case OutcomeDispatchReconcilable:
 		if !((nextCtrl.Phase == ReflexIdle) && (!nextCtrl.Revoked)) {
 			<-a.turnSem
@@ -166,6 +168,8 @@ func (a *ReflexActor) EvaluateAndDispatch(ctx context.Context, req ReflexDispatc
 		modified = true
 		nextCtrl.Mode = ReflexModeReconcilable
 		modified = true
+		nextCtrl.WakePending = true
+		modified = true
 	case OutcomeDispatchNonReplayable:
 		if !((nextCtrl.Phase == ReflexIdle) && (!nextCtrl.Revoked)) {
 			<-a.turnSem
@@ -174,6 +178,8 @@ func (a *ReflexActor) EvaluateAndDispatch(ctx context.Context, req ReflexDispatc
 		nextCtrl.Phase = ReflexDispatched
 		modified = true
 		nextCtrl.Mode = ReflexModeNonReplayable
+		modified = true
+		nextCtrl.WakePending = true
 		modified = true
 	case OutcomeDispatchAborted:
 		if !(nextCtrl.Phase == ReflexIdle) {
@@ -193,12 +199,14 @@ func (a *ReflexActor) EvaluateAndDispatch(ctx context.Context, req ReflexDispatc
 			<-a.turnSem
 			return *new(domain.ReflexDecision), actorrt.ErrPreconditionFailed
 		}
-		if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "EvaluateAndDispatch"); err1 != nil {
+		if (!nextCtrl.WakePending) && (!nextCtrl.RetryPending) {
+			if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "EvaluateAndDispatch"); err1 != nil {
+				<-a.turnSem
+				return *new(domain.ReflexDecision), err1
+			}
 			<-a.turnSem
-			return *new(domain.ReflexDecision), err1
+			return domResp, nil
 		}
-		<-a.turnSem
-		return domResp, nil
 	}
 	committed, commitErr := a.commitStageWithCut(ctx, &env, nextCtrl, modified, enqueued, "EvaluateAndDispatch")
 	if !committed && commitErr != nil {
@@ -221,10 +229,35 @@ func (a *ReflexActor) EvaluateAndDispatch(ctx context.Context, req ReflexDispatc
 	if commitErr != nil {
 		return *new(domain.ReflexDecision), commitErr
 	}
+	select {
+	case a.turnSem <- struct{}{}:
+	case <-ctx.Done():
+		return *new(domain.ReflexDecision), ctx.Err()
+	}
+	env, _, err1 = a.rt.Load(ctx)
+	if err1 != nil {
+		<-a.turnSem
+		return *new(domain.ReflexDecision), err1
+	}
+	nextCtrl = env.Control
+	modified, enqueued = false, false
+	nextCtrl.WakePending = false
+	modified = true
+	if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "EvaluateAndDispatch"); err1 != nil {
+		<-a.turnSem
+		return *new(domain.ReflexDecision), err1
+	}
+	<-a.turnSem
 	return domResp, nil
 }
 
 func (a *ReflexActor) RunStep(ctx context.Context) error {
+	var retryWake func()
+	defer func() {
+		if retryWake != nil {
+			retryWake()
+		}
+	}()
 	a.sfMu.Lock()
 	if a.sfActive["RunStep"] {
 		a.sfMu.Unlock()
@@ -302,6 +335,8 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 	case OutcomeStepSucceeded:
 		nextCtrl.Phase = ReflexSucceeded
 		modified = true
+		nextCtrl.RetryPending = false
+		modified = true
 		{
 			payloadMap := map[string]any{}
 			payloadMap["event_kind"] = "reflex.succeeded"
@@ -337,6 +372,8 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 	case OutcomeStepConflict:
 		nextCtrl.Phase = ReflexAborted
 		modified = true
+		nextCtrl.RetryPending = false
+		modified = true
 		if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "RunStep"); err1 != nil {
 			<-a.turnSem
 			return err1
@@ -345,6 +382,8 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 		return nil
 	case OutcomeStepFatalOrManual:
 		nextCtrl.Phase = ReflexManualReview
+		modified = true
+		nextCtrl.RetryPending = false
 		modified = true
 		if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "RunStep"); err1 != nil {
 			<-a.turnSem
@@ -359,6 +398,8 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 		}
 		nextCtrl.Phase = ReflexUnknown
 		modified = true
+		nextCtrl.RetryPending = false
+		modified = true
 		if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "RunStep"); err1 != nil {
 			<-a.turnSem
 			return err1
@@ -371,6 +412,8 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 			return actorrt.ErrPreconditionFailed
 		}
 		nextCtrl.Phase = ReflexAborted
+		modified = true
+		nextCtrl.RetryPending = false
 		modified = true
 		if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "RunStep"); err1 != nil {
 			<-a.turnSem
@@ -385,12 +428,16 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 		}
 		nextCtrl.Phase = ReflexDispatched
 		modified = true
+		nextCtrl.RetryPending = true
+		modified = true
 	case OutcomeStepContinueReconcile:
 		if !((((nextCtrl.Phase == ReflexReconciling) && (nextCtrl.Mode != ReflexModeNonReplayable)) || (nextCtrl.Mode == ReflexModeReconcilable)) || ((nextCtrl.Mode == ReflexModeIdempotent) && nextCtrl.Revoked)) {
 			<-a.turnSem
 			return actorrt.ErrPreconditionFailed
 		}
 		nextCtrl.Phase = ReflexReconciling
+		modified = true
+		nextCtrl.RetryPending = true
 		modified = true
 	}
 	committed1, commitErr1 := a.commitStageWithCut(ctx, &env, nextCtrl, modified, enqueued, "RunStep")
@@ -400,8 +447,23 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 	}
 	<-a.turnSem
 	if a.reminders != nil {
-		if err := a.reminders.Schedule(ctx, "reflex", a.actorID, "reflex_retry", 1000000000); err != nil {
-			return err
+		scheduleErr := a.reminders.Schedule(ctx, "reflex", a.actorID, "reflex_retry", 1000000000)
+		if scheduleErr != nil {
+			scheduleErr = a.reminders.Schedule(context.WithoutCancel(ctx), "reflex", a.actorID, "reflex_retry", 1000000000)
+		}
+		if scheduleErr != nil && a.pub != nil {
+			retryWake = func() {
+				_ = a.pub.PublishWake(context.WithoutCancel(ctx), protocol.WakeEnvelope{
+					TargetActorType: "reflex",
+					TargetActorID:   a.actorID,
+					TargetMethod:    "RunStep",
+					Reason:          "retry",
+					AuthzEpoch:      a.resolveAuthzEpoch(nextCtrl),
+				})
+			}
+		}
+		if scheduleErr != nil {
+			return scheduleErr
 		}
 	}
 	if commitErr1 != nil {
@@ -419,6 +481,12 @@ func (a *ReflexActor) RunStep(ctx context.Context) error {
 	}
 	nextCtrl = env.Control
 	modified, enqueued = false, false
+	if !((nextCtrl.Phase == ReflexDispatched) || (nextCtrl.Phase == ReflexReconciling)) {
+		<-a.turnSem
+		return actorrt.ErrPreconditionFailed
+	}
+	nextCtrl.RetryPending = false
+	modified = true
 	if err1 := a.commitStage(ctx, &env, nextCtrl, modified, enqueued, "RunStep"); err1 != nil {
 		<-a.turnSem
 		return err1

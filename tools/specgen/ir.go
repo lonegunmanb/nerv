@@ -135,14 +135,15 @@ type EnumValueIR struct {
 }
 
 type ActionIR struct {
-	Name         string
-	Trigger      ActionTrigger
-	ReminderName string
-	SingleFlight bool
-	ReqType      TypeRef
-	RespType     TypeRef
-	Stages       []StageIR
-	Pos          SourcePos
+	Name          string
+	Trigger       ActionTrigger
+	ReminderName  string
+	SingleFlight  bool
+	RetrySchedule bool
+	ReqType       TypeRef
+	RespType      TypeRef
+	Stages        []StageIR
+	Pos           SourcePos
 }
 
 type StageIR struct {

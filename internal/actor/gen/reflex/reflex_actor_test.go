@@ -66,7 +66,7 @@ func testRequire(t *testing.T) {
 			req := dispatchRequest(spi.IdempotencyIdempotent)
 			tc.change(&req.Require)
 			got, err := actor.EvaluateAndDispatch(t.Context(), req)
-			pendingAdapter(t, err)
+			mustAdapter(t, err)
 			assertRejected(t, sm, actor, io, runner, got, tc.reason)
 		})
 	}
@@ -74,7 +74,7 @@ func testRequire(t *testing.T) {
 		io, runner := &reflexIO{}, &runnerSpy{}
 		_, sm, actor := memReflex(t, io, runner)
 		got, err := actor.OnRevoke(t.Context(), actors.ReflexRevokeReq{AuthzEpoch: epoch + 1})
-		pendingAdapter(t, err)
+		mustAdapter(t, err)
 		if !got.Revoked {
 			t.Fatalf("revocation response = %+v", got)
 		}
@@ -138,7 +138,7 @@ func testRedelivery(t *testing.T) {
 	}
 	verdict, err := bus.HandleOutbox(t.Context(), item)
 	mustReflex(t, err)
-	pendingAdapter(t, dispatchErr)
+	mustAdapter(t, dispatchErr)
 	if verdict != protocol.AckOK || decision.Kind != domain.DecisionExecute {
 		t.Fatalf("first delivery = %v / %+v", verdict, decision)
 	}
@@ -600,7 +600,7 @@ func testColdRestart(t *testing.T) {
 	assertEmptyReflex(t, sm)
 	raw := jsonBytes(t, req)
 	resp, err := actor.Invoke(t.Context(), "EvaluateAndDispatch", raw)
-	pendingAdapter(t, err)
+	mustAdapter(t, err)
 	var decision domain.ReflexDecision
 	mustReflex(t, json.Unmarshal(resp, &decision))
 	if decision.Kind != domain.DecisionExecute {
@@ -734,31 +734,19 @@ func afterDispatch(t *testing.T, actor *reflex.ReflexActor, req actors.ReflexDis
 	t.Helper()
 	mustReflex(t, req.ActionSpec.Validate())
 	got, err := actor.EvaluateAndDispatch(t.Context(), req)
-	pendingAdapter(t, err)
+	mustAdapter(t, err)
 	if got.Kind != domain.DecisionExecute {
 		t.Fatalf("dispatch = %+v; want EXECUTE", got)
 	}
 }
 
-// synctest reports a skip on its hidden subtest; also expose it on the named test.
 func reflexSynctest(t *testing.T, run func(*testing.T)) {
 	t.Helper()
-	var skipped bool
-	synctest.Test(t, func(inner *testing.T) {
-		defer func() { skipped = inner.Skipped() }()
-		run(inner)
-	})
-	if skipped && !t.Failed() {
-		t.Skip("pending implementation in next worker")
-	}
+	synctest.Test(t, run)
 }
 
-func pendingAdapter(t *testing.T, err error) {
+func mustAdapter(t *testing.T, err error) {
 	t.Helper()
-	if errors.Is(err, reflex.ErrPendingImplementation) {
-		// PENDING_IMPL: the real adapter must persist the domain outcome and run the matching control branch.
-		t.Skip("pending implementation in next worker")
-	}
 	mustReflex(t, err)
 }
 

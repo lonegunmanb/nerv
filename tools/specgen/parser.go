@@ -62,22 +62,23 @@ type actorLayout struct {
 }
 
 type directives struct {
-	actor       string
-	actorSet    bool
-	actorPos    token.Pos
-	actorType   string
-	ackReminder string
-	rpc         bool
-	triggerWake bool
-	reminder    string
-	invariant   bool
-	liveness    bool
-	set         bool
-	seq         bool
-	bound       int
-	boundSet    bool
-	defaultVal  string
-	defaultSet  bool
+	actor         string
+	actorSet      bool
+	actorPos      token.Pos
+	actorType     string
+	ackReminder   string
+	rpc           bool
+	triggerWake   bool
+	reminder      string
+	retrySchedule bool
+	invariant     bool
+	liveness      bool
+	set           bool
+	seq           bool
+	bound         int
+	boundSet      bool
+	defaultVal    string
+	defaultSet    bool
 }
 
 // ParseSpecFile parses a Go actor specification into its intermediate representation.
@@ -816,10 +817,11 @@ func (p *specParser) returnsBool(list *ast.FieldList) bool {
 
 func (p *specParser) parseAction(funcDecl *ast.FuncDecl, doc directives) {
 	action := ActionIR{
-		Name:         funcDecl.Name.Name,
-		Trigger:      TriggerRPC,
-		ReminderName: doc.reminder,
-		Pos:          p.pos(funcDecl),
+		Name:          funcDecl.Name.Name,
+		Trigger:       TriggerRPC,
+		ReminderName:  doc.reminder,
+		RetrySchedule: doc.retrySchedule,
+		Pos:           p.pos(funcDecl),
 	}
 	if doc.triggerWake {
 		action.Trigger = TriggerWake
@@ -2255,6 +2257,8 @@ func applyDirective(doc *directives, line string, pos token.Pos) {
 		doc.triggerWake = value == "wake"
 	case hasDirectiveKey(line, "nerv:reminder"):
 		doc.reminder, _ = directiveValue(line, "nerv:reminder")
+	case line == "nerv:schedule_retry":
+		doc.retrySchedule = true
 	case hasDirectiveKey(line, "tla:bound"):
 		arg, _ := directiveArg(line, "tla:bound")
 		if bound, err := strconv.Atoi(arg); err == nil {
