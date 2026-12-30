@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/spi"
+	"github.com/lonegunmanb/nerv/internal/store"
+	"github.com/lonegunmanb/nerv/pkg/plugin"
 	"github.com/spf13/cobra"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -32,10 +35,15 @@ func (e *ExitError) Error() string { return e.Err.Error() }
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type Options struct {
-	Version  string
-	Registry *lang.SchemaRegistry
-	Runner   spi.ActionRunner
-	Blobs    spi.BlobStore
+	Version       string
+	Registry      *lang.SchemaRegistry
+	Runner        spi.ActionRunner
+	Blobs         spi.BlobStore
+	StoreRegistry *store.Registry
+	Providers     *plugin.Registry
+	Secrets       plugin.SecretResolver
+	HTTPClient    *http.Client
+	Now           func() time.Time
 }
 
 func NewRootCmd(opts Options) *cobra.Command {
@@ -53,8 +61,20 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newReplayCmd(opts))
+	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
 	return cmd
+}
+
+// DefaultStoreRegistry is the stub for Step 2 store registration.
+func DefaultStoreRegistry() *store.Registry { return store.NewRegistry() }
+
+// DefaultProviderRegistry is the stub for Step 2 provider registration.
+func DefaultProviderRegistry() *plugin.Registry { return plugin.NewRegistry() }
+
+var errStep2Pending = errors.New("nerv: Step 2 CLI is not implemented")
+
+func runStep2Pending(*cobra.Command, []string) error {
+	return &ExitError{Code: ExitRuntimeError, Err: errStep2Pending}
 }
 
 func Execute(ctx context.Context, args []string, stdout, stderr io.Writer, opts Options) int {
