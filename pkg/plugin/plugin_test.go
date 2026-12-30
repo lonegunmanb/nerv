@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/spi"
@@ -41,6 +43,7 @@ func TestPluginSDK_Adversarial(t *testing.T) {
 	})
 	t.Run("RegistryValidation", testRegistryValidation)
 	t.Run("SchemaRollback", testSchemaRollback)
+	t.Run("ProviderSchemaCollision", testProviderSchemaCollision)
 	t.Run("StaticCopy", testStaticResolver)
 	t.Run("ConcurrentEcho", testConcurrentEcho)
 	t.Run("DependencyBoundary", testDependencyBoundary)
@@ -559,17 +562,35 @@ func testConcurrentEcho(t *testing.T) {
 }
 
 type fixtureProvider struct {
-	name    string
-	schemas []lang.BlockSchema
+	name         string
+	schemas      []lang.BlockSchema
+	pollSpec     spi.CollectorSpec
+	pollDeps     plugin.ProviderDeps
+	actionType   string
+	actionConfig []byte
+	actionDeps   plugin.ProviderDeps
+}
+
+type fixtureActionHandler struct{}
+
+func (*fixtureActionHandler) Execute(context.Context, spi.ActionRequest) (spi.ActionReceipt, error) {
+	return spi.ActionReceipt{OperationID: "fixture-operation"}, nil
+}
+func (*fixtureActionHandler) Reconcile(context.Context, string, string) (spi.ActionReceipt, error) {
+	return spi.ActionReceipt{OperationID: "fixture-operation"}, nil
 }
 
 func (p *fixtureProvider) Name() string                { return p.name }
 func (p *fixtureProvider) Schemas() []lang.BlockSchema { return p.schemas }
-func (*fixtureProvider) NewPoller(spi.CollectorSpec, plugin.ProviderDeps) (plugin.PollFunc, error) {
-	return nil, errors.New("fixture has no poller")
+func (p *fixtureProvider) NewPoller(spec spi.CollectorSpec, deps plugin.ProviderDeps) (plugin.PollFunc, error) {
+	p.pollSpec, p.pollDeps = spec, deps
+	return func(_ context.Context, cursor string) (plugin.PollResult, error) {
+		return plugin.PollResult{NextCursor: cursor + ":fixture"}, nil
+	}, nil
 }
-func (*fixtureProvider) NewActionHandler(string, []byte, plugin.ProviderDeps) (plugin.ActionHandler, error) {
-	return nil, errors.New("fixture has no action handler")
+func (p *fixtureProvider) NewActionHandler(actionType string, cfgJSON []byte, deps plugin.ProviderDeps) (plugin.ActionHandler, error) {
+	p.actionType, p.actionConfig, p.actionDeps = actionType, append([]byte(nil), cfgJSON...), deps
+	return &fixtureActionHandler{}, nil
 }
 
 func signalSchema(provider, typ string) lang.BlockSchema {
@@ -619,6 +640,47 @@ func testRegistryValidation(t *testing.T) {
 				t.Errorf("invalid registration: error = %v, found = %t, before = %v, after = %v", err, found, before, after)
 			}
 		})
+	}
+}
+
+func TestProvider_FactoryContract(t *testing.T) {
+	t.Parallel()
+	providerFixture := &fixtureProvider{name: "factory"}
+	var provider plugin.Provider = providerFixture
+	spec := spi.CollectorSpec{ID: "collector-29", Provider: "factory", SignalType: "factory_event", ConfigJSON: []byte(`{"mode":"test"}`)}
+	secrets := plugin.NewEnvSecretResolver("FACTORY_")
+	echo := newEchoGuard(t, plugin.EchoGuardOptions{TrustedSenderIDs: []string{trustedBot}})
+	client := &http.Client{Timeout: time.Second}
+	now := time.Unix(29, 0).UTC()
+	deps := plugin.ProviderDeps{Secrets: secrets, Echo: echo, HTTPClient: client, Now: func() time.Time { return now }}
+	actionConfig := []byte(`{"target":"fixture"}`)
+
+	poller, pollErr := provider.NewPoller(spec, deps)
+	pollResult, pollCallErr := poller(t.Context(), "cursor-29")
+	handler, actionErr := provider.NewActionHandler("fixture_action", actionConfig, deps)
+	receipt, executeErr := handler.Execute(t.Context(), spi.ActionRequest{})
+	// PENDING_IMPL: provider factories receive the complete injected arguments and return usable fixture values.
+	_ = pollResult
+	_ = pollCallErr
+	_ = receipt
+	_ = executeErr
+	t.Skip("pending implementation in next worker")
+	if pollErr != nil || pollCallErr != nil || pollResult.NextCursor != "cursor-29:fixture" {
+		t.Errorf("NewPoller result = %+v, factory error = %v, call error = %v", pollResult, pollErr, pollCallErr)
+	}
+	if providerFixture.pollSpec.ID != spec.ID || providerFixture.pollSpec.Provider != spec.Provider ||
+		!bytes.Equal(providerFixture.pollSpec.ConfigJSON, spec.ConfigJSON) ||
+		providerFixture.pollDeps.Secrets != secrets || providerFixture.pollDeps.Echo != echo ||
+		providerFixture.pollDeps.HTTPClient != client || providerFixture.pollDeps.Now() != now {
+		t.Error("NewPoller did not preserve its spec and injected dependencies")
+	}
+	if actionErr != nil || handler == nil || executeErr != nil || receipt.OperationID != "fixture-operation" {
+		t.Errorf("NewActionHandler returned handler=%T, error=%v; Execute receipt=%+v, error=%v", handler, actionErr, receipt, executeErr)
+	}
+	if providerFixture.actionType != "fixture_action" || !bytes.Equal(providerFixture.actionConfig, actionConfig) ||
+		providerFixture.actionDeps.Secrets != secrets || providerFixture.actionDeps.Echo != echo ||
+		providerFixture.actionDeps.HTTPClient != client || providerFixture.actionDeps.Now() != now {
+		t.Error("NewActionHandler did not preserve its action arguments and injected dependencies")
 	}
 }
 
@@ -725,6 +787,33 @@ func testSchemaRollback(t *testing.T) {
 	checkSchema(t, dest, unrelated)
 	for _, schema := range []lang.BlockSchema{early, lateFirst, lateConflict, lateAfter} {
 		checkSchema(t, retry, schema)
+	}
+}
+
+func testProviderSchemaCollision(t *testing.T) {
+	t.Parallel()
+	registry := plugin.NewRegistry()
+	unique := signalSchema("alpha", "unique")
+	collisionAlpha := signalSchema("alpha", "shared")
+	collisionBeta := signalSchema("beta", "shared")
+	distinctBeta := signalSchema("beta", "distinct")
+	registerErr := errors.Join(
+		registry.Register(&fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{unique, collisionAlpha}}),
+		registry.Register(&fixtureProvider{name: "beta", schemas: []lang.BlockSchema{collisionBeta, distinctBeta}}),
+	)
+	dest := lang.NewSchemaRegistry()
+	assemblyErr := registry.RegisterSchemas(dest)
+	// PENDING_IMPL: source-provider key collisions are rejected before any schema is installed.
+	_ = registerErr
+	_ = assemblyErr
+	t.Skip("pending implementation in next worker")
+	if registerErr != nil || assemblyErr == nil {
+		t.Fatalf("provider registration error = %v, source collision assembly error = %v", registerErr, assemblyErr)
+	}
+	for _, schema := range []lang.BlockSchema{unique, collisionAlpha, collisionBeta, distinctBeta} {
+		if _, found := dest.Lookup(schema.Kind, schema.TypeName); found {
+			t.Errorf("failed source-collision assembly partially installed %q from provider %q", schema.TypeName, schema.Provider)
+		}
 	}
 }
 
