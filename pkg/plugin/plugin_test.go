@@ -660,8 +660,10 @@ func TestProvider_FactoryContract(t *testing.T) {
 	handler, actionErr := provider.NewActionHandler("fixture_action", actionConfig, deps)
 	receipt, executeErr := handler.Execute(t.Context(), spi.ActionRequest{})
 	// PENDING_IMPL: provider factories receive the complete injected arguments and return usable fixture values.
+	_ = pollErr
 	_ = pollResult
 	_ = pollCallErr
+	_ = actionErr
 	_ = receipt
 	_ = executeErr
 	t.Skip("pending implementation in next worker")
@@ -795,12 +797,16 @@ func testProviderSchemaCollision(t *testing.T) {
 	registry := plugin.NewRegistry()
 	unique := signalSchema("alpha", "unique")
 	collisionAlpha := signalSchema("alpha", "shared")
-	collisionBeta := signalSchema("beta", "shared")
 	distinctBeta := signalSchema("beta", "distinct")
+	// Register beta with a valid snapshot, then expose the provider-to-provider collision
+	// through its public Schemas method. This keeps both providers successfully registered
+	// while exercising assembly's full preflight against a changing provider declaration.
+	beta := &fixtureProvider{name: "beta", schemas: []lang.BlockSchema{signalSchema("beta", "initial")}}
 	registerErr := errors.Join(
 		registry.Register(&fixtureProvider{name: "alpha", schemas: []lang.BlockSchema{unique, collisionAlpha}}),
-		registry.Register(&fixtureProvider{name: "beta", schemas: []lang.BlockSchema{collisionBeta, distinctBeta}}),
+		registry.Register(beta),
 	)
+	beta.schemas = []lang.BlockSchema{collisionAlpha, distinctBeta}
 	dest := lang.NewSchemaRegistry()
 	assemblyErr := registry.RegisterSchemas(dest)
 	// PENDING_IMPL: source-provider key collisions are rejected before any schema is installed.
@@ -810,7 +816,7 @@ func testProviderSchemaCollision(t *testing.T) {
 	if registerErr != nil || assemblyErr == nil {
 		t.Fatalf("provider registration error = %v, source collision assembly error = %v", registerErr, assemblyErr)
 	}
-	for _, schema := range []lang.BlockSchema{unique, collisionAlpha, collisionBeta, distinctBeta} {
+	for _, schema := range []lang.BlockSchema{unique, collisionAlpha, distinctBeta} {
 		if _, found := dest.Lookup(schema.Kind, schema.TypeName); found {
 			t.Errorf("failed source-collision assembly partially installed %q from provider %q", schema.TypeName, schema.Provider)
 		}
