@@ -2,7 +2,10 @@ package local
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/store"
@@ -10,38 +13,279 @@ import (
 
 var _ store.Store = (*SQLiteStore)(nil)
 
-var errPendingStoreImplementation = errors.New("store: pending implementation")
-
 func (*SQLiteStore) Driver() string { return "sqlite" }
 
-func (*SQLiteStore) ListActors(context.Context, string) ([]string, error) {
-	return nil, errPendingStoreImplementation
+func (s *SQLiteStore) ListActors(ctx context.Context, actorType string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(actorType) == "" {
+		return nil, fmt.Errorf("%w: actor type must not be blank", store.ErrInvalidArgument)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT DISTINCT actor_id FROM actor_state
+WHERE actor_type = ?
+ORDER BY actor_id ASC`, actorType)
+	if err != nil {
+		return nil, fmt.Errorf("local: list actors of type %q: %w", actorType, err)
+	}
+	defer func() { _ = rows.Close() }()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("local: scan actor of type %q: %w", actorType, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("local: iterate actors of type %q: %w", actorType, err)
+	}
+	return ids, nil
 }
 
-func (*SQLiteStore) UpsertUnit(context.Context, store.UnitRecord) error {
-	return errPendingStoreImplementation
+func (s *SQLiteStore) UpsertUnit(ctx context.Context, rec store.UnitRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	createdAt := normalizeStoreTime(rec.CreatedAt).UnixMicro()
+	updatedAt := normalizeStoreTime(rec.UpdatedAt).UnixMicro()
+	var archivedAt sql.NullInt64
+	if rec.ArchivedAt != nil {
+		archivedAt = sql.NullInt64{Int64: normalizeStoreTime(*rec.ArchivedAt).UnixMicro(), Valid: true}
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO managed_units (
+    unit_id, plan_revision, source_path, status, retire_reason,
+    authz_epoch, created_at, updated_at, archived_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(unit_id) DO UPDATE SET
+    plan_revision = excluded.plan_revision,
+    source_path = excluded.source_path,
+    status = excluded.status,
+    retire_reason = excluded.retire_reason,
+    authz_epoch = excluded.authz_epoch,
+    updated_at = excluded.updated_at,
+    archived_at = excluded.archived_at`,
+		rec.UnitID, rec.PlanRevision, rec.SourcePath, string(rec.Status), rec.RetireReason,
+		int64(rec.AuthzEpoch), createdAt, updatedAt, archivedAt) //nolint:gosec // G115: UnitRecord.Validate bounds AuthzEpoch to math.MaxInt64.
+	if err != nil {
+		return fmt.Errorf("local: upsert unit %q: %w", rec.UnitID, err)
+	}
+	return nil
 }
 
-func (*SQLiteStore) GetUnit(context.Context, string) (store.UnitRecord, bool, error) {
-	return store.UnitRecord{}, false, errPendingStoreImplementation
+func (s *SQLiteStore) GetUnit(ctx context.Context, unitID string) (store.UnitRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return store.UnitRecord{}, false, err
+	}
+	if strings.TrimSpace(unitID) == "" {
+		return store.UnitRecord{}, false, fmt.Errorf("%w: unit ID must not be blank", store.ErrInvalidArgument)
+	}
+	row := s.db.QueryRowContext(ctx, `
+SELECT unit_id, plan_revision, source_path, status, retire_reason,
+       authz_epoch, created_at, updated_at, archived_at
+FROM managed_units
+WHERE unit_id = ?`, unitID)
+	rec, err := scanUnitRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.UnitRecord{}, false, nil
+	}
+	if err != nil {
+		return store.UnitRecord{}, false, fmt.Errorf("local: get unit %q: %w", unitID, err)
+	}
+	return rec, true, nil
 }
 
-func (*SQLiteStore) ListUnits(context.Context) ([]store.UnitRecord, error) {
-	return nil, errPendingStoreImplementation
+func (s *SQLiteStore) ListUnits(ctx context.Context) ([]store.UnitRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT unit_id, plan_revision, source_path, status, retire_reason,
+       authz_epoch, created_at, updated_at, archived_at
+FROM managed_units
+ORDER BY unit_id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("local: list units: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	units := make([]store.UnitRecord, 0)
+	for rows.Next() {
+		rec, err := scanUnitRecord(rows)
+		if err != nil {
+			return nil, fmt.Errorf("local: scan unit: %w", err)
+		}
+		units = append(units, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("local: iterate units: %w", err)
+	}
+	return units, nil
 }
 
-func (*SQLiteStore) ArchiveUnit(context.Context, string, string, time.Time) error {
-	return errPendingStoreImplementation
+func (s *SQLiteStore) ArchiveUnit(ctx context.Context, unitID, reason string, archivedAt time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(unitID) == "" {
+		return fmt.Errorf("%w: unit ID must not be blank", store.ErrInvalidArgument)
+	}
+	if archivedAt.IsZero() {
+		return fmt.Errorf("%w: archive time must not be zero", store.ErrInvalidArgument)
+	}
+	normalizedAt := normalizeStoreTime(archivedAt).UnixMicro()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("local: begin archive unit %q: %w", unitID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var status string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM managed_units WHERE unit_id = ?`, unitID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %q", store.ErrUnitNotFound, unitID)
+	}
+	if err != nil {
+		return fmt.Errorf("local: load unit %q for archive: %w", unitID, err)
+	}
+	if store.UnitStatus(status) == store.UnitStatusArchived {
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("local: commit idempotent archive of %q: %w", unitID, err)
+		}
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `
+UPDATE managed_units
+SET status = ?, retire_reason = ?, archived_at = ?, updated_at = ?
+WHERE unit_id = ?`,
+		string(store.UnitStatusArchived), reason, normalizedAt, normalizedAt, unitID)
+	if err != nil {
+		return fmt.Errorf("local: archive unit %q: %w", unitID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("local: commit archive of %q: %w", unitID, err)
+	}
+	return nil
 }
 
-func (*SQLiteStore) UpsertReminder(context.Context, store.ReminderRecord) error {
-	return errPendingStoreImplementation
+func (s *SQLiteStore) UpsertReminder(ctx context.Context, rec store.ReminderRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	dueAt := normalizeStoreTime(rec.DueAt).UnixMicro()
+	updatedAt := normalizeStoreTime(rec.UpdatedAt).UnixMicro()
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO actor_reminders (actor_type, actor_id, name, due_at, tick_gen, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(actor_type, actor_id, name) DO UPDATE SET
+    due_at = excluded.due_at,
+    tick_gen = excluded.tick_gen,
+    updated_at = excluded.updated_at`,
+		rec.ActorType, rec.ActorID, rec.Name, dueAt, int64(rec.TickGen), updatedAt) //nolint:gosec // G115: ReminderRecord.Validate bounds TickGen to math.MaxInt64.
+	if err != nil {
+		return fmt.Errorf("local: upsert reminder %q/%q/%q: %w", rec.ActorType, rec.ActorID, rec.Name, err)
+	}
+	return nil
 }
 
-func (*SQLiteStore) DeleteReminder(context.Context, string, string, string) error {
-	return errPendingStoreImplementation
+func (s *SQLiteStore) DeleteReminder(ctx context.Context, actorType, actorID, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(actorType) == "" {
+		return fmt.Errorf("%w: actor type must not be blank", store.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(actorID) == "" {
+		return fmt.Errorf("%w: actor ID must not be blank", store.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: reminder name must not be blank", store.ErrInvalidArgument)
+	}
+	_, err := s.db.ExecContext(ctx, `
+DELETE FROM actor_reminders
+WHERE actor_type = ? AND actor_id = ? AND name = ?`,
+		actorType, actorID, name)
+	if err != nil {
+		return fmt.Errorf("local: delete reminder %q/%q/%q: %w", actorType, actorID, name, err)
+	}
+	return nil
 }
 
-func (*SQLiteStore) ListDueReminders(context.Context, time.Time) ([]store.ReminderRecord, error) {
-	return nil, errPendingStoreImplementation
+func (s *SQLiteStore) ListDueReminders(ctx context.Context, now time.Time) ([]store.ReminderRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		return nil, fmt.Errorf("%w: due cutoff must not be zero", store.ErrInvalidArgument)
+	}
+	cutoff := normalizeStoreTime(now).UnixMicro()
+	rows, err := s.db.QueryContext(ctx, `
+SELECT actor_type, actor_id, name, due_at, tick_gen, updated_at
+FROM actor_reminders
+WHERE due_at <= ?
+ORDER BY due_at ASC, actor_type ASC, actor_id ASC, name ASC`, cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("local: list due reminders: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	reminders := make([]store.ReminderRecord, 0)
+	for rows.Next() {
+		var (
+			rec       store.ReminderRecord
+			dueAt     int64
+			tickGen   int64
+			updatedAt int64
+		)
+		if err := rows.Scan(&rec.ActorType, &rec.ActorID, &rec.Name, &dueAt, &tickGen, &updatedAt); err != nil {
+			return nil, fmt.Errorf("local: scan due reminder: %w", err)
+		}
+		rec.DueAt = time.UnixMicro(dueAt).UTC()
+		rec.TickGen = uint64(tickGen) //nolint:gosec // G115: actor_reminders.tick_gen stores validated non-negative values.
+		rec.UpdatedAt = time.UnixMicro(updatedAt).UTC()
+		reminders = append(reminders, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("local: iterate due reminders: %w", err)
+	}
+	return reminders, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanUnitRecord(scanner rowScanner) (store.UnitRecord, error) {
+	var (
+		rec      store.UnitRecord
+		status   string
+		epoch    int64
+		created  int64
+		updated  int64
+		archived sql.NullInt64
+	)
+	if err := scanner.Scan(
+		&rec.UnitID, &rec.PlanRevision, &rec.SourcePath, &status, &rec.RetireReason,
+		&epoch, &created, &updated, &archived,
+	); err != nil {
+		return store.UnitRecord{}, err
+	}
+	rec.Status = store.UnitStatus(status)
+	rec.AuthzEpoch = uint64(epoch) //nolint:gosec // G115: managed_units.authz_epoch stores validated positive values.
+	rec.CreatedAt = time.UnixMicro(created).UTC()
+	rec.UpdatedAt = time.UnixMicro(updated).UTC()
+	if archived.Valid {
+		at := time.UnixMicro(archived.Int64).UTC()
+		rec.ArchivedAt = &at
+	}
+	return rec, nil
+}
+
+func normalizeStoreTime(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Microsecond)
 }

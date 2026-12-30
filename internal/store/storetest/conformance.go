@@ -50,7 +50,6 @@ func RunStoreConformance(t *testing.T, openFn OpenStoreFunc) {
 func stateAndListActors(t *testing.T, s store.Store) {
 	ctx := t.Context()
 	writer, err := s.StateManager("gate", "zeta")
-	skipPendingStub(t, err)
 	wantError(t, "open writer", err, nil)
 	reader := actor(t, s, "gate", "zeta")
 	other := actor(t, s, "gate", "alpha")
@@ -60,7 +59,6 @@ func stateAndListActors(t *testing.T, s store.Store) {
 	wantState(t, writer, "seen", "draft")
 	wantStateAbsent(t, reader, "seen")
 	ids, err := s.ListActors(ctx, "gate")
-	skipPendingStub(t, err)
 	wantError(t, "list before first save", err, nil)
 	equal(t, "list before first save", ids, []string{})
 
@@ -94,7 +92,6 @@ func cursorRoundTrip(t *testing.T, s store.Store) {
 	ctx := t.Context()
 	const id = "collector/雪 'a'"
 	got, found, err := s.LoadCursor(ctx, id)
-	skipPendingStub(t, err)
 	wantError(t, "load untouched cursor", err, nil)
 	equal(t, "untouched cursor", got, "")
 	equal(t, "untouched cursor found", found, false)
@@ -109,7 +106,6 @@ func cursorRoundTrip(t *testing.T, s store.Store) {
 func unitLifecycle(t *testing.T, s store.Store) {
 	ctx := t.Context()
 	empty, err := s.ListUnits(ctx)
-	skipPendingStub(t, err)
 	wantError(t, "list initially empty units", err, nil)
 	equal(t, "initial unit list", empty, []store.UnitRecord{})
 	_, found, err := s.GetUnit(ctx, "zeta")
@@ -154,7 +150,6 @@ func reminderUpsertAndDueOrder(t *testing.T, s store.Store) {
 	ctx := t.Context()
 	at := fixtureTime() // The first reminders normalize to the same microsecond.
 	empty, err := s.ListDueReminders(ctx, at)
-	skipPendingStub(t, err)
 	wantError(t, "list initially empty reminders", err, nil)
 	equal(t, "initial reminder list", empty, []store.ReminderRecord{})
 
@@ -203,7 +198,6 @@ func coldRestartPersistence(t *testing.T, s store.Store, reopen func(*testing.T)
 	wantState(t, m, key, "committed")
 	wantStateAbsent(t, m, "draft")
 	wantCursor(t, s, id, cursor)
-	skipPendingStub(t, unitErr)
 	wantError(t, "upsert durable archived unit", unitErr, nil)
 	wantError(t, "upsert durable reminder", reminderErr, nil)
 	wantError(t, "upsert future reminder", futureErr, nil)
@@ -233,14 +227,12 @@ func checkCancellation(t *testing.T, s store.Store) {
 	cancel()
 	const id = "unchanged"
 	_, _, err := s.LoadCursor(canceled, id)
-	skipPendingStub(t, err)
 	wantError(t, "canceled load cursor", err, context.Canceled)
 	m := actor(t, s, "gate", id)
 	wantError(t, "seed cursor", s.SaveCursor(ctx, id, "old"), nil)
 	wantError(t, "canceled save cursor", s.SaveCursor(canceled, id, "new"), context.Canceled)
 	wantCursor(t, s, id, "old")
 	_, err = s.ListActors(canceled, "gate")
-	skipPendingStub(t, err)
 	wantError(t, "canceled list actors", err, context.Canceled)
 
 	u, r := unitFixture(id), reminderFixture("gate", id, "name", fixtureTime())
@@ -277,7 +269,6 @@ func checkValidation(t *testing.T, s store.Store) {
 	u := unitFixture("unit")
 	r := reminderFixture("gate", "actor", "name", fixtureTime())
 	err := s.UpsertUnit(ctx, u)
-	skipPendingStub(t, err)
 	wantError(t, "seed valid unit", err, nil)
 	wantError(t, "seed valid reminder", s.UpsertReminder(ctx, r), nil)
 	for _, tc := range []struct {
@@ -461,13 +452,5 @@ func wantError(t *testing.T, operation string, got, want error) {
 	t.Helper()
 	if !errors.Is(got, want) {
 		t.Fatalf("%s: error = %v, want %v", operation, got, want)
-	}
-}
-
-// PENDING_IMPL: remove this helper and its calls once both backends implement the contract.
-func skipPendingStub(t *testing.T, err error) {
-	t.Helper()
-	if err != nil && err.Error() == "store: pending implementation" {
-		t.Skip("pending implementation in next worker")
 	}
 }

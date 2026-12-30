@@ -86,7 +86,6 @@ func sqliteSiblingOperations(t *testing.T) {
 	m = sqliteActor(t, s, "gate", id)
 	requireState(t, m, "only", "durable")
 	assertSQLiteCursor(t, s, id, "cursor-1")
-	sqliteSkipPending(t, listErr)
 	requireOK(t, "list actors before staging is committed", listErr)
 	sqliteEqual(t, "staged actor was not listed", before, []string{})
 	requireOK(t, "seed unit", unitErr)
@@ -139,7 +138,6 @@ func sqliteCompoundKeysAndDiskRows(t *testing.T) {
 	for _, r := range []store.ReminderRecord{timeout, gate, other} {
 		requireState(t, sqliteActor(t, s, r.ActorType, r.ActorID), name, r.ActorType+"/"+r.ActorID)
 	}
-	sqliteSkipPending(t, unitErr)
 	requireOK(t, "insert unit for raw read", unitErr)
 	requireOK(t, "insert timeout reminder", timeoutErr)
 	requireOK(t, "insert other actor's reminder", otherErr)
@@ -201,7 +199,6 @@ func sqliteRejectedWritesAfterReopen(t *testing.T) {
 	requireError(t, "canceled cursor update", s.SaveCursor(canceled, u.UnitID, "dirty"), context.Canceled)
 	s = reopen(t)
 	assertSQLiteCursor(t, s, u.UnitID, "before")
-	sqliteSkipPending(t, unitErr)
 	requireOK(t, "seed unit", unitErr)
 	requireOK(t, "seed reminder", reminderErr)
 
@@ -316,13 +313,5 @@ func sqliteEqual[T any](t *testing.T, operation string, got, want T) {
 	t.Helper()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%s: got %+v, want %+v", operation, got, want)
-	}
-}
-
-// PENDING_IMPL: remove this helper and its calls once SQLite implements the extension.
-func sqliteSkipPending(t *testing.T, err error) {
-	t.Helper()
-	if err != nil && err.Error() == "store: pending implementation" {
-		t.Skip("pending implementation in next worker")
 	}
 }

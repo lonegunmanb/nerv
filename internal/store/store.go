@@ -4,6 +4,10 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/actorrt"
@@ -13,8 +17,6 @@ var (
 	ErrInvalidArgument = errors.New("store: invalid argument")
 	ErrUnitNotFound    = errors.New("store: unit not found")
 	ErrDriverNotFound  = errors.New("store: driver not found")
-
-	errPendingImplementation = errors.New("store: pending implementation")
 )
 
 // UnitStatus describes the lifecycle of a managed unit.
@@ -38,7 +40,33 @@ type UnitRecord struct {
 	ArchivedAt   *time.Time `json:"archived_at,omitempty"`
 }
 
-func (UnitRecord) Validate() error { return errPendingImplementation }
+func (u UnitRecord) Validate() error {
+	if strings.TrimSpace(u.UnitID) == "" {
+		return fmt.Errorf("%w: unit ID must not be blank", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(u.PlanRevision) == "" {
+		return fmt.Errorf("%w: plan revision must not be blank", ErrInvalidArgument)
+	}
+	switch u.Status {
+	case UnitStatusActive:
+		if u.ArchivedAt != nil {
+			return fmt.Errorf("%w: active unit must not have archived_at", ErrInvalidArgument)
+		}
+	case UnitStatusArchived:
+		if u.ArchivedAt == nil || u.ArchivedAt.IsZero() {
+			return fmt.Errorf("%w: archived unit requires archived_at", ErrInvalidArgument)
+		}
+	default:
+		return fmt.Errorf("%w: unknown unit status %q", ErrInvalidArgument, u.Status)
+	}
+	if u.AuthzEpoch == 0 || u.AuthzEpoch > math.MaxInt64 {
+		return fmt.Errorf("%w: authz_epoch out of range", ErrInvalidArgument)
+	}
+	if u.CreatedAt.IsZero() || u.UpdatedAt.IsZero() {
+		return fmt.Errorf("%w: unit timestamps must not be zero", ErrInvalidArgument)
+	}
+	return nil
+}
 
 // ReminderRecord represents a durable reminder keyed by actor type, ID and name.
 type ReminderRecord struct {
@@ -50,7 +78,24 @@ type ReminderRecord struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-func (ReminderRecord) Validate() error { return errPendingImplementation }
+func (r ReminderRecord) Validate() error {
+	if strings.TrimSpace(r.ActorType) == "" {
+		return fmt.Errorf("%w: reminder actor type must not be blank", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(r.ActorID) == "" {
+		return fmt.Errorf("%w: reminder actor ID must not be blank", ErrInvalidArgument)
+	}
+	if strings.TrimSpace(r.Name) == "" {
+		return fmt.Errorf("%w: reminder name must not be blank", ErrInvalidArgument)
+	}
+	if r.TickGen > math.MaxInt64 {
+		return fmt.Errorf("%w: reminder tick_gen out of range", ErrInvalidArgument)
+	}
+	if r.DueAt.IsZero() || r.UpdatedAt.IsZero() {
+		return fmt.Errorf("%w: reminder timestamps must not be zero", ErrInvalidArgument)
+	}
+	return nil
+}
 
 type StateStore interface {
 	StateManager(actorType, actorID string) (actorrt.StateManager, error)
@@ -90,12 +135,44 @@ type Store interface {
 type Opener func(ctx context.Context, dsn string) (Store, error)
 
 // Registry is an instance of the driver registry.
-type Registry struct{}
+type Registry struct {
+	mu      sync.RWMutex
+	openers map[string]Opener
+}
 
-func NewRegistry() *Registry { return &Registry{} }
+func NewRegistry() *Registry {
+	return &Registry{openers: make(map[string]Opener)}
+}
 
-func (*Registry) Register(string, Opener) error { return errPendingImplementation }
+func (r *Registry) Register(driver string, opener Opener) error {
+	if strings.TrimSpace(driver) == "" {
+		return fmt.Errorf("%w: driver name must not be blank", ErrInvalidArgument)
+	}
+	if opener == nil {
+		return fmt.Errorf("%w: opener must not be nil", ErrInvalidArgument)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.openers == nil {
+		r.openers = make(map[string]Opener)
+	}
+	r.openers[driver] = opener
+	return nil
+}
 
-func (*Registry) Open(context.Context, string, string) (Store, error) {
-	return nil, errPendingImplementation
+func (r *Registry) Open(ctx context.Context, driver, dsn string) (Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	opener := r.openers[driver]
+	r.mu.RUnlock()
+	if opener == nil {
+		return nil, fmt.Errorf("%w: %q", ErrDriverNotFound, driver)
+	}
+	return opener(ctx, dsn)
+}
+
+func normalizeTime(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Microsecond)
 }

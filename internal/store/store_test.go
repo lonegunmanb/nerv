@@ -42,7 +42,6 @@ func TestRegistry(t *testing.T) {
 	_, missingErr := r.Open(ctx, driver, dsn)
 	err := r.Register(driver, opener)
 	memEqual(t, "registration must not call the opener", calls, 0)
-	memSkipPending(t, err)
 	memError(t, "unknown driver before registering", missingErr, store.ErrDriverNotFound)
 	memError(t, "register memory opener", err, nil)
 	memError(t, "register blank driver", r.Register(" \t", opener), store.ErrInvalidArgument)
@@ -84,7 +83,6 @@ func memSiblingOperations(t *testing.T) {
 	s, _ := openMemStore(t)
 	const id = "shared"
 	m, err := s.StateManager("gate", id)
-	memSkipPending(t, err)
 	memError(t, "open writer", err, nil)
 	memError(t, "stage last key", m.Set(ctx, "only", "draft"), nil)
 	memActors(t, s, "gate", []string{})
@@ -117,7 +115,6 @@ func memCompoundKeys(t *testing.T) {
 	s, _ := openMemStore(t)
 	ctx := t.Context()
 	_, err := s.StateManager("gate", "same")
-	memSkipPending(t, err)
 	memError(t, "open actor", err, nil)
 	at := memUnit("unused").UpdatedAt
 	records := []store.ReminderRecord{
@@ -155,7 +152,6 @@ func memStateSerialization(t *testing.T) {
 	s, _ := openMemStore(t)
 	const typ, id, key = "timeout/雪", "../a'雪", "payload:\x00"
 	writer, err := s.StateManager(typ, id)
-	memSkipPending(t, err)
 	memError(t, "open state writer", err, nil)
 	in := map[string][]string{"nested": {"quoted '雪'\n", "\x00"}}
 	want := map[string][]string{"nested": {"quoted '雪'\n", "\x00"}}
@@ -180,7 +176,6 @@ func memFaultAndAliasIsolation(t *testing.T) {
 	archived := u.UpdatedAt
 	u.Status, u.ArchivedAt = store.UnitStatusArchived, &archived
 	err := s.UpsertUnit(ctx, u)
-	memSkipPending(t, err)
 	memError(t, "seed archived unit", err, nil)
 	want := u
 	wantArchive := archived
@@ -294,13 +289,5 @@ func memError(t *testing.T, operation string, got, want error) {
 	t.Helper()
 	if !errors.Is(got, want) {
 		t.Fatalf("%s: error = %v, want %v", operation, got, want)
-	}
-}
-
-// PENDING_IMPL: remove this helper and its calls when the memory backend and Registry are implemented.
-func memSkipPending(t *testing.T, err error) {
-	t.Helper()
-	if err != nil && err.Error() == "store: pending implementation" {
-		t.Skip("pending implementation in next worker")
 	}
 }
