@@ -28,7 +28,6 @@ import (
 )
 
 const (
-	pendingReplay  = "replay: pending implementation"
 	replayKey      = "order-订单-42"
 	shipmentGate   = "gate.shipment"
 	shipmentTimer  = "timeout.followup"
@@ -47,9 +46,11 @@ func TestReplayHarness_Adversarial(t *testing.T) {
 	t.Run("Permutations", testReplayPermutations)
 	t.Run("ShipmentTimerCancellation", testShipmentCancellation)
 	t.Run("Timeout", testReplayTimeout)
+	t.Run("SimultaneousTimeoutDeadlines", testReplaySimultaneousTimeoutDeadlines)
 	t.Run("LogicalClock", testReplayLogicalClock)
 	t.Run("EventDrivenDeadline", testReplayEventDrivenDeadline)
 	t.Run("OperationFanout", testReplayOperationFanout)
+	t.Run("CanonicalActionOrder", testReplayCanonicalActionOrder)
 	t.Run("CASAndRecovery", testReplayCASAndRecovery)
 	t.Run("ReconcileDeadline", testReplayReconcileDeadline)
 	t.Run("CustomRunnerForwarding", testReplayCustomRunnerForwarding)
@@ -143,41 +144,20 @@ func replayWire(t *testing.T, input []replay.StreamRecord) string {
 
 func runReplayFixture(t *testing.T, ctx context.Context, cfg replay.ReplayConfig, input []replay.StreamRecord, wire string) (replay.ReplayReport, error) {
 	t.Helper()
-	records, loadErr := replay.LoadStream(strings.NewReader(wire))
-	if loadErr != nil {
-		if loadErr.Error() != pendingReplay {
-			t.Fatalf("valid stream: %v", loadErr)
-		}
-		// Let the independent harness stub receive a valid trigger while the loader is pending.
-		records = slices.Clone(input)
-		for i := range records {
-			records[i].SeqNo = uint64(i + 1)
-		}
+	records, err := replay.LoadStream(strings.NewReader(wire))
+	if err != nil {
+		t.Fatalf("valid stream: %v", err)
 	}
 	harness, err := replay.NewReplayHarness(cfg)
 	if err != nil || harness == nil {
 		t.Fatalf("construct replay harness: %v", err)
 	}
-	report, err := harness.Run(ctx, records)
-	if loadErr != nil && (err == nil || err.Error() == pendingReplay) {
-		return report, loadErr
-	}
-	return report, err
+	return harness.Run(ctx, records)
 }
 
 func runReplay(t *testing.T, cfg replay.ReplayConfig, input ...replay.StreamRecord) (replay.ReplayReport, error) {
 	t.Helper()
 	return runReplayFixture(t, t.Context(), cfg, input, replayWire(t, input))
-}
-
-func skipPendingReplay(t *testing.T, errs ...error) {
-	t.Helper()
-	for _, err := range errs {
-		if err != nil && err.Error() == pendingReplay {
-			// PENDING_IMPL: the replay entrypoint must satisfy the following behavioral assertions.
-			t.Skip("pending implementation in next worker")
-		}
-	}
 }
 
 const shipmentHCL = `
@@ -300,7 +280,6 @@ func testReplayPermutations(t *testing.T) {
 	}
 	deadlineErr := ctx.Err()
 	cancel()
-	skipPendingReplay(t, errs...)
 	if deadlineErr != nil {
 		t.Fatalf("all 24 replays must finish in <100 ms: %v", deadlineErr)
 	}
@@ -372,7 +351,6 @@ func testShipmentCancellation(t *testing.T) {
 			// Reship armed the timer at logical T+9m, despite its older observation.
 			stream := append(slices.Clone(input), tc.update, replayAbsoluteTick(24*time.Hour+9*time.Minute, 0))
 			report, err := runReplay(t, conf, stream...)
-			skipPendingReplay(t, err)
 			gate := report.GateStates[shipmentGate][replayKey]
 			open, resolved := gatedomain.TriTrue, gatedomain.TriFalse
 			if tc.resolved {
@@ -469,12 +447,54 @@ func testReplayTimeout(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				spy := newReplaySpy()
 				report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, tc.stream...)
-				skipPendingReplay(t, err)
 				assertAlarmReport(t, report, err, spy, tc.phase, tc.actions)
 			})
 		}
 	})
 	t.Run("RepeatEvery", testReplayRepeat)
+}
+
+func testReplaySimultaneousTimeoutDeadlines(t *testing.T) {
+	plan := slaPlan(t, fmt.Sprintf(slaHCL, ""))
+	spy := newReplaySpy()
+	startA := slaEvent("start-A", "A", "started", 1, 0)
+	startB := slaEvent("start-B", "B", "started", 1, 0)
+	report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy},
+		startA, startB, replayTick(30*time.Minute), replayAbsoluteTick(30*time.Minute, 0))
+	if err != nil {
+		t.Fatalf("simultaneous timeout replay: %v", err)
+	}
+	for _, key := range []string{"A", "B"} {
+		if got := report.TimeoutPhases[slaTimer][key]; got != timeoutdomain.PhaseExpired {
+			t.Fatalf("timeout phase for %s = %q; want %q", key, got, timeoutdomain.PhaseExpired)
+		}
+		if got := report.ReflexPhases[slaAction][key]; got != reflexdomain.PhaseSucceeded {
+			t.Fatalf("reflex phase for %s = %q; want %q", key, got, reflexdomain.PhaseSucceeded)
+		}
+	}
+	writes, reads := spy.calls()
+	if len(writes) != 2 || len(reads) != 0 || len(report.Actions) != 2 {
+		t.Fatalf("want exactly two timeout actions after deadline and drain: writes=%+v reads=%+v actions=%+v", writes, reads, report.Actions)
+	}
+	seen := make(map[string]string, 2)
+	for _, action := range report.Actions {
+		var payload map[string]string
+		if action.IsReconcile || action.Status != spi.ActionStatusSucceeded || json.Unmarshal(action.PayloadJSON, &payload) != nil {
+			t.Fatalf("invalid timeout action: %+v", action)
+		}
+		subject := payload["subject"]
+		if subject != "A" && subject != "B" {
+			t.Fatalf("unexpected timeout action subject %q: %+v", subject, action)
+		}
+		if prior, duplicate := seen[subject]; duplicate {
+			t.Fatalf("timeout action for %s fired more than once: %q and %q", subject, prior, action.OperationID)
+		}
+		seen[subject] = action.OperationID
+	}
+	if len(seen) != 2 {
+		t.Fatalf("both timeout actions must be recorded once: %+v", report.Actions)
+	}
+	assertCanonicalActionOrder(t, report.Actions)
 }
 
 func testReplayRepeat(t *testing.T) {
@@ -498,7 +518,6 @@ func testReplayRepeat(t *testing.T) {
 			}
 			spy := newReplaySpy()
 			report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, input...)
-			skipPendingReplay(t, err)
 			assertAlarmReport(t, report, err, spy, timeoutdomain.PhaseExpired, tc.actions)
 			gate := report.GateStates["gate.receipt"][replayKey]
 			last := gate.Slots["last_alert"].TimeVal
@@ -524,11 +543,32 @@ func assertAlarmReport(t *testing.T, report replay.ReplayReport, err error, spy 
 	if actions > 0 && report.ReflexPhases[slaAction][replayKey] != reflexdomain.PhaseSucceeded {
 		t.Fatalf("alarm did not succeed: %v", report.ReflexPhases)
 	}
-	for i, req := range requests {
-		if req.Causal.ResourceKey != replayKey || req.Causal.OperationID == "" || req.Causal.OperationID != report.Actions[i].OperationID ||
-			report.Actions[i].IsReconcile || report.Actions[i].Status != spi.ActionStatusSucceeded {
-			t.Fatalf("alarm %d: request=%+v audit=%+v", i, req, report.Actions[i])
+	auditByOperation := make(map[string]replay.RecordedAction, len(report.Actions))
+	for _, action := range report.Actions {
+		if _, duplicate := auditByOperation[action.OperationID]; duplicate {
+			t.Fatalf("duplicate audit operation %q: %+v", action.OperationID, report.Actions)
 		}
+		auditByOperation[action.OperationID] = action
+	}
+	if len(auditByOperation) != actions {
+		t.Fatalf("audit operation count = %d; want %d: %+v", len(auditByOperation), actions, report.Actions)
+	}
+	for i, req := range requests {
+		audit, ok := auditByOperation[req.Causal.OperationID]
+		if req.Causal.ResourceKey != replayKey || req.Causal.OperationID == "" || !ok ||
+			audit.IsReconcile || audit.Status != spi.ActionStatusSucceeded {
+			t.Fatalf("alarm %d: request=%+v audit=%+v", i, req, audit)
+		}
+	}
+	assertCanonicalActionOrder(t, report.Actions)
+}
+
+func assertCanonicalActionOrder(t *testing.T, actions []replay.RecordedAction) {
+	t.Helper()
+	if !slices.IsSortedFunc(actions, func(a, b replay.RecordedAction) int {
+		return strings.Compare(a.OperationID, b.OperationID)
+	}) {
+		t.Fatalf("actions are not in canonical operation order: %+v", actions)
 	}
 }
 
@@ -550,14 +590,12 @@ func testReplayLogicalClock(t *testing.T) {
 			t.Run("BeforeDeadline", func(t *testing.T) {
 				spy := newReplaySpy()
 				report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, StartAt: replayEpoch()}, tc.prefix...)
-				skipPendingReplay(t, err)
 				assertAlarmReport(t, report, err, spy, timeoutdomain.PhaseArmed, 0)
 			})
 			t.Run("AtDeadline", func(t *testing.T) {
 				spy := newReplaySpy()
 				stream := append(slices.Clone(tc.prefix), replayTick(time.Millisecond))
 				report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, StartAt: replayEpoch()}, stream...)
-				skipPendingReplay(t, err)
 				assertAlarmReport(t, report, err, spy, timeoutdomain.PhaseExpired, 1)
 				assertReplayTimeSlot(t, report.GateStates["gate.receipt"][replayKey], "last_alert", replayEpoch().Add(deadline))
 			})
@@ -578,7 +616,6 @@ func testReplayLogicalClock(t *testing.T) {
 			rejected.LogicalNow = ptr(replayEpoch().Add(tc.at))
 			stream := append(slices.Clone(tc.prefix), rejected)
 			_, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, StartAt: replayEpoch().Add(10 * time.Minute)}, stream...)
-			skipPendingReplay(t, err)
 			writes, reads := spy.calls()
 			if err == nil || len(writes)+len(reads) != 0 {
 				t.Fatalf("backdated record must fail before dispatch: writes=%+v reads=%+v err=%v", writes, reads, err)
@@ -595,7 +632,6 @@ func testReplayEventDrivenDeadline(t *testing.T) {
 		spy := newReplaySpy()
 		unrelated := slaEvent("unrelated", "other", "terminal", 1, deadline-time.Millisecond)
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, start, unrelated)
-		skipPendingReplay(t, err)
 		assertAlarmReport(t, report, err, spy, timeoutdomain.PhaseArmed, 0)
 	})
 	t.Run("FiresBeforeTerminalRecord", func(t *testing.T) {
@@ -603,7 +639,6 @@ func testReplayEventDrivenDeadline(t *testing.T) {
 		unrelated := slaEvent("unrelated", "other", "terminal", 1, deadline)
 		terminal := slaEvent("terminal", replayKey, "terminal", 2, deadline+time.Minute)
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, start, unrelated, terminal)
-		skipPendingReplay(t, err)
 		assertAlarmReport(t, report, err, spy, timeoutdomain.PhaseIdle, 1)
 		assertReplayTimeSlot(t, report.GateStates["gate.receipt"][replayKey], "last_alert", replayEpoch().Add(deadline))
 	})
@@ -667,21 +702,31 @@ func testReplayOperationFanout(t *testing.T) {
 	for _, stream := range [][]replay.StreamRecord{{a, b}, {a, b}, {a, b, a}} {
 		spy := newReplaySpy()
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, stream...)
-		skipPendingReplay(t, err)
 		writes, reads := spy.calls()
 		if err != nil || len(writes) != 4 || len(reads) != 0 || len(report.Actions) != 4 {
 			t.Fatalf("want two writes per key: writes=%+v reads=%+v report=%+v err=%v", writes, reads, report, err)
+		}
+		assertCanonicalActionOrder(t, report.Actions)
+		auditByOperation := make(map[string]replay.RecordedAction, len(report.Actions))
+		for _, action := range report.Actions {
+			if _, duplicate := auditByOperation[action.OperationID]; duplicate {
+				t.Fatalf("duplicate audit operation %q: %+v", action.OperationID, report.Actions)
+			}
+			auditByOperation[action.OperationID] = action
 		}
 		ids, seen := make([]string, 0, len(writes)), make(map[string]bool, len(writes))
 		for i, req := range writes {
 			var payload map[string]string
 			id := req.Causal.OperationID
-			audit := report.Actions[i]
+			audit, audited := auditByOperation[id]
 			if err := json.Unmarshal(req.PayloadJSON, &payload); err != nil || payload["subject"] != wantSubjects[i] ||
-				req.Causal.ResourceKey != wantKeys[i] || id == "" || seen[id] || audit.OperationID != id || audit.Status != spi.ActionStatusSucceeded || audit.IsReconcile {
+				req.Causal.ResourceKey != wantKeys[i] || id == "" || seen[id] || !audited || audit.Status != spi.ActionStatusSucceeded || audit.IsReconcile {
 				t.Fatalf("dispatch %d is aliased, out of order, or unaudited: request=%+v payload=%s audit=%+v", i, req, req.PayloadJSON, audit)
 			}
 			ids, seen[id] = append(ids, id), true
+		}
+		if len(auditByOperation) != len(writes) {
+			t.Fatalf("audit contains unexpected actions: writes=%+v actions=%+v", writes, report.Actions)
 		}
 		// A's first active edge is rising count 1 and its first gate outbox entry.
 		preimage := plan.PlanRevision + "|reflex.fixture_notice.a_first|A|gate.run.active#1|1"
@@ -692,6 +737,87 @@ func testReplayOperationFanout(t *testing.T) {
 			baseline = ids
 		} else if !slices.Equal(ids, baseline) {
 			t.Fatalf("identity drifted on replay or duplicate event: got %v want %v", ids, baseline)
+		}
+	}
+}
+
+const canonicalOrderHCL = `
+signal "fixture_alpha" "start" {}
+signal "fixture_beta" "start" {}
+gate "alpha" {
+ key_by = string
+ on "start" {
+  from = signal.fixture_alpha.start
+  key = self.event.id
+ }
+ merge {
+  status = latest_by_revision(on.start.rev, on.start.status)
+ }
+ derived {
+  active = status == "started"
+ }
+}
+gate "beta" {
+ key_by = string
+ on "start" {
+  from = signal.fixture_beta.start
+  key = self.event.id
+ }
+ merge {
+  status = latest_by_revision(on.start.rev, on.start.status)
+ }
+ derived {
+  active = status == "started"
+ }
+}
+reflex "fixture_notice" "alpha" {
+ on = rising(gate.alpha.active)
+ subject = "alpha:${self.key}"
+}
+reflex "fixture_notice" "beta" {
+ on = rising(gate.beta.active)
+ subject = "beta:${self.key}"
+}
+`
+
+func testReplayCanonicalActionOrder(t *testing.T) {
+	fields := map[string]cty.Type{"id": cty.String, "rev": cty.Number, "status": cty.String}
+	plan := replayPlan(t, canonicalOrderHCL,
+		replaySignal("fixture_alpha", fields),
+		replaySignal("fixture_beta", fields),
+		replayReflex("fixture_notice", spi.IdempotencyIdempotent, spi.ExecutionPureNetworkIO, map[string]cty.Type{"subject": cty.String}))
+	alpha := replayEvent("start-alpha", "fixture_alpha", "start", "run", 0, `{"id":"run","rev":1,"status":"started"}`)
+	beta := replayEvent("start-beta", "fixture_beta", "start", "run", 0, `{"id":"run","rev":1,"status":"started"}`)
+	orders := [][]replay.StreamRecord{{alpha, beta}, {beta, alpha}}
+	var wantActions []byte
+	for round := range 16 {
+		for orderIndex, stream := range orders {
+			spy := newReplaySpy()
+			report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, stream...)
+			writes, reads := spy.calls()
+			if err != nil || len(writes) != 2 || len(reads) != 0 || len(report.Actions) != 2 {
+				t.Fatalf("round %d order %d: writes=%+v reads=%+v actions=%+v err=%v", round, orderIndex, writes, reads, report.Actions, err)
+			}
+			assertCanonicalActionOrder(t, report.Actions)
+			subjects := make([]string, 0, len(report.Actions))
+			for _, action := range report.Actions {
+				var payload map[string]string
+				if action.OperationID == "" || action.RemoteRef != "fake:"+action.OperationID || action.IsReconcile ||
+					action.Status != spi.ActionStatusSucceeded || action.Attempt != 1 || json.Unmarshal(action.PayloadJSON, &payload) != nil {
+					t.Fatalf("round %d order %d: incomplete audit fields: %+v", round, orderIndex, action)
+				}
+				subjects = append(subjects, payload["subject"])
+			}
+			slices.Sort(subjects)
+			if !slices.Equal(subjects, []string{"alpha:run", "beta:run"}) || report.Actions[0].OperationID == report.Actions[1].OperationID {
+				t.Fatalf("round %d order %d: actions must contain both fanouts exactly once: %+v", round, orderIndex, report.Actions)
+			}
+			encoded := replayJSON(t, report.Actions)
+			if wantActions == nil {
+				wantActions = encoded
+			} else if !bytes.Equal(encoded, wantActions) {
+				t.Fatalf("round %d order %d: actions JSON drifted:\n got %s\nwant %s", round, orderIndex, encoded, wantActions)
+			}
 		}
 	}
 }
@@ -819,7 +945,6 @@ func testReplayCASAndRecovery(t *testing.T) {
 				input = append(input, replayTick(time.Second))
 			}
 			report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, input...)
-			skipPendingReplay(t, err)
 			assertMergeReplay(t, report, err, spy, tc.phase, tc.executes, tc.reconciles)
 			if tc.execute.Status == spi.ActionStatusConflict && (report.Actions[0].Status != spi.ActionStatusConflict || report.Actions[0].ErrorMessage != "409 Conflict") {
 				t.Fatalf("CAS receipt not audited: %+v", report.Actions[0])
@@ -882,7 +1007,6 @@ func testReplayUnchanged(t *testing.T) {
 			}
 			spy := newReplaySpy()
 			report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, input...)
-			skipPendingReplay(t, err)
 			assertMergeReplay(t, report, err, spy, tc.phase, tc.executes, 0)
 			live := report.GateStates["gate.zz_head"]["42"]
 			allowed := gatedomain.TriFalse
@@ -920,7 +1044,6 @@ func testReplayReconcileDeadline(t *testing.T) {
 				replay.WithReconcileScript(script, replay.ScriptedStep{Status: spi.ActionStatusPending}, replay.ScriptedStep{Status: spi.ActionStatusSucceeded, RemoteRef: "confirmed-at-retry"}),
 			)
 			report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, stream[:len(input)+tc.ticks]...)
-			skipPendingReplay(t, err)
 			assertMergeReplay(t, report, err, spy, tc.phase, 1, tc.reads)
 			if tc.reads > 0 && report.Actions[1].Status != spi.ActionStatusPending {
 				t.Fatalf("first reconciliation must record Pending: %+v", report.Actions)
@@ -945,7 +1068,6 @@ func testReplayCustomRunnerForwarding(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			spy := newReplaySpy(replay.WithRunnerKind(tc.kind))
 			report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, AuthzEpoch: 7}, input...)
-			skipPendingReplay(t, err)
 			assertMergeReplay(t, report, err, spy, tc.phase, tc.writes, 0)
 			if tc.writes == 0 {
 				return
@@ -1001,7 +1123,6 @@ func testReplayRevokePendingReflex(t *testing.T) {
 					)
 					stream := append(slices.Clone(input), replayTick(retry), path.record, replayTick(retry), replayTick(retry))
 					report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, AuthzEpoch: 7}, stream...)
-					skipPendingReplay(t, err)
 					writes, reads := spy.calls()
 					wantWrites := 1
 					if path.unit == replay.UnitResolved {
@@ -1016,10 +1137,18 @@ func testReplayRevokePendingReflex(t *testing.T) {
 						(wantWrites == 2 && (writes[1].Causal.EventID != "retire-trigger" || writes[1].Causal.OperationID == original || report.ReflexPhases["reflex.fixture_merge.finish"]["42"] != reflexdomain.PhaseSucceeded)) {
 						t.Fatalf("reconciliation or retirement used the wrong operation: writes=%+v reads=%+v", writes, reads)
 					}
-					if pending, terminal := report.Actions[1], report.Actions[len(report.Actions)-1]; !pending.IsReconcile || pending.OperationID != original || pending.Status != spi.ActionStatusPending ||
-						!terminal.IsReconcile || terminal.OperationID != original || terminal.Status != tc.status || (tc.remote != "" && terminal.RemoteRef != tc.remote) {
+					var originalActions []replay.RecordedAction
+					for _, action := range report.Actions {
+						if action.OperationID == original {
+							originalActions = append(originalActions, action)
+						}
+					}
+					if len(originalActions) != 3 || originalActions[0].IsReconcile || !originalActions[1].IsReconcile || !originalActions[2].IsReconcile ||
+						originalActions[1].Status != spi.ActionStatusPending || originalActions[2].Status != tc.status ||
+						(tc.remote != "" && originalActions[2].RemoteRef != tc.remote) {
 						t.Fatalf("missing pending or terminal reconciliation receipt: %+v", report.Actions)
 					}
+					assertCanonicalActionOrder(t, report.Actions)
 				})
 			}
 		})
@@ -1052,7 +1181,6 @@ func testReplayRevokeAndRetire(t *testing.T) {
 	t.Run("SuccessTombstone", func(t *testing.T) {
 		spy := newReplaySpy()
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, start, chain, extra, replayTick(24*time.Hour))
-		skipPendingReplay(t, err)
 		if err != nil || report.UnitStatus != replay.UnitResolved || report.RetireReason != "chained_ok" ||
 			report.TimeoutPhases[slaTimer][replayKey] != timeoutdomain.PhaseRevoked || report.ReflexPhases["reflex.fixture_notice.chain"][replayKey] != reflexdomain.PhaseSucceeded {
 			t.Fatalf("confirmed handoff must retire and revoke the armed timer: %+v err=%v", report, err)
@@ -1065,7 +1193,6 @@ func testReplayRevokeAndRetire(t *testing.T) {
 	t.Run("FailureDoesNotRetireOnDispatch", func(t *testing.T) {
 		spy := newReplaySpy(replay.WithExecuteScript("fixture.fixture_notice", replay.ScriptedStep{Status: spi.ActionStatusFailed}))
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, start, chain)
-		skipPendingReplay(t, err)
 		if err != nil || report.UnitStatus != replay.UnitActive || report.RetireReason != "" || report.TimeoutPhases[slaTimer][replayKey] != timeoutdomain.PhaseArmed ||
 			report.ReflexPhases["reflex.fixture_notice.chain"][replayKey] != reflexdomain.PhaseManualReview {
 			t.Fatalf("failed dispatch retired the unit or changed its timer: %+v err=%v", report, err)
@@ -1075,7 +1202,6 @@ func testReplayRevokeAndRetire(t *testing.T) {
 		spy := newReplaySpy()
 		revoke := replay.StreamRecord{Kind: replay.RecordRevoke, AuthzEpoch: 8}
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, AuthzEpoch: 7}, start, revoke, replayTick(24*time.Hour))
-		skipPendingReplay(t, err)
 		writes, reads := spy.calls()
 		if err != nil || report.UnitStatus != replay.UnitActive || report.RetireReason != "" ||
 			report.TimeoutPhases[slaTimer][replayKey] != timeoutdomain.PhaseRevoked || len(report.Actions)+len(writes)+len(reads) != 0 {
@@ -1086,7 +1212,6 @@ func testReplayRevokeAndRetire(t *testing.T) {
 		spy := newReplaySpy()
 		_, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy, AuthzEpoch: 7}, start,
 			replay.StreamRecord{Kind: replay.RecordRevoke, AuthzEpoch: 8}, replay.StreamRecord{Kind: replay.RecordRevoke, AuthzEpoch: 7})
-		skipPendingReplay(t, err)
 		if err == nil {
 			t.Fatal("accepted a lower authorization epoch after revoke")
 		}
@@ -1103,7 +1228,6 @@ func testReplayExternalRetirement(t *testing.T) {
 		later.Event.PayloadRef = fmt.Sprintf("sha256:%x", sha256.Sum256(later.Event.Payload))
 		later.Event.Payload = nil
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, start, failed, later, replayTick(time.Hour))
-		skipPendingReplay(t, err)
 		writes, reads := spy.calls()
 		_, routedLater := report.GateStates["gate.run"]["other"]
 		if err != nil || report.UnitStatus != replay.UnitResolved || report.RetireReason != "upstream_aborted" ||
@@ -1115,7 +1239,6 @@ func testReplayExternalRetirement(t *testing.T) {
 		spy := newReplaySpy()
 		unmatched := slaEvent("upstream-other", replayKey, "waiting", 2, time.Minute)
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan, Runner: spy}, start, unmatched)
-		skipPendingReplay(t, err)
 		assertAlarmReport(t, report, err, spy, timeoutdomain.PhaseArmed, 0)
 		if report.UnitStatus != replay.UnitActive || report.RetireReason != "" {
 			t.Fatalf("nonmatching observation retired the unit: %+v", report)
@@ -1179,7 +1302,6 @@ reflex "fixture_notice" "claim" {
 				cfg.Blobs = store
 			}
 			records, err := replay.LoadStream(strings.NewReader(replayWire(t, []replay.StreamRecord{record})))
-			skipPendingReplay(t, err)
 			if err != nil || len(records) != 1 || records[0].Event == nil || records[0].Event.PayloadRef != record.Event.PayloadRef || len(records[0].Event.Payload) != 0 {
 				t.Fatalf("expected one decoded reference-only record: records=%+v err=%v", records, err)
 			}
@@ -1189,7 +1311,6 @@ reflex "fixture_notice" "claim" {
 			}
 			callerEvent := records[0].Event
 			report, err := harness.Run(t.Context(), records)
-			skipPendingReplay(t, err)
 			if tc.body != nil && !slices.Equal(store.gets, []string{record.Event.PayloadRef}) {
 				t.Fatalf("wrong blob lookup: %v", store.gets)
 			}
@@ -1235,7 +1356,6 @@ func testReplayStreamErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := replay.LoadStream(strings.NewReader(absolute + "\n\n" + tc.line + "\n" + valid))
-			skipPendingReplay(t, err)
 			if err == nil || !strings.Contains(err.Error(), "line 3:") {
 				t.Fatalf("expected rejection at physical line 3, got %v", err)
 			}
@@ -1246,7 +1366,6 @@ func testReplayStreamErrors(t *testing.T) {
 		// The wire ends in one newline, leaving a physical line of exactly 1 MiB - 1.
 		padded := strings.Repeat(" ", (1<<20)-len(line)) + line
 		got, err := replay.LoadStream(strings.NewReader(valid + "\n\n" + padded))
-		skipPendingReplay(t, err)
 		if err != nil || len(got) != 2 || got[1].SeqNo != 2 || got[1].Kind != replay.RecordEvent ||
 			!bytes.Equal(replayJSON(t, got[1].Event), replayJSON(t, base.Event)) {
 			t.Fatalf("near-limit valid event did not survive: records=%+v err=%v", got, err)
@@ -1257,7 +1376,6 @@ func testReplayStreamErrors(t *testing.T) {
 		early := slaEvent("early", replayKey, "started", 1, time.Minute)
 		wire := replayWire(t, []replay.StreamRecord{late}) + "\n" + strings.Repeat(" ", 70*1024) + replayWire(t, []replay.StreamRecord{early}) + valid
 		got, err := replay.LoadStream(strings.NewReader(wire))
-		skipPendingReplay(t, err)
 		if err != nil || len(got) != 3 {
 			t.Fatalf("out-of-order observations rejected: records=%+v err=%v", got, err)
 		}
@@ -1286,7 +1404,6 @@ func testReplayRunnerScripts(t *testing.T) {
 		if runner.Kind() != "fake_local" || replay.NewFakeActionRunner(replay.WithRunnerKind("nib")).Kind() != "nib" {
 			t.Fatal("runner kind did not preserve defaults and overrides")
 		}
-		skipPendingReplay(t, err)
 		if err != nil || receipt.OperationID != "default" || receipt.Status != spi.ActionStatusSucceeded || receipt.RemoteRef != "fake:default" {
 			t.Fatalf("default execute: receipt=%+v err=%v", receipt, err)
 		}
@@ -1311,7 +1428,6 @@ func testReplayRunnerScripts(t *testing.T) {
 		got[5], errs[5] = runner.Execute(t.Context(), request)
 		request.PayloadJSON[0] = '!'
 		trail := runner.Recorded()
-		skipPendingReplay(t, errs...)
 		want := []spi.ActionStatus{spi.ActionStatusConflict, spi.ActionStatusFailed, spi.ActionStatusPending, spi.ActionStatusSucceeded, spi.ActionStatusSucceeded, spi.ActionStatusSucceeded}
 		assertRunnerTrail(t, got, errs, trail, want)
 		if got[3].RemoteRef != "accepted" || got[4].RemoteRef != "confirmed" || got[5] != got[3] {
@@ -1349,7 +1465,6 @@ func testReplayEmptyAndLimit(t *testing.T) {
 	t.Run("EmptyReport", func(t *testing.T) {
 		plan := slaPlan(t, fmt.Sprintf(slaHCL, ""))
 		report, err := runReplay(t, replay.ReplayConfig{Plan: plan})
-		skipPendingReplay(t, err)
 		if err != nil || report.PlanRevision != plan.PlanRevision || report.UnitStatus != replay.UnitActive || report.EventsProcessed != 0 || report.TicksProcessed != 0 {
 			t.Fatalf("empty stream report: %+v err=%v", report, err)
 		}
@@ -1367,7 +1482,6 @@ func testReplayEmptyAndLimit(t *testing.T) {
 		cfg, records := shipmentFixture(t)
 		cfg.MaxDrainSteps = 1
 		_, err := runReplay(t, cfg, records...)
-		skipPendingReplay(t, err)
 		if !errors.Is(err, replay.ErrMaxDrainStepsExceeded) {
 			t.Fatalf("bounded drain: got %v, want ErrMaxDrainStepsExceeded", err)
 		}
