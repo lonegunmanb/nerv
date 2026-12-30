@@ -1,15 +1,37 @@
 package github
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lonegunmanb/nerv/pkg/plugin"
 )
 
-const DefaultBaseURL = "https://api.github.com"
+const (
+	DefaultBaseURL           = "https://api.github.com"
+	maxResponseBodyBytes     = 4 << 20
+	defaultMaxPages          = 5
+	defaultHTTPTimeout       = 10 * time.Second
+	apiVersionHeader         = "2022-11-28"
+	userAgentHeader          = "nerv-provider-github/0.1"
+	commentsPerPage          = 100
+	maxRedirects             = 10
+	maxContinuationURLLength = 2048
+)
+
+var (
+	errCrossOriginRedirect = errors.New("github: cross-origin redirect rejected")
+	errTooManyRedirects    = errors.New("github: too many redirects")
+)
 
 type ClientConfig struct {
 	BaseURL    string
@@ -21,12 +43,23 @@ type ClientConfig struct {
 
 type RateLimitError struct{ RetryAfter time.Duration }
 
-func (e *RateLimitError) Error() string { return "github: rate limited" }
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("github: rate limited; retry after %s", e.RetryAfter)
+}
+
+type statusError struct {
+	StatusCode int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("github: HTTP %d", e.StatusCode)
+}
 
 type CommentUser struct {
 	Login string `json:"login"`
 	ID    int64  `json:"id"`
 }
+
 type IssueComment struct {
 	ID                int64       `json:"id"`
 	IssueURL          string      `json:"issue_url"`
@@ -38,26 +71,667 @@ type IssueComment struct {
 	AuthorAssociation string      `json:"author_association"`
 }
 
-type Client struct{}
+type Client struct {
+	baseURL    *url.URL
+	tokenRef   string
+	secrets    plugin.SecretResolver
+	httpClient *http.Client
+	maxPages   int
+}
 
 func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.Secrets == nil {
 		return nil, errors.New("github: secret resolver required")
 	}
-	if cfg.TokenRef == "" {
+	tokenRef := strings.TrimSpace(cfg.TokenRef)
+	if tokenRef == "" {
 		return nil, errors.New("github: token reference required")
 	}
-	return &Client{}, nil
+	baseURL, err := parseBaseURL(cfg.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	clonedClient := *httpClient
+	callerRedirect := httpClient.CheckRedirect
+	clonedClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirects {
+			return errTooManyRedirects
+		}
+		if !sameOrigin(req.URL, baseURL) {
+			return errCrossOriginRedirect
+		}
+		if callerRedirect != nil {
+			return callerRedirect(req, via)
+		}
+		return nil
+	}
+	maxPages := cfg.MaxPages
+	if maxPages <= 0 {
+		maxPages = defaultMaxPages
+	}
+	return &Client{
+		baseURL:    baseURL,
+		tokenRef:   tokenRef,
+		secrets:    cfg.Secrets,
+		httpClient: &clonedClient,
+		maxPages:   maxPages,
+	}, nil
 }
-func ValidateRepo(repo string) (string, string, error) {
-	return "", "", errors.New("github: not implemented")
+
+func parseBaseURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		trimmed = DefaultBaseURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, errors.New("github: invalid base URL")
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, errors.New("github: base URL must use http or https with a host")
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed, nil
 }
-func (c *Client) ListIssueComments(context.Context, string, string, string, string) ([]IssueComment, string, bool, error) {
-	return nil, "", false, nil
+
+func sameOrigin(target, base *url.URL) bool {
+	return target != nil && base != nil &&
+		strings.EqualFold(target.Scheme, base.Scheme) &&
+		strings.EqualFold(target.Host, base.Host)
 }
-func (c *Client) CreateIssueComment(context.Context, string, string, int64, string) (IssueComment, int, error) {
-	return IssueComment{}, 0, nil
+
+func ValidateRepo(repo string) (owner, name string, err error) {
+	if strings.Count(repo, "/") != 1 {
+		return "", "", fmt.Errorf("github: invalid repository %q", repo)
+	}
+	owner, name, _ = strings.Cut(repo, "/")
+	if !validRepoPart(owner) || !validRepoPart(name) {
+		return "", "", fmt.Errorf("github: invalid repository %q", repo)
+	}
+	return owner, name, nil
 }
-func (c *Client) ListCommentsForIssue(context.Context, string, string, int64) ([]IssueComment, int, bool, error) {
-	return nil, 0, false, nil
+
+func validRepoPart(part string) bool {
+	if part == "" || part == "." || part == ".." {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		ch := part[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+type requestSpec struct {
+	method      string
+	url         *url.URL
+	body        []byte
+	ifNoneMatch string
+}
+
+type responseData struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (c *Client) do(ctx context.Context, spec requestSpec) (responseData, error) {
+	secret, err := c.secrets.Resolve(ctx, c.tokenRef)
+	if err != nil {
+		return responseData{}, safeResolveError(err)
+	}
+	var bodyReader io.Reader
+	if spec.body != nil {
+		bodyReader = bytes.NewReader(spec.body)
+	}
+	req, err := http.NewRequestWithContext(ctx, spec.method, spec.url.String(), bodyReader)
+	if err != nil {
+		return responseData{}, safeBuildRequestError(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+secret.Value())
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", apiVersionHeader)
+	req.Header.Set("User-Agent", userAgentHeader)
+	if spec.ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", spec.ifNoneMatch)
+	}
+	if spec.body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return responseData{}, safeHTTPError(err)
+	}
+	if resp.Body == nil {
+		resp.Body = http.NoBody
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+	if readErr != nil {
+		return responseData{status: resp.StatusCode, header: resp.Header}, safeReadError(readErr)
+	}
+	if len(data) > maxResponseBodyBytes {
+		return responseData{status: resp.StatusCode, header: resp.Header}, fmt.Errorf("github: response exceeds %d bytes", maxResponseBodyBytes)
+	}
+	return responseData{status: resp.StatusCode, header: resp.Header, body: data}, nil
+}
+
+func safeResolveError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("github: resolve credential: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("github: resolve credential: %w", context.DeadlineExceeded)
+	case errors.Is(err, plugin.ErrSecretNotFound):
+		return fmt.Errorf("github: resolve credential: %w", plugin.ErrSecretNotFound)
+	case errors.Is(err, plugin.ErrInvalidSecretRef):
+		return fmt.Errorf("github: resolve credential: %w", plugin.ErrInvalidSecretRef)
+	default:
+		return errors.New("github: resolve credential failed")
+	}
+}
+
+func safeBuildRequestError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("github: build request: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("github: build request: %w", context.DeadlineExceeded)
+	default:
+		return errors.New("github: build request failed")
+	}
+}
+
+func safeHTTPError(err error) error {
+	switch {
+	case errors.Is(err, errCrossOriginRedirect):
+		return errors.New("github: cross-origin redirect rejected")
+	case errors.Is(err, errTooManyRedirects):
+		return errors.New("github: too many redirects")
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("github: request canceled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("github: request deadline exceeded: %w", context.DeadlineExceeded)
+	default:
+		return errors.New("github: request failed")
+	}
+}
+
+func safeReadError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("github: read response canceled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("github: read response deadline exceeded: %w", context.DeadlineExceeded)
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return fmt.Errorf("github: read response: %w", io.ErrUnexpectedEOF)
+	default:
+		return errors.New("github: read response failed")
+	}
+}
+
+func (c *Client) checkStatus(resp responseData) (bool, error) {
+	if resp.status == http.StatusNotModified {
+		return true, nil
+	}
+	if resp.status == http.StatusTooManyRequests || (resp.status == http.StatusForbidden && strings.TrimSpace(resp.header.Get("X-RateLimit-Remaining")) == "0") {
+		return false, rateLimitError(resp.header)
+	}
+	if resp.status < 200 || resp.status >= 300 {
+		return false, &statusError{StatusCode: resp.status}
+	}
+	return false, nil
+}
+
+func rateLimitError(header http.Header) *RateLimitError {
+	retryAfter := parseRetryAfter(header)
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	return &RateLimitError{RetryAfter: retryAfter}
+}
+
+func parseRetryAfter(header http.Header) time.Duration {
+	if raw := strings.TrimSpace(header.Get("Retry-After")); raw != "" {
+		if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return time.Duration(seconds) * time.Second
+		}
+		if when, err := http.ParseTime(raw); err == nil {
+			return time.Until(when)
+		}
+	}
+	if raw := strings.TrimSpace(header.Get("X-RateLimit-Reset")); raw != "" {
+		if epoch, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return time.Until(time.Unix(epoch, 0))
+		}
+	}
+	return time.Second
+}
+
+type issueCommentPage struct {
+	comments       []IssueComment
+	singlePageETag string
+	notModified    bool
+	nextURL        string
+	truncated      bool
+}
+
+func (c *Client) ListIssueComments(ctx context.Context, owner, repo, since, etag string) ([]IssueComment, string, bool, error) {
+	page, err := c.listIssueComments(ctx, owner, repo, since, etag, nil)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return page.comments, page.singlePageETag, page.notModified, nil
+}
+
+func firstPageValidator(fetched int, startedFromContinuation bool, etag string) string {
+	if fetched == 1 && !startedFromContinuation {
+		return etag
+	}
+	return ""
+}
+
+func (c *Client) listIssueComments(ctx context.Context, owner, repo, since, etag string, continuation *url.URL) (issueCommentPage, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return issueCommentPage{}, err
+	}
+	startedFromContinuation := continuation != nil
+	nextURL := c.commentsURL(owner, repo, since)
+	if continuation != nil {
+		nextURL = continuation
+	}
+	var result issueCommentPage
+	viaNext := startedFromContinuation
+	for fetched := 1; fetched <= c.maxPages; fetched++ {
+		batch, err := c.fetchIssueCommentBatch(ctx, nextURL, firstPageValidator(fetched, startedFromContinuation, etag))
+		if err != nil {
+			return issueCommentPage{}, err
+		}
+		if batch.notModified {
+			result.notModified = true
+			return result, nil
+		}
+		if len(batch.comments) == 0 && viaNext {
+			result.truncated = true
+			return result, nil
+		}
+		result.comments = append(result.comments, batch.comments...)
+		rawNext, hasNext := nextLinkURL(batch.header.Values("Link"))
+		if !hasNext {
+			if fetched == 1 && !startedFromContinuation && len(result.comments) < commentsPerPage {
+				result.singlePageETag = batch.header.Get("ETag")
+			}
+			return result, nil
+		}
+		nextURL, err = c.nextCommentPageURL(rawNext, fetched)
+		if err != nil {
+			return issueCommentPage{}, err
+		}
+		if fetched == c.maxPages {
+			result.nextURL = nextURL.String()
+			result.truncated = true
+			return result, nil
+		}
+		viaNext = true
+	}
+	return result, nil
+}
+
+type commentBatch struct {
+	comments    []IssueComment
+	header      http.Header
+	notModified bool
+}
+
+func (c *Client) fetchIssueCommentBatch(ctx context.Context, target *url.URL, validator string) (commentBatch, error) {
+	resp, err := c.do(ctx, requestSpec{method: http.MethodGet, url: target, ifNoneMatch: validator})
+	if resp.status == http.StatusNotModified {
+		return commentBatch{notModified: true}, nil
+	}
+	if resp.status != 0 {
+		if _, statusErr := c.checkStatus(resp); statusErr != nil {
+			return commentBatch{}, statusErr
+		}
+	}
+	if err != nil {
+		return commentBatch{}, err
+	}
+	if resp.status != http.StatusOK {
+		return commentBatch{}, &statusError{StatusCode: resp.status}
+	}
+	var comments []IssueComment
+	if err := json.Unmarshal(resp.body, &comments); err != nil {
+		return commentBatch{}, fmt.Errorf("github: decode issue comments: %w", err)
+	}
+	return commentBatch{comments: comments, header: resp.header}, nil
+}
+
+func (c *Client) nextCommentPageURL(raw string, fetched int) (*url.URL, error) {
+	parsed, err := c.validateSameOrigin(raw)
+	if err != nil {
+		return nil, err
+	}
+	if fetched == c.maxPages && len(parsed.String()) > maxContinuationURLLength {
+		return nil, errors.New("github: pagination continuation exceeds limit")
+	}
+	return parsed, nil
+}
+
+func (c *Client) validateContinuation(raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > maxContinuationURLLength {
+		return nil, errors.New("github: pagination continuation exceeds limit")
+	}
+	return c.validateSameOrigin(raw)
+}
+
+func (c *Client) CreateIssueComment(ctx context.Context, owner, repo string, issueNumber int64, body string) (IssueComment, int, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return IssueComment{}, 0, err
+	}
+	if issueNumber <= 0 {
+		return IssueComment{}, 0, errors.New("github: issue number must be positive")
+	}
+	payload, err := json.Marshal(struct {
+		Body string `json:"body"`
+	}{Body: body})
+	if err != nil {
+		return IssueComment{}, 0, fmt.Errorf("github: encode comment: %w", err)
+	}
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/issues/" + strconv.FormatInt(issueNumber, 10) + "/comments"
+	u.RawQuery = ""
+	resp, err := c.do(ctx, requestSpec{method: http.MethodPost, url: &u, body: payload})
+	if resp.status != 0 {
+		if _, statusErr := c.checkStatus(resp); statusErr != nil {
+			return IssueComment{}, resp.status, statusErr
+		}
+	}
+	if err != nil {
+		return IssueComment{}, resp.status, err
+	}
+	if resp.status != http.StatusCreated {
+		return IssueComment{}, resp.status, &statusError{StatusCode: resp.status}
+	}
+	var created IssueComment
+	if err := json.Unmarshal(resp.body, &created); err != nil {
+		return IssueComment{}, resp.status, fmt.Errorf("github: decode created comment: %w", err)
+	}
+	if created.ID <= 0 {
+		return IssueComment{}, resp.status, errors.New("github: created comment has no positive id")
+	}
+	return created, resp.status, nil
+}
+
+func (c *Client) ListCommentsForIssue(ctx context.Context, owner, repo string, issueNumber int64) ([]IssueComment, int, bool, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return nil, 0, false, err
+	}
+	if issueNumber <= 0 {
+		return nil, 0, false, errors.New("github: issue number must be positive")
+	}
+	nextURL := c.issueCommentsURL(owner, repo, issueNumber)
+	var comments []IssueComment
+	status := 0
+	viaNext := false
+	for page := 1; page <= c.maxPages; page++ {
+		resp, err := c.do(ctx, requestSpec{method: http.MethodGet, url: nextURL})
+		status = resp.status
+		if resp.status != 0 {
+			if _, statusErr := c.checkStatus(resp); statusErr != nil {
+				return nil, resp.status, false, statusErr
+			}
+		}
+		if err != nil {
+			return nil, resp.status, false, err
+		}
+		if resp.status != http.StatusOK {
+			return nil, resp.status, false, &statusError{StatusCode: resp.status}
+		}
+		var batch []IssueComment
+		if err := json.Unmarshal(resp.body, &batch); err != nil {
+			return nil, resp.status, false, fmt.Errorf("github: decode issue comments: %w", err)
+		}
+		if len(batch) == 0 && viaNext {
+			return comments, resp.status, true, nil
+		}
+		comments = append(comments, batch...)
+		rawNext, hasNext := nextLinkURL(resp.header.Values("Link"))
+		if !hasNext {
+			return comments, resp.status, false, nil
+		}
+		parsedNext, err := c.validateSameOrigin(rawNext)
+		if err != nil {
+			return nil, resp.status, false, err
+		}
+		if page == c.maxPages {
+			return comments, resp.status, true, nil
+		}
+		nextURL = parsedNext
+		viaNext = true
+	}
+	return comments, status, false, nil
+}
+
+func (c *Client) commentsURL(owner, repo, since string) *url.URL {
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/issues/comments"
+	q := url.Values{}
+	q.Set("sort", "updated")
+	q.Set("direction", "asc")
+	q.Set("per_page", strconv.Itoa(commentsPerPage))
+	if since != "" {
+		q.Set("since", since)
+	}
+	u.RawQuery = q.Encode()
+	return &u
+}
+
+func (c *Client) issueCommentsURL(owner, repo string, issueNumber int64) *url.URL {
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/issues/" + strconv.FormatInt(issueNumber, 10) + "/comments"
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(commentsPerPage))
+	u.RawQuery = q.Encode()
+	return &u
+}
+
+func nextLinkURL(headers []string) (string, bool) {
+	for _, header := range headers {
+		if raw, ok := parseNextLink(header); ok {
+			return raw, true
+		}
+	}
+	return "", false
+}
+
+func parseNextLink(header string) (string, bool) {
+	for i := 0; i < len(header); {
+		i = skipLinkSeparators(header, i)
+		if i >= len(header) {
+			break
+		}
+		if header[i] != '<' {
+			i = skipToNextLinkValue(header, i)
+			continue
+		}
+		rawURL, isNext, next, ok := parseLinkEntry(header, i)
+		if !ok {
+			i = skipToNextLinkValue(header, next)
+			continue
+		}
+		if isNext {
+			return rawURL, true
+		}
+		i = next
+	}
+	return "", false
+}
+
+func parseLinkEntry(header string, i int) (rawURL string, isNext bool, next int, ok bool) {
+	closeIdx := strings.IndexByte(header[i+1:], '>')
+	if closeIdx < 0 {
+		return "", false, len(header), false
+	}
+	rawURL = header[i+1 : i+1+closeIdx]
+	i = i + 1 + closeIdx + 1
+	for {
+		i = skipOWS(header, i)
+		if i >= len(header) || header[i] == ',' {
+			if i < len(header) {
+				i++
+			}
+			return rawURL, false, i, true
+		}
+		if header[i] != ';' {
+			return rawURL, false, skipToNextLinkValue(header, i), true
+		}
+		name, value, after, paramOK := parseLinkParam(header, i)
+		if !paramOK {
+			return rawURL, false, skipToNextLinkValue(header, after), true
+		}
+		if strings.EqualFold(name, "rel") && hasNextRel(value) {
+			return rawURL, true, after, true
+		}
+		i = after
+	}
+}
+
+func parseLinkParam(header string, i int) (name, value string, next int, ok bool) {
+	i = skipOWS(header, i+1)
+	nameStart := i
+	for i < len(header) && isLinkTokenChar(header[i]) {
+		i++
+	}
+	name = header[nameStart:i]
+	i = skipOWS(header, i)
+	if i >= len(header) || header[i] != '=' {
+		return name, "", i, true
+	}
+	i = skipOWS(header, i+1)
+	if i < len(header) && header[i] == '"' {
+		quoted, after, quotedOK := parseQuotedLinkValue(header, i)
+		if !quotedOK {
+			return name, "", after, false
+		}
+		return name, quoted, after, true
+	}
+	valueStart := i
+	for i < len(header) && isLinkTokenChar(header[i]) {
+		i++
+	}
+	return name, header[valueStart:i], i, true
+}
+
+func hasNextRel(value string) bool {
+	for _, rel := range strings.Fields(value) {
+		if strings.EqualFold(rel, "next") {
+			return true
+		}
+	}
+	return false
+}
+
+func skipLinkSeparators(header string, i int) int {
+	for i < len(header) && (header[i] == ' ' || header[i] == '\t' || header[i] == ',') {
+		i++
+	}
+	return i
+}
+
+func skipOWS(header string, i int) int {
+	for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+func isLinkTokenChar(ch byte) bool {
+	switch {
+	case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9':
+		return true
+	}
+	switch ch {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+func parseQuotedLinkValue(header string, i int) (string, int, bool) {
+	var b strings.Builder
+	i++
+	for i < len(header) {
+		ch := header[i]
+		if ch == '"' {
+			return b.String(), i + 1, true
+		}
+		if ch == '\\' {
+			i++
+			if i >= len(header) {
+				return "", i, false
+			}
+			b.WriteByte(header[i])
+			i++
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return "", i, false
+}
+
+func skipToNextLinkValue(header string, i int) int {
+	inQuote := false
+	for i < len(header) {
+		ch := header[i]
+		if inQuote {
+			if ch == '\\' {
+				i += 2
+				continue
+			}
+			if ch == '"' {
+				inQuote = false
+			}
+			i++
+			continue
+		}
+		if ch == '"' {
+			inQuote = true
+			i++
+			continue
+		}
+		if ch == ',' {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+func (c *Client) validateSameOrigin(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New("github: invalid next link")
+	}
+	if parsed.Scheme == "" || parsed.Host == "" {
+		return nil, errors.New("github: next link must be absolute")
+	}
+	if !sameOrigin(parsed, c.baseURL) {
+		return nil, errors.New("github: cross-origin next link rejected")
+	}
+	return parsed, nil
 }

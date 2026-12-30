@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,33 +43,37 @@ func TestGitHubProvider_Adversarial(t *testing.T) {
 	// Probe 4: offload, defaults, fifo, lost_target and concurrent_targets exercise action isolation and recovery.
 	// Probe 5: assembly installs both schemas and compiles .nerv.hcl with valid and invalid secret references.
 	t.Run("watermark", testWatermark)
+	t.Run("equal_time_boundary", testEqualTimeBoundary)
+	t.Run("cap_continuation", testCapContinuation)
+	t.Run("stale_poll_continuation", testStalePollContinuation)
+	t.Run("etag_query_scope", testETagQueryScope)
+	t.Run("full_page_validator", testFullPageValidator)
+	t.Run("invalid_created_at", testInvalidCreatedAt)
 	t.Run("envelope", testEnvelope)
 	t.Run("pagination", testPagination)
 	t.Run("echo", testEcho)
 	t.Run("wire", testWire)
 	t.Run("repo", testRepo)
 	t.Run("origin", testOrigin)
+	t.Run("redirect_origin", testRedirectOrigin)
+	t.Run("link_fields", testLinkFields)
 	t.Run("body", testBodyLimit)
 	t.Run("redaction", testRedaction)
+	t.Run("dependency_redaction", testDependencyRedaction)
 	t.Run("rate_limit", testRateLimit)
 	t.Run("issue_client", testIssueClient)
+	t.Run("creation_evidence", testCreationEvidence)
 	t.Run("action", testAction)
+	t.Run("interrupted_body", testInterruptedBody)
 	t.Run("reconcile", testReconcile)
+	t.Run("reconcile_empty_continuation", testReconcileEmptyContinuation)
 	t.Run("offload", testOffload)
 	t.Run("defaults", testSecretPreflight)
+	t.Run("optional_repo", testOptionalActionRepo)
 	t.Run("fifo", testFIFO)
 	t.Run("lost_target", testLostTarget)
 	t.Run("concurrent_targets", testConcurrentTargets)
 	t.Run("assembly", testAssembly)
-}
-
-// PENDING_IMPL: Remove the calls when implementing the slice. The opt-in lets the
-// implementation worker run the assertions red before changing the provider.
-func pending(t *testing.T) {
-	t.Helper()
-	if os.Getenv("NERV_GITHUB_TEST_PENDING") != "1" {
-		t.Skip("pending implementation in next worker")
-	}
 }
 
 func must[T any](t *testing.T, value T, err error) T {
@@ -106,6 +111,20 @@ func server(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 		return transport.RoundTrip(r)
 	})
 	return s
+}
+
+func inProcessClient(t *testing.T, s *httptest.Server) *http.Client {
+	t.Helper()
+	client := s.Client()
+	client.Timeout = 8 * time.Second
+	client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		s.Config.Handler.ServeHTTP(recorder, r)
+		resp := recorder.Result()
+		resp.Request = r
+		return resp, nil
+	})
+	return client
 }
 
 func newClient(t *testing.T, s *httptest.Server, maxPages int) *gh.Client {
@@ -199,6 +218,58 @@ func assertCursor(t *testing.T, result plugin.PollResult, want cursor) {
 	}
 }
 
+type fullCursor struct {
+	Since     string `json:"since"`
+	LastID    int64  `json:"last_id"`
+	ETag      string `json:"etag,omitempty"`
+	ETagSince string `json:"etag_since,omitempty"`
+	NextURL   string `json:"next_url,omitempty"`
+}
+
+func decodeFullCursor(t *testing.T, raw string) fullCursor {
+	t.Helper()
+	var got fullCursor
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("invalid serialized cursor %q: %v", raw, err)
+	}
+	return got
+}
+
+type resolverFunc func(context.Context, string) (plugin.SecretValue, error)
+
+func (f resolverFunc) Resolve(ctx context.Context, ref string) (plugin.SecretValue, error) {
+	return f(ctx, ref)
+}
+
+func interruptedResponse(t *testing.T, w http.ResponseWriter, status int) {
+	t.Helper()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", "1024")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, `{"message":"interrupted`)
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		t.Errorf("flush interrupted response: %v", err)
+		return
+	}
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		t.Errorf("hijack interrupted response: %v", err)
+		return
+	}
+	_ = conn.Close()
+}
+
+func assertNoTokenInError(t *testing.T, err error) {
+	t.Helper()
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		for _, rendered := range []string{current.Error(), fmt.Sprintf("%+v", current), fmt.Sprintf("%#v", current)} {
+			if strings.Contains(rendered, fixtureToken) {
+				t.Fatalf("error chain exposes the synthetic credential: %s", rendered)
+			}
+		}
+	}
+}
+
 func assertIDs(t *testing.T, result plugin.PollResult, ids ...int64) {
 	t.Helper()
 	actual := make([]int64, 0, len(result.Events))
@@ -226,11 +297,12 @@ func runPoll(t *testing.T, p plugin.PollFunc, previous string) plugin.PollResult
 func testWatermark(t *testing.T) {
 	const fraction = "2025-01-01T00:00:00.5Z"
 	const offset = "2025-01-01T08:00:00.500+08:00"
+	const overlapped = "2024-12-31T23:59:59Z"
 	replay := listing(comment(99, "2025-01-01T00:00:00.499Z", "user", 1, "older"),
 		comment(10, offset, "user", 1, "repeat"), comment(11, offset, "user", 1, "same instant"))
 	steps := []struct{ since, body string }{
-		{baseline, `[]`}, {baseline, listing(comment(10, "2025-01-01T00:00:00.500Z", "user", 1, "new"))},
-		{fraction, replay}, {fraction, replay},
+		{baseline, `[]`}, {overlapped, listing(comment(10, "2025-01-01T00:00:00.500Z", "user", 1, "new"))},
+		{overlapped, replay}, {overlapped, replay},
 	}
 	var calls atomic.Int32
 	s := server(t, func(w http.ResponseWriter, r *http.Request) {
@@ -250,7 +322,6 @@ func testWatermark(t *testing.T) {
 	d.Now = func() time.Time { return now }
 	p := poller(t, s, d)
 	got := runPoll(t, p, "")
-	pending(t)
 	assertIDs(t, got)
 	assertCursor(t, got, cursor{baseline, 0, ""})
 	now = now.Add(24 * time.Hour)
@@ -268,13 +339,366 @@ func testWatermark(t *testing.T) {
 	}
 }
 
+func testEqualTimeBoundary(t *testing.T) {
+	const at = "2025-01-01T00:00:10Z"
+	const querySince = "2025-01-01T00:00:09Z"
+	var mu sync.Mutex
+	rows := []string{comment(10, at, "user", 1, "already seen")}
+	var calls atomic.Int32
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assertRequest(t, r, http.MethodGet, listPath)
+		if got := r.URL.Query().Get("since"); got != querySince {
+			t.Errorf("equal-time poll since = %q; want %q", got, querySince)
+		}
+		since, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("since"))
+		if err != nil {
+			t.Errorf("invalid since query: %v", err)
+			reply(w, 400, `[]`)
+			return
+		}
+		mu.Lock()
+		visible := make([]string, 0, len(rows))
+		for _, row := range rows {
+			var wire struct {
+				UpdatedAt string `json:"updated_at"`
+			}
+			if err := json.Unmarshal([]byte(row), &wire); err != nil {
+				t.Errorf("invalid fixture comment: %v", err)
+				continue
+			}
+			updated, err := time.Parse(time.RFC3339Nano, wire.UpdatedAt)
+			if err != nil {
+				t.Errorf("invalid fixture timestamp: %v", err)
+				continue
+			}
+			if updated.After(since) {
+				visible = append(visible, row)
+			}
+		}
+		mu.Unlock()
+		reply(w, 200, listing(visible...))
+	})
+	p := poller(t, s, deps(t, s))
+	got := runPoll(t, p, savedCursor(at, 10, ""))
+	assertIDs(t, got)
+	first := decodeFullCursor(t, got.NextCursor)
+	if first.Since != at || first.LastID != 10 {
+		t.Fatalf("equal-time replay cursor = %+v; want watermark %s/10", first, at)
+	}
+	mu.Lock()
+	rows = append(rows, comment(11, at, "user", 1, "same second"))
+	mu.Unlock()
+	got = runPoll(t, p, got.NextCursor)
+	assertIDs(t, got, 11)
+	second := decodeFullCursor(t, got.NextCursor)
+	if second.Since != at || second.LastID != 11 {
+		t.Fatalf("equal-time discovery cursor = %+v; want watermark %s/11", second, at)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("equal-time polls = %d; want 2", calls.Load())
+	}
+}
+
+func testCapContinuation(t *testing.T) {
+	const at = "2025-01-01T00:00:10Z"
+	const querySince = "2025-01-01T00:00:09Z"
+	rows := make([]string, 0, 501)
+	for id := 1; id <= 501; id++ {
+		rows = append(rows, comment(id, at, "user", 1, fmt.Sprintf("row-%d", id)))
+	}
+	var mu sync.Mutex
+	var gets atomic.Int32
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		assertRequest(t, r, http.MethodGet, listPath)
+		if got := r.URL.Query().Get("since"); got != querySince {
+			t.Errorf("cap poll since = %q; want %q", got, querySince)
+		}
+		since, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("since"))
+		if err != nil {
+			t.Errorf("invalid since query: %v", err)
+			reply(w, 400, `[]`)
+			return
+		}
+		page, err := strconv.Atoi(r.URL.Query().Get("page"))
+		if err != nil {
+			page = 1
+		}
+		mu.Lock()
+		visible := make([]string, 0, len(rows))
+		for _, row := range rows {
+			var wire struct {
+				UpdatedAt string `json:"updated_at"`
+			}
+			if err := json.Unmarshal([]byte(row), &wire); err != nil {
+				t.Errorf("invalid fixture comment: %v", err)
+				continue
+			}
+			updated, err := time.Parse(time.RFC3339Nano, wire.UpdatedAt)
+			if err != nil {
+				t.Errorf("invalid fixture timestamp: %v", err)
+				continue
+			}
+			if updated.After(since) {
+				visible = append(visible, row)
+			}
+		}
+		mu.Unlock()
+		start := (page - 1) * 100
+		if start >= len(visible) {
+			reply(w, 200, `[]`)
+			return
+		}
+		end := min(start+100, len(visible))
+		if end < len(visible) {
+			nextPage(w, r, page+1)
+		}
+		reply(w, 200, listing(visible[start:end]...))
+	})
+	p := poller(t, s, deps(t, s))
+	got := runPoll(t, p, savedCursor(at, 499, ""))
+	assertIDs(t, got, 500)
+	first := decodeFullCursor(t, got.NextCursor)
+	if first.Since != at || first.LastID != 500 || first.NextURL == "" || first.ETag != "" {
+		t.Fatalf("capped cursor = %+v; want watermark %s/500 with continuation and no ETag", first, at)
+	}
+	got = runPoll(t, p, got.NextCursor)
+	assertIDs(t, got, 501)
+	second := decodeFullCursor(t, got.NextCursor)
+	if second.Since != at || second.LastID != 501 || second.NextURL != "" {
+		t.Fatalf("drained cursor = %+v; want watermark %s/501 with no continuation", second, at)
+	}
+	for range 2 {
+		got = runPoll(t, p, got.NextCursor)
+		assertIDs(t, got)
+	}
+	if gets.Load() < 4 {
+		t.Fatalf("cap continuation GETs = %d; want multiple pages", gets.Load())
+	}
+}
+
+func testStalePollContinuation(t *testing.T) {
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	var edited atomic.Bool
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		assertRequest(t, r, http.MethodGet, listPath)
+		q := r.URL.Query()
+		if q.Get("sort") != "updated" || q.Get("direction") != "asc" || q.Get("per_page") != "100" {
+			t.Errorf("list query = %q; want updated asc per_page=100", q.Encode())
+			reply(w, http.StatusBadRequest, `[]`)
+			return
+		}
+		since, err := time.Parse(time.RFC3339Nano, q.Get("since"))
+		if err != nil {
+			t.Errorf("invalid since query: %v", err)
+			reply(w, http.StatusBadRequest, `[]`)
+			return
+		}
+		page, err := strconv.Atoi(q.Get("page"))
+		if err != nil {
+			page = 1
+		}
+		type row struct {
+			updated time.Time
+			wire    string
+		}
+		rows := make([]row, 0, 502)
+		for id := 1; id <= 502; id++ {
+			updated := start.Add(time.Duration(id) * time.Second)
+			if id == 1 && edited.Load() {
+				updated = start.Add(600 * time.Second)
+			}
+			if updated.After(since) {
+				rows = append(rows, row{updated, comment(id, updated.Format(time.RFC3339Nano), "user", 1, fmt.Sprintf("row-%d", id))})
+			}
+		}
+		slices.SortFunc(rows, func(a, b row) int { return a.updated.Compare(b.updated) })
+		from := min((page-1)*100, len(rows))
+		to := min(from+100, len(rows))
+		if to < len(rows) {
+			nextPage(w, r, page+1)
+		}
+		visible := make([]string, 0, to-from)
+		for _, row := range rows[from:to] {
+			visible = append(visible, row.wire)
+		}
+		reply(w, http.StatusOK, listing(visible...))
+	})
+	d := deps(t, s)
+	d.Now = func() time.Time { return start }
+	p := poller(t, s, d)
+	got := runPoll(t, p, "")
+	if len(got.Events) != 500 {
+		t.Fatalf("initial stale-poll events = %d; want 500", len(got.Events))
+	}
+	first := decodeFullCursor(t, got.NextCursor)
+	if first.Since != start.Add(500*time.Second).Format(time.RFC3339Nano) || first.LastID != 500 {
+		t.Fatalf("initial stale-poll cursor = %+v; want watermark %s/500", first, start.Add(500*time.Second).Format(time.RFC3339Nano))
+	}
+	edited.Store(true)
+	cursor := got.NextCursor
+	var ids []int64
+	for range 3 {
+		got = runPoll(t, p, cursor)
+		for _, event := range got.Events {
+			var payload struct {
+				ID int64 `json:"comment_id"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, payload.ID)
+		}
+		cursor = got.NextCursor
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []int64{1, 501, 502}) {
+		t.Fatalf("after edit emitted IDs = %v; want [1 501 502] once each", ids)
+	}
+	got = runPoll(t, p, cursor)
+	assertIDs(t, got)
+}
+
+func testETagQueryScope(t *testing.T) {
+	const at = "2025-01-01T00:00:10Z"
+	const querySince = "2025-01-01T00:00:09Z"
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var tags []string
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assertRequest(t, r, http.MethodGet, listPath)
+		if got := r.URL.Query().Get("since"); got != querySince {
+			t.Errorf("scoped since = %q; want %q", got, querySince)
+		}
+		mu.Lock()
+		tags = append(tags, r.Header.Get("If-None-Match"))
+		n := len(tags)
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("ETag", `"fresh"`)
+			reply(w, 200, `[]`)
+			return
+		}
+		if r.Header.Get("If-None-Match") == `"fresh"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		reply(w, 200, `[]`)
+	})
+	p := poller(t, s, deps(t, s))
+	stale := `{"since":"2025-01-01T00:00:10Z","last_id":10,"etag":"\"stale\"","etag_since":"2025-01-01T00:00:00Z"}`
+	got := runPoll(t, p, stale)
+	first := decodeFullCursor(t, got.NextCursor)
+	if first.ETag != `"fresh"` || first.ETagSince != querySince {
+		t.Fatalf("fresh cursor = %+v; want fresh validator scoped to %s", first, querySince)
+	}
+	got = runPoll(t, p, got.NextCursor)
+	second := decodeFullCursor(t, got.NextCursor)
+	if second.Since != at || second.LastID != 10 || second.ETag != `"fresh"` || second.ETagSince != querySince {
+		t.Fatalf("304 cursor = %+v; want unchanged watermark and validator", second)
+	}
+	mu.Lock()
+	gotTags := slices.Clone(tags)
+	mu.Unlock()
+	if !slices.Equal(gotTags, []string{"", `"fresh"`}) {
+		t.Fatalf("If-None-Match sequence = %q; want empty then fresh", gotTags)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("scoped ETag requests = %d; want 2", calls.Load())
+	}
+}
+
+func testFullPageValidator(t *testing.T) {
+	const updated = "2025-01-01T00:00:10Z"
+	const fullETag = `"full-page"`
+	var total atomic.Int32
+	total.Store(100)
+	var gets, wrong304 atomic.Int32
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		assertRequest(t, r, http.MethodGet, listPath)
+		if r.Header.Get("If-None-Match") == fullETag {
+			wrong304.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if page == 0 {
+			page = 1
+		}
+		n := int(total.Load())
+		start := (page - 1) * 100
+		if start >= n {
+			reply(w, 200, `[]`)
+			return
+		}
+		end := min(start+100, n)
+		rows := make([]string, 0, end-start)
+		for id := start + 1; id <= end; id++ {
+			rows = append(rows, comment(id, updated, "user", 1, fmt.Sprintf("row-%d", id)))
+		}
+		if page == 1 {
+			w.Header().Set("ETag", fullETag)
+		} else {
+			w.Header().Set("ETag", fmt.Sprintf(`"page-%d"`, page))
+		}
+		if end < n {
+			nextPage(w, r, page+1)
+		}
+		reply(w, 200, listing(rows...))
+	})
+	p := poller(t, s, deps(t, s))
+	got := runPoll(t, p, savedCursor(updated, 100, ""))
+	first := decodeFullCursor(t, got.NextCursor)
+	if first.ETag != "" || first.ETagSince != "" {
+		t.Fatalf("full page cursor retained a validator: %+v", first)
+	}
+	if len(got.Events) != 0 {
+		t.Fatalf("full page events = %d; want 0", len(got.Events))
+	}
+	total.Store(101)
+	got = runPoll(t, p, got.NextCursor)
+	assertIDs(t, got, 101)
+	second := decodeFullCursor(t, got.NextCursor)
+	if second.Since != updated || second.LastID != 101 || second.ETag != "" {
+		t.Fatalf("after page growth cursor = %+v; want watermark %s/101 with no validator", second, updated)
+	}
+	if wrong304.Load() != 0 {
+		t.Fatalf("validator was reused on a full page; got %d 304 responses", wrong304.Load())
+	}
+	if gets.Load() != 3 {
+		t.Fatalf("full-page GETs = %d; want 3 (one initial, two after growth)", gets.Load())
+	}
+}
+
+func testInvalidCreatedAt(t *testing.T) {
+	const updated = "2025-01-01T00:00:10Z"
+	valid := comment(7, updated, "user", 1, "bad created_at")
+	bad := strings.Replace(valid, `"created_at":"2024-12-31T23:59:00Z"`, `"created_at":"not-a-timestamp"`, 1)
+	if bad == valid {
+		t.Fatal("fixture replacement did not alter created_at")
+	}
+	var calls atomic.Int32
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assertRequest(t, r, http.MethodGet, listPath)
+		reply(w, 200, listing(bad))
+	})
+	p := poller(t, s, deps(t, s))
+	got, err := p(t.Context(), savedCursor(baseline, 0, ""))
+	if err == nil || len(got.Events) != 0 || calls.Load() != 1 {
+		t.Fatalf("invalid created_at: error=%t events=%d requests=%d; want one error and no events", err != nil, len(got.Events), calls.Load())
+	}
+}
+
 func testEnvelope(t *testing.T) {
 	const updated = "2025-01-01T00:00:00.5Z"
 	const body = "你好 \"réply\"\nnext line \\ end"
 	wire := strings.Replace(comment(11, updated, "maintainer", 42, body), "你好", `\u4f60\u597d`, 1)
 	s := server(t, func(w http.ResponseWriter, _ *http.Request) { reply(w, 200, listing(wire)) })
 	got := runPoll(t, poller(t, s, deps(t, s)), savedCursor(baseline, 0, ""))
-	pending(t)
 	assertIDs(t, got, 11)
 	event := got.Events[0]
 	if err := event.Validate(); err != nil {
@@ -312,6 +736,8 @@ func testPagination(t *testing.T) {
 
 func testPollETag(t *testing.T) {
 	const advanced = "2025-01-01T00:00:01Z"
+	const advancedQuery = "2025-01-01T00:00:00Z"
+	const baselineQuery = "2024-12-31T23:59:59Z"
 	const v1 = `"v1"`
 	const first = `"first-page"`
 	steps := []struct {
@@ -319,14 +745,14 @@ func testPollETag(t *testing.T) {
 		status                              int
 		next                                bool
 	}{
-		{"", baseline, "", v1, `[]`, 200, false},
-		{"", baseline, v1, v1, `[]`, 304, false},
-		{"", baseline, v1, `"advanced"`, listing(comment(20, advanced, "user", 1, "advance")), 200, false},
-		{"", advanced, "", first, `[]`, 200, false},
-		{"", advanced, first, first, `[]`, 200, true},
-		{"2", advanced, "", `"second-page"`, listing(comment(21, advanced, "user", 1, "same since")), 200, false},
-		{"", advanced, "", first, `[]`, 200, true},
-		{"2", advanced, "", `"edited-second-page"`, listing(comment(21, "2025-01-01T00:00:02Z", "user", 1, "edited")), 200, false},
+		{"", baselineQuery, "", v1, `[]`, 200, false},
+		{"", baselineQuery, v1, v1, `[]`, 304, false},
+		{"", baselineQuery, v1, `"advanced"`, listing(comment(20, advanced, "user", 1, "advance")), 200, false},
+		{"", advancedQuery, "", first, `[]`, 200, false},
+		{"", advancedQuery, first, first, `[]`, 200, true},
+		{"2", advancedQuery, "", `"second-page"`, listing(comment(21, advanced, "user", 1, "same since")), 200, false},
+		{"", advancedQuery, "", first, `[]`, 200, true},
+		{"2", advancedQuery, "", `"edited-second-page"`, listing(comment(21, "2025-01-01T00:00:02Z", "user", 1, "edited")), 200, false},
 	}
 	var calls atomic.Int32
 	s := server(t, func(w http.ResponseWriter, r *http.Request) {
@@ -357,7 +783,6 @@ func testPollETag(t *testing.T) {
 	})
 	p := poller(t, s, deps(t, s))
 	got := runPoll(t, p, savedCursor(baseline, 0, ""))
-	pending(t)
 	assertIDs(t, got)
 	assertCursor(t, got, cursor{baseline, 0, v1})
 	got = runPoll(t, p, got.NextCursor)
@@ -392,7 +817,6 @@ func testClientPagination(t *testing.T, capPages, wantPages int) {
 		reply(w, 200, fmt.Sprintf(`[{"id":%d}]`, page))
 	})
 	rows, etag, unchanged, err := newClient(t, s, capPages).ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
-	pending(t)
 	if err != nil || unchanged || etag != "" || len(rows) != wantPages || int(calls.Load()) != wantPages {
 		t.Fatalf("pagination: err=%v unchanged=%t ETag=%q rows=%d requests=%d; want %d pages and no validator",
 			err, unchanged, etag, len(rows), calls.Load(), wantPages)
@@ -433,7 +857,6 @@ func testEcho(t *testing.T) {
 	}
 	p := poller(t, s, d)
 	got := runPoll(t, p, savedCursor(baseline, 0, ""))
-	pending(t)
 	assertIDs(t, got, 1, 2)
 	assertCursor(t, got, cursor{newest, 4, ""})
 	got = runPoll(t, p, got.NextCursor)
@@ -487,9 +910,6 @@ func testWire(t *testing.T) {
 	client := must(t, c, err)
 	for i := int64(1); i <= 2; i++ {
 		rows, _, unchanged, listErr := client.ListIssueComments(t.Context(), "acme", "nerv", since, "")
-		if i == 1 {
-			pending(t)
-		}
 		if listErr != nil || unchanged || len(rows) != 1 || rows[0].ID != i {
 			t.Fatalf("request %d did not decode its expected comment", i)
 		}
@@ -501,7 +921,6 @@ func testWire(t *testing.T) {
 
 func testRepo(t *testing.T) {
 	owner, name, err := gh.ValidateRepo("acme/nerv")
-	pending(t)
 	if err != nil || owner != "acme" || name != "nerv" {
 		t.Fatalf("ValidateRepo(acme/nerv) = %q, %q, %v", owner, name, err)
 	}
@@ -530,11 +949,254 @@ func testOrigin(t *testing.T) {
 		reply(w, 200, `[]`)
 	})
 	_, _, _, err := newClient(t, primary, 0).ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
-	pending(t)
 	if err == nil || primaryCalls.Load() != 1 || foreignCalls.Load() != 0 || foreignAuth.Load() {
 		t.Fatalf("foreign Link: error=%t primary requests=%d foreign requests=%d foreign authorization=%t",
 			err != nil, primaryCalls.Load(), foreignCalls.Load(), foreignAuth.Load())
 	}
+}
+
+func testRedirectOrigin(t *testing.T) {
+	t.Run("cross_origin", func(t *testing.T) {
+		var destinationCalls, primaryCalls atomic.Int32
+		destination := server(t, func(w http.ResponseWriter, _ *http.Request) {
+			destinationCalls.Add(1)
+			reply(w, 200, `[]`)
+		})
+		primary := server(t, func(w http.ResponseWriter, r *http.Request) {
+			primaryCalls.Add(1)
+			assertRequest(t, r, http.MethodGet, listPath)
+			requireBearer(t, r, fixtureToken)
+			switch r.URL.Query().Get("page") {
+			case "":
+				w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="next"`, r.Host, r.URL.Path))
+				reply(w, 200, `[]`)
+			case "2":
+				w.Header().Set("Location", fmt.Sprintf("http://%s%s?page=3", r.Host, r.URL.Path))
+				w.WriteHeader(http.StatusFound)
+			case "3":
+				w.Header().Set("Location", destination.URL+listPath+`?page=2`)
+				w.WriteHeader(http.StatusFound)
+			default:
+				t.Errorf("unexpected redirect page %q", r.URL.Query().Get("page"))
+				reply(w, 500, `[]`)
+			}
+		})
+		primaryURL, err := url.Parse(primary.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		destinationURL, err := url.Parse(destination.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if primaryURL.Hostname() != destinationURL.Hostname() || primaryURL.Port() == destinationURL.Port() {
+			t.Fatalf("test servers must share a hostname on different ports: %s vs %s", primary.URL, destination.URL)
+		}
+		supplied := primary.Client()
+		var policyCalls atomic.Int32
+		supplied.CheckRedirect = func(*http.Request, []*http.Request) error {
+			policyCalls.Add(1)
+			return nil
+		}
+		client, err := gh.NewClient(gh.ClientConfig{BaseURL: primary.URL, TokenRef: "github", Secrets: secrets(t), HTTPClient: supplied})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = client.ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err == nil || destinationCalls.Load() != 0 {
+			t.Fatalf("cross-origin redirect: error=%t destination requests=%d; want error and zero destination requests", err != nil, destinationCalls.Load())
+		}
+		if primaryCalls.Load() != 3 {
+			t.Fatalf("primary requests = %d; want page 1, same-origin redirect, and redirecting page 3", primaryCalls.Load())
+		}
+		if policyCalls.Load() != 1 {
+			t.Fatalf("caller redirect policy calls = %d; want 1 for the same-origin hop", policyCalls.Load())
+		}
+		before := policyCalls.Load()
+		dummy := httptest.NewRequest(http.MethodGet, "https://foreign.example/", nil)
+		if err := supplied.CheckRedirect(dummy, nil); err != nil || policyCalls.Load() != before+1 {
+			t.Fatalf("supplied client policy changed: err=%v calls=%d want=%d", err, policyCalls.Load(), before+1)
+		}
+	})
+	t.Run("caller_policy", func(t *testing.T) {
+		var pageThree, policyCalls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("page") {
+			case "":
+				w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="next"`, r.Host, r.URL.Path))
+				reply(w, 200, `[]`)
+			case "2":
+				w.Header().Set("Location", fmt.Sprintf("http://%s%s?page=3", r.Host, r.URL.Path))
+				w.WriteHeader(http.StatusFound)
+			case "3":
+				pageThree.Add(1)
+				reply(w, 200, `[]`)
+			}
+		})
+		supplied := s.Client()
+		supplied.CheckRedirect = func(*http.Request, []*http.Request) error {
+			policyCalls.Add(1)
+			return errors.New("caller policy stopped redirect")
+		}
+		client, err := gh.NewClient(gh.ClientConfig{BaseURL: s.URL, TokenRef: "github", Secrets: secrets(t), HTTPClient: supplied})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = client.ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err == nil || pageThree.Load() != 0 || policyCalls.Load() != 1 {
+			t.Fatalf("stricter caller policy: error=%t page3=%d policyCalls=%d; want error, zero page3, one policy call",
+				err != nil, pageThree.Load(), policyCalls.Load())
+		}
+	})
+	t.Run("redirect_limit", func(t *testing.T) {
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if r.URL.Path == listPath {
+				w.Header().Set("Location", fmt.Sprintf("http://%s/loop?n=0", r.Host))
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			n, _ := strconv.Atoi(r.URL.Query().Get("n"))
+			w.Header().Set("Location", fmt.Sprintf("http://%s/loop?n=%d", r.Host, n+1))
+			w.WriteHeader(http.StatusFound)
+		})
+		supplied := s.Client()
+		supplied.CheckRedirect = func(*http.Request, []*http.Request) error { return nil }
+		client, err := gh.NewClient(gh.ClientConfig{BaseURL: s.URL, TokenRef: "github", Secrets: secrets(t), HTTPClient: supplied})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = client.ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err == nil || calls.Load() != 10 {
+			t.Fatalf("redirect loop: error=%t requests=%d; want error after 10 requests", err != nil, calls.Load())
+		}
+	})
+}
+
+func testLinkFields(t *testing.T) {
+	t.Run("reconcile_separate_fields", func(t *testing.T) {
+		const issue = 3
+		const op = "op-separate-link"
+		hit := marker(t, "nerv", op)
+		var calls requests
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			assertRequest(t, r, http.MethodGet, issuePath(issue))
+			page := int(calls.gets.Add(1))
+			if page == 1 {
+				w.Header().Add("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="last"`, r.Host, r.URL.Path))
+				w.Header().Add("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="next"`, r.Host, r.URL.Path))
+				reply(w, 200, listing(comment(1, baseline, "bot", 42, "decoy")))
+				return
+			}
+			if page != 2 {
+				t.Errorf("unexpected reconciliation page %d", page)
+				reply(w, 500, `[]`)
+				return
+			}
+			reply(w, 200, listing(comment(27, baseline, "bot", 42, hit)))
+		})
+		h := newAction(t, s, deps(t, s), "")
+		got, err := h.Reconcile(t.Context(), op, remoteRef(issue, 7))
+		assertReceipt(t, got, err, spi.ActionStatusSucceeded, op, remoteRef(issue, 27))
+		calls.assert(t, 2, 0)
+	})
+	t.Run("listing_omits_etag", func(t *testing.T) {
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			assertRequest(t, r, http.MethodGet, listPath)
+			page := calls.Add(1)
+			w.Header().Set("ETag", `"multi-page"`)
+			if page == 1 {
+				w.Header().Add("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="last"`, r.Host, r.URL.Path))
+				w.Header().Add("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="next"`, r.Host, r.URL.Path))
+				reply(w, 200, `[{"id":1}]`)
+				return
+			}
+			reply(w, 200, `[{"id":2}]`)
+		})
+		rows, etag, unchanged, err := newClient(t, s, 0).ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err != nil || unchanged || etag != "" || len(rows) != 2 || calls.Load() != 2 {
+			t.Fatalf("separate Link fields listing: err=%v unchanged=%t ETag=%q rows=%d requests=%d; want 2 pages and no validator",
+				err, unchanged, etag, len(rows), calls.Load())
+		}
+	})
+	t.Run("comma_safe_parser", func(t *testing.T) {
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			assertRequest(t, r, http.MethodGet, listPath)
+			page := calls.Add(1)
+			if page == 1 {
+				w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?page=2&q=a,b>; rel="last"; title="x,y", <http://%s%s?page=2&q=c,d>; rel="next"`, r.Host, r.URL.Path, r.Host, r.URL.Path))
+				reply(w, 200, `[{"id":1}]`)
+				return
+			}
+			reply(w, 200, `[{"id":2}]`)
+		})
+		rows, etag, unchanged, err := newClient(t, s, 0).ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err != nil || unchanged || etag != "" || len(rows) != 2 || calls.Load() != 2 {
+			t.Fatalf("comma-safe Link parsing: err=%v unchanged=%t ETag=%q rows=%d requests=%d; want 2 pages",
+				err, unchanged, etag, len(rows), calls.Load())
+		}
+	})
+	t.Run("max_pages_truncated", func(t *testing.T) {
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			assertRequest(t, r, http.MethodGet, issuePath(7))
+			calls.Add(1)
+			w.Header().Add("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="last"`, r.Host, r.URL.Path))
+			w.Header().Add("Link", fmt.Sprintf(`<http://%s%s?page=2>; rel="next"`, r.Host, r.URL.Path))
+			reply(w, 200, `[{"id":17}]`)
+		})
+		rows, status, truncated, err := newClient(t, s, 1).ListCommentsForIssue(t.Context(), "acme", "nerv", 7)
+		if err != nil || status != 200 || !truncated || len(rows) != 1 || calls.Load() != 1 {
+			t.Fatalf("max pages listing: err=%v status=%d truncated=%t rows=%d requests=%d; want truncated first page",
+				err, status, truncated, len(rows), calls.Load())
+		}
+	})
+}
+
+func testDependencyRedaction(t *testing.T) {
+	t.Run("transport", func(t *testing.T) {
+		diagnostic := "gateway diagnostic: Authorization: Bearer " + fixtureToken
+		supplied := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New(diagnostic)
+		})}
+		client, err := gh.NewClient(gh.ClientConfig{BaseURL: "https://api.github.com", TokenRef: "github", Secrets: secrets(t), HTTPClient: supplied})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = client.ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err == nil {
+			t.Fatal("transport diagnostic did not fail the request")
+		}
+		assertNoTokenInError(t, err)
+	})
+	t.Run("resolver_sentinel", func(t *testing.T) {
+		var transportCalls atomic.Int32
+		resolver := resolverFunc(func(context.Context, string) (plugin.SecretValue, error) {
+			return plugin.SecretValue{}, fmt.Errorf("resolver diagnostic: Bearer %s: %w", fixtureToken, plugin.ErrSecretNotFound)
+		})
+		supplied := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			transportCalls.Add(1)
+			return nil, errors.New("unreachable")
+		})}
+		client, err := gh.NewClient(gh.ClientConfig{BaseURL: "https://api.github.com", TokenRef: "github", Secrets: resolver, HTTPClient: supplied})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = client.ListIssueComments(t.Context(), "acme", "nerv", baseline, "")
+		if err == nil {
+			t.Fatal("resolver diagnostic did not fail the request")
+		}
+		assertNoTokenInError(t, err)
+		if !errors.Is(err, plugin.ErrSecretNotFound) {
+			t.Fatalf("safe resolver error lost the known sentinel: %v", err)
+		}
+		if transportCalls.Load() != 0 {
+			t.Fatalf("transport calls = %d; want zero when credential resolution fails", transportCalls.Load())
+		}
+	})
 }
 
 type bodySpy struct {
@@ -586,7 +1248,6 @@ func testBodyLimit(t *testing.T) {
 				return res, err
 			})
 			rows, _, unchanged, err := newClient(t, s, 0).ListIssueComments(t.Context(), "acme", "nerv", "", "")
-			pending(t)
 			b := observed.Load()
 			if b == nil || !b.closed.Load() {
 				t.Fatal("the client did not read and close the real response body")
@@ -612,7 +1273,6 @@ func testRedaction(t *testing.T) {
 				reply(w, status, `{"message":"upstream diagnostic: Bearer `+fixtureToken+`"}`)
 			})
 			_, _, _, err := newClient(t, s, 0).ListIssueComments(t.Context(), "acme", "nerv", "", "")
-			pending(t)
 			if calls.Load() != 1 || err == nil {
 				t.Fatalf("HTTP %d: requests=%d error=%t; want one request and a status error", status, calls.Load(), err != nil)
 			}
@@ -650,7 +1310,6 @@ func testRateLimit(t *testing.T) {
 				reply(w, tc.status, `{}`)
 			})
 			_, _, _, err := newClient(t, s, 0).ListIssueComments(t.Context(), "acme", "nerv", "", "")
-			pending(t)
 			if calls.Load() != 1 || err == nil {
 				t.Fatalf("rate fixture: requests=%d error=%t; want one request and an error", calls.Load(), err != nil)
 			}
@@ -800,7 +1459,6 @@ func testActionReplay(t *testing.T, configuredOrigin string, echo *plugin.EchoGu
 	d.Echo = echo
 	h := newAction(t, s, d, configuredOrigin)
 	got, err := h.Execute(t.Context(), actionRequest(t, issue, op))
-	pending(t)
 	assertReceipt(t, got, err, spi.ActionStatusSucceeded, op, remoteRef(issue, 7))
 	replay.assert(t, 0, 1)
 	if body := replay.body(); !strings.HasSuffix(body, wantMarker) || strings.TrimSpace(strings.TrimSuffix(body, wantMarker)) != "hello" {
@@ -851,7 +1509,6 @@ func testActionStatuses(t *testing.T) {
 			})
 			h := newAction(t, s, deps(t, s), "")
 			got, err := h.Execute(t.Context(), actionRequest(t, 7, "op-status"))
-			pending(t)
 			if calls.Load() != 1 {
 				t.Fatalf("action requests = %d; want one attempted POST", calls.Load())
 			}
@@ -929,7 +1586,6 @@ func testReconcile(t *testing.T) {
 				inRef = ""
 			}
 			got, err := h.Reconcile(t.Context(), op, inRef)
-			pending(t)
 			calls.assert(t, int32(tc.pages), 0)
 			if tc.want == "" {
 				if err == nil {
@@ -958,6 +1614,96 @@ func assertIssuePage(t *testing.T, r *http.Request, page int) {
 	}
 }
 
+func testInterruptedBody(t *testing.T) {
+	t.Run("409_post_conflict", func(t *testing.T) {
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			assertRequest(t, r, http.MethodPost, issuePath(7))
+			interruptedResponse(t, w, http.StatusConflict)
+		})
+		h := newAction(t, s, deps(t, s), "")
+		got, err := h.Execute(t.Context(), actionRequest(t, 7, "op-409-truncated"))
+		assertReceipt(t, got, err, spi.ActionStatusConflict, "op-409-truncated", "")
+		if calls.Load() != 1 {
+			t.Fatalf("interrupted 409 requests = %d; want 1", calls.Load())
+		}
+	})
+	t.Run("403_get_reconcile_unknown", func(t *testing.T) {
+		const issue = 3
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			assertRequest(t, r, http.MethodGet, issuePath(issue))
+			interruptedResponse(t, w, http.StatusForbidden)
+		})
+		h := newAction(t, s, deps(t, s), "")
+		got, err := h.Reconcile(t.Context(), "op-403-truncated", remoteRef(issue, 7))
+		assertReceipt(t, got, err, spi.ActionStatusUnknown, "op-403-truncated", "")
+		if calls.Load() != 1 {
+			t.Fatalf("interrupted 403 requests = %d; want 1", calls.Load())
+		}
+	})
+	t.Run("200_get_error", func(t *testing.T) {
+		const issue = 3
+		var calls atomic.Int32
+		s := server(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			assertRequest(t, r, http.MethodGet, issuePath(issue))
+			interruptedResponse(t, w, http.StatusOK)
+		})
+		client := newClient(t, s, 0)
+		_, status, truncated, err := client.ListCommentsForIssue(t.Context(), "acme", "nerv", issue)
+		if err == nil || status != http.StatusOK || truncated {
+			t.Fatalf("interrupted 200 body: err=%t status=%d truncated=%t; want status 200 and a body error", err != nil, status, truncated)
+		}
+		h := newAction(t, s, deps(t, s), "")
+		got, reconcileErr := h.Reconcile(t.Context(), "op-200-truncated", remoteRef(issue, 7))
+		if reconcileErr == nil || got.Status != spi.ActionStatusUnknown || got.RemoteRef != "" {
+			t.Fatalf("interrupted 200 reconcile: err=%t status=%q ref=%q; want Unknown and an error", reconcileErr != nil, got.Status, got.RemoteRef)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("interrupted 200 requests = %d; want 2", calls.Load())
+		}
+	})
+}
+
+func testReconcileEmptyContinuation(t *testing.T) {
+	const issue = 3
+	const op = "op-shift"
+	hit := marker(t, "nerv", op)
+	rows := make([]string, 0, 101)
+	for id := 1; id <= 100; id++ {
+		rows = append(rows, comment(id, baseline, "bot", 42, fmt.Sprintf("comment-%d", id)))
+	}
+	rows = append(rows, comment(101, baseline, "bot", 42, hit))
+	var calls requests
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		assertRequest(t, r, http.MethodGet, issuePath(issue))
+		page := int(calls.gets.Add(1))
+		switch page {
+		case 1:
+			first := slices.Clone(rows[:100])
+			rows = rows[1:]
+			nextPage(w, r, 2)
+			reply(w, 200, listing(first...))
+		case 2:
+			if len(rows) <= 100 {
+				reply(w, 200, `[]`)
+				return
+			}
+			reply(w, 200, listing(rows[100:]...))
+		default:
+			t.Errorf("unexpected reconciliation page %d", page)
+			reply(w, 500, `[]`)
+		}
+	})
+	h := newAction(t, s, deps(t, s), "")
+	got, err := h.Reconcile(t.Context(), op, remoteRef(issue, 7))
+	assertReceipt(t, got, err, spi.ActionStatusUnknown, op, "")
+	calls.assert(t, 2, 0)
+}
+
 func testOffload(t *testing.T) {
 	var calls atomic.Int32
 	s := server(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -968,7 +1714,6 @@ func testOffload(t *testing.T) {
 	r := actionRequest(t, 3, "op-offload")
 	r.Execution = spi.ExecutionComplexOffload
 	_, err := h.Execute(t.Context(), r)
-	pending(t)
 	if !errors.Is(err, spi.ErrNibRequired) || calls.Load() != 0 {
 		t.Fatalf("offload: ErrNibRequired=%t requests=%d; want the sentinel and zero HTTP", errors.Is(err, spi.ErrNibRequired), calls.Load())
 	}
@@ -998,9 +1743,6 @@ func testSecretPreflight(t *testing.T) {
 			p := gh.NewProvider()
 			poll, pollErr := p.NewPoller(collector(s, tc.ref), d)
 			action, actionErr := p.NewActionHandler(actionType, config(s, tc.ref, ""), d)
-			if !tc.wantValid {
-				pending(t)
-			}
 			for _, check := range []struct {
 				name   string
 				usable bool
@@ -1017,6 +1759,56 @@ func testSecretPreflight(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testOptionalActionRepo(t *testing.T) {
+	const issue = 7
+	const op = "op-optional-repo"
+	var calls requests
+	var posted string
+	var mu sync.Mutex
+	s := server(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			calls.posts.Add(1)
+			assertRequest(t, r, http.MethodPost, issuePath(issue))
+			body := readPost(t, r)
+			mu.Lock()
+			posted = body
+			mu.Unlock()
+			reply(w, 201, `{"id":17}`)
+		case http.MethodGet:
+			calls.gets.Add(1)
+			assertRequest(t, r, http.MethodGet, issuePath(issue))
+			mu.Lock()
+			body := posted
+			mu.Unlock()
+			reply(w, 200, listing(comment(17, baseline, "nerv-bot", 42, body)))
+		default:
+			t.Errorf("unexpected method %q", r.Method)
+			reply(w, 405, `{}`)
+		}
+	})
+	cfgNoRepo := fmt.Appendf(nil, `{"token_ref":"github","base_url":%q}`, s.URL)
+	h, err := gh.NewProvider().NewActionHandler(actionType, cfgNoRepo, deps(t, s))
+	h = must(t, h, err)
+	got, err := h.Execute(t.Context(), actionRequest(t, issue, op))
+	assertReceipt(t, got, err, spi.ActionStatusSucceeded, op, remoteRef(issue, 17))
+	calls.assert(t, 0, 1)
+	got, err = h.Reconcile(t.Context(), op, "")
+	assertReceipt(t, got, err, spi.ActionStatusSucceeded, op, remoteRef(issue, 17))
+	calls.assert(t, 1, 1)
+	for i, key := range []string{
+		"nerv#7", "../evil/repo#7", "a/b/c#7", "acme/nerv", "acme/nerv#0", "acme/nerv#abc", "acme/nerv#8",
+	} {
+		bad := actionRequest(t, issue, fmt.Sprintf("op-invalid-%d", i))
+		bad.Causal.ResourceKey = key
+		badGot, badErr := h.Execute(t.Context(), bad)
+		if badErr == nil || badGot.Status == spi.ActionStatusSucceeded || badGot.RemoteRef != "" {
+			t.Errorf("invalid resource key %q: err=%v status=%q ref=%q; want rejection without HTTP", key, badErr, badGot.Status, badGot.RemoteRef)
+		}
+	}
+	calls.assert(t, 1, 1)
 }
 
 func fifoIssue(n int) int {
@@ -1059,14 +1851,13 @@ func testFIFO(t *testing.T) {
 			reply(w, 405, `{}`)
 		}
 	})
-	h := newAction(t, s, deps(t, s), "")
+	d := deps(t, s)
+	d.HTTPClient = inProcessClient(t, s)
+	h := newAction(t, s, d, "")
 	insert := func(n int) {
 		t.Helper()
 		op, issue := fmt.Sprintf("op-%d", n), fifoIssue(n)
 		got, err := h.Execute(t.Context(), actionRequest(t, issue, op))
-		if n == 1 {
-			pending(t)
-		}
 		assertReceipt(t, got, err, spi.ActionStatusSucceeded, op, remoteRef(issue, n))
 	}
 	for n := 1; n <= capacity; n++ {
@@ -1100,7 +1891,6 @@ func testLostTarget(t *testing.T) {
 	d := deps(t, s)
 	h := newAction(t, s, d, "")
 	_, err := h.Execute(t.Context(), actionRequest(t, issue, op))
-	pending(t)
 	if err == nil {
 		t.Fatal("POST response was ambiguous; Execute must return an error")
 	}
@@ -1195,7 +1985,6 @@ func testConcurrentTargets(t *testing.T) {
 	})
 	h := newAction(t, s, deps(t, s), "")
 	_, err := h.Execute(ctx, actionRequest(t, 1, first))
-	pending(t)
 	if err == nil {
 		t.Fatal("initial POST should have an ambiguous result")
 	}
@@ -1300,10 +2089,13 @@ func testAssembly(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan, diags := compileFixture(t, reg, fmt.Sprintf(githubHCL, ref, ref))
-	pending(t)
 	assertGitHubSchemas(t, provider, reg)
 	if diags.HasErrors() || plan == nil || len(plan.Signals) != 1 || len(plan.Reflexes) != 1 || plan.NibRequired {
 		t.Fatalf("expected one compiled local signal and reflex; diagnostics: %v", diags)
+	}
+	noRepoCfg := fmt.Appendf(nil, `{"issue_number":7,"body":"acknowledged","token_ref":%q}`, ref)
+	if _, err := provider.NewActionHandler(plan.Reflexes[0].TypeName, noRepoCfg, plugin.ProviderDeps{Secrets: secrets(t)}); err != nil {
+		t.Fatalf("compiled reflex without repo must build an action handler: %v", err)
 	}
 	for _, tc := range []struct{ name, signal, action string }{
 		{"signal_plaintext", opaque, ref}, {"reflex_plaintext", ref, opaque},
@@ -1387,7 +2179,6 @@ func testIssueClient(t *testing.T) {
 			reply(w, 201, `{"id":17}`)
 		})
 		got, status, err := newClient(t, s, 0).CreateIssueComment(t.Context(), "acme", "nerv", issue, body)
-		pending(t)
 		if err != nil || status != 201 || got.ID != 17 || calls.Load() != 1 {
 			t.Fatalf("CreateIssueComment: error=%t status=%d comment ID=%d requests=%d; want one successful POST", err != nil, status, got.ID, calls.Load())
 		}
@@ -1402,9 +2193,69 @@ func testIssueClient(t *testing.T) {
 			reply(w, 200, `[{"id":17}]`)
 		})
 		rows, status, truncated, err := newClient(t, s, 1).ListCommentsForIssue(t.Context(), "acme", "nerv", issue)
-		pending(t)
 		if err != nil || status != 200 || !truncated || len(rows) != 1 || rows[0].ID != 17 || calls.Load() != 1 {
 			t.Fatalf("ListCommentsForIssue: error=%t status=%d truncated=%t rows=%d requests=%d; want a truncated first page", err != nil, status, truncated, len(rows), calls.Load())
+		}
+	})
+}
+
+func testCreationEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		wantOK bool
+	}{
+		{name: "202_with_id", status: 202, body: `{"id":17}`, wantOK: false},
+		{name: "200_with_id", status: 200, body: `{"id":17}`, wantOK: false},
+		{name: "201_without_id", status: 201, body: `{}`, wantOK: false},
+		{name: "201_zero_id", status: 201, body: `{"id":0}`, wantOK: false},
+		{name: "201_with_id", status: 201, body: `{"id":17}`, wantOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			s := server(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assertRequest(t, r, http.MethodPost, issuePath(7))
+				reply(w, tc.status, tc.body)
+			})
+			client := newClient(t, s, 0)
+			created, status, err := client.CreateIssueComment(t.Context(), "acme", "nerv", 7, "hello")
+			if tc.wantOK {
+				if err != nil || status != 201 || created.ID != 17 {
+					t.Fatalf("CreateIssueComment success: err=%v status=%d id=%d", err, status, created.ID)
+				}
+			} else if err == nil || created.ID != 0 || status != tc.status {
+				t.Fatalf("CreateIssueComment ambiguous: err=%t status=%d id=%d; want error and no comment id", err != nil, status, created.ID)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("creation requests = %d; want 1", calls.Load())
+			}
+		})
+	}
+	t.Run("execute_rejects_ambiguous", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{name: "202", status: 202, body: `{"id":17}`},
+			{name: "201_no_id", status: 201, body: `{}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls requests
+				s := server(t, func(w http.ResponseWriter, r *http.Request) {
+					calls.posts.Add(1)
+					assertRequest(t, r, http.MethodPost, issuePath(7))
+					reply(w, tc.status, tc.body)
+				})
+				h := newAction(t, s, deps(t, s), "")
+				got, err := h.Execute(t.Context(), actionRequest(t, 7, "op-ambiguous"))
+				if err == nil || got.Status == spi.ActionStatusSucceeded || got.RemoteRef != "" {
+					t.Fatalf("ambiguous creation settled as success: err=%v status=%q ref=%q", err, got.Status, got.RemoteRef)
+				}
+				calls.assert(t, 0, 1)
+			})
 		}
 	})
 }
