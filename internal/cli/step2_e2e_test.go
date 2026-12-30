@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	reflexgen "github.com/lonegunmanb/nerv/internal/actor/gen/reflex"
+	reflexdomain "github.com/lonegunmanb/nerv/internal/actor/reflex/domain"
 	"github.com/lonegunmanb/nerv/internal/cli"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/replay"
@@ -34,7 +36,6 @@ import (
 )
 
 const (
-	step2Pending       = "nerv: Step 2 CLI is not implemented\n"
 	step2Repo          = "acme/nerv"
 	step2Poll          = "/repos/" + step2Repo + "/issues/comments"
 	step2Runs          = "/api/v1/runs"
@@ -85,6 +86,9 @@ func TestStep2CLI_E2E(t *testing.T) {
 
 	before := len(f.github.snapshot().polls)
 	cold := startStep2Daemon(t, opts, state)
+	cold.until(t, "cold daemon begins polling the durable watermark", func() bool {
+		return len(f.github.snapshot().polls) >= before+1
+	})
 	f.github.enableColdSentinel()
 	cold.until(t, "durable cursor includes the cold-poll sentinel", func() bool {
 		return len(f.github.snapshot().polls) >= before+2 && step2CursorAtLeast(t, state, 103)
@@ -116,6 +120,777 @@ func TestStep2CLI_Adversarial(t *testing.T) {
 	t.Run("single_binary", testStep2SingleBinary)
 }
 
+// TestStep2CLI_NonComparableHandlerColdReconcile locks in QC-001: candidate
+// selection and cold reconciliation must not use a plugin.ActionHandler
+// interface value as a map key, because valid SDK providers may return
+// non-comparable map-backed value handlers.
+func TestStep2CLI_NonComparableHandlerColdReconcile(t *testing.T) {
+	t.Parallel()
+	provider := newStep2NonComparableProvider("noncomp", "noncomp_action")
+	registry := plugin.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	harness, err := cli.NewPluginActionHarness(registry, plugin.ProviderDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unitID := range []string{"unit-a", "unit-b"} {
+		plan := &lang.CompiledPlan{
+			PlanRevision: "rev-shared",
+			Providers: []lang.PlanProvider{{
+				Address:    "provider.noncomp",
+				Name:       "noncomp",
+				Attributes: map[string]string{"base_url": "http://" + unitID + ".invalid"},
+			}},
+			Reflexes: []lang.PlanExternalNode{{
+				Address:     "reflex.action",
+				Kind:        lang.KindReflex,
+				TypeName:    "noncomp_action",
+				Name:        "action",
+				Provider:    "provider.noncomp",
+				Execution:   plugin.ExecutionPureNetworkIO,
+				Idempotency: plugin.IdempotencyReconcilable,
+			}},
+		}
+		if err := harness.CachePlan(unitID, plan); err != nil {
+			t.Fatalf("CachePlan(%s): %v", unitID, err)
+		}
+	}
+	// Engine.Recover binds the persisted operation to the router before
+	// invoking Reconcile, while the bridge itself has no remembered operation
+	// or remote-ref route in a fresh process.
+	const operationID = "recovered-operation-without-route"
+	if err := harness.BindOperation(operationID, "noncomp", "noncomp_action"); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := harness.Reconcile(t.Context(), operationID, "")
+	if err != nil {
+		t.Fatalf("cold Reconcile without remembered route failed: %v", err)
+	}
+	if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != operationID {
+		t.Fatalf("unexpected cold Reconcile receipt: %+v", receipt)
+	}
+	provider.mu.Lock()
+	got := 0
+	for _, calls := range provider.reconciles {
+		got += calls
+	}
+	provider.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("handler Reconcile calls = %d, want 1", got)
+	}
+}
+
+// TestStep2CLI_PerUnitHandlerIsolation locks in QC-003: two concurrently loaded
+// units with identical plan revisions and reflex addresses must retain
+// independent handlers, and both live actions and cold reconciliation must use
+// the originating unit's provider configuration.
+func TestStep2CLI_PerUnitHandlerIsolation(t *testing.T) {
+	t.Parallel()
+	sofaA := &step2FakeSofa{gets: make(map[string]int)}
+	sofaB := &step2FakeSofa{gets: make(map[string]int)}
+	sofaA.server = httptest.NewServer(http.HandlerFunc(sofaA.serveHTTP))
+	sofaB.server = httptest.NewServer(http.HandlerFunc(sofaB.serveHTTP))
+	t.Cleanup(sofaA.server.Close)
+	t.Cleanup(sofaB.server.Close)
+
+	secrets, err := plugin.NewStaticSecretResolver(map[string]string{"sf": step2SofAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := step2Transport(func(r *http.Request) (*http.Response, error) {
+		root := r.URL.Scheme + "://" + r.URL.Host
+		var target *httptest.Server
+		switch root {
+		case sofaA.server.URL:
+			target = sofaA.server
+		case sofaB.server.URL:
+			target = sofaB.server
+		default:
+			return nil, fmt.Errorf("unexpected HTTP target %q", root)
+		}
+		clone := r.Clone(r.Context())
+		clone.Header.Set("X-Nerv-Test-Transport", "injected")
+		return target.Client().Transport.RoundTrip(clone)
+	})
+	deps := plugin.ProviderDeps{
+		Secrets:    secrets,
+		HTTPClient: &http.Client{Transport: transport, Timeout: 2 * time.Second},
+		Now:        func() time.Time { return step2Epoch },
+	}
+	registry := plugin.NewRegistry()
+	if err := registry.Register(sofa.NewProvider()); err != nil {
+		t.Fatal(err)
+	}
+	newHarness := func(t *testing.T) *cli.PluginActionHarness {
+		t.Helper()
+		harness, err := cli.NewPluginActionHarness(registry, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return harness
+	}
+	planDir := t.TempDir()
+	planFileA := filepath.Join(planDir, "plan-a.sofaplan")
+	planFileB := filepath.Join(planDir, "plan-b.sofaplan")
+	writeFile(t, planFileA, []byte("plan-a"))
+	writeFile(t, planFileB, []byte("plan-b"))
+	const revision = "shared-plan-revision"
+	const reflexAddress = "reflex.dispatch"
+	planA := step2IsolationPlan(revision, reflexAddress, sofaA.server.URL)
+	planB := step2IsolationPlan(revision, reflexAddress, sofaB.server.URL)
+
+	live := newHarness(t)
+	if err := live.CachePlan("unit-a", planA); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.CachePlan("unit-b", planB); err != nil {
+		t.Fatal(err)
+	}
+	opA := "reflex:" + revision + ":" + reflexAddress + ":key-a:signal:unit-a:event-a"
+	opB := "reflex:" + revision + ":" + reflexAddress + ":key-b:signal:unit-b:event-b"
+	for _, tc := range []struct {
+		unitID   string
+		op       string
+		runID    string
+		planFile string
+	}{
+		{"unit-a", opA, "run-unit-a", filepath.ToSlash(planFileA)},
+		{"unit-b", opB, "run-unit-b", filepath.ToSlash(planFileB)},
+	} {
+		payload, err := json.Marshal(map[string]any{
+			"plan_file": tc.planFile,
+			"run_id":    tc.runID,
+			"envs":      map[string]string{"UNIT": tc.unitID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := live.Execute(t.Context(), plugin.ActionRequest{
+			Causal: plugin.CausalEnvelope{
+				ResourceKey:      tc.unitID,
+				EventID:          tc.unitID + ":event",
+				OperationID:      tc.op,
+				PlanRevision:     revision,
+				SnapshotRevision: 1,
+				AuthzEpoch:       1,
+			},
+			Provider:    "sofa",
+			ActionType:  "sofa_new_run",
+			Idempotency: plugin.IdempotencyReconcilable,
+			Execution:   plugin.ExecutionPureNetworkIO,
+			PayloadJSON: payload,
+		})
+		if err != nil {
+			t.Fatalf("Execute(%s): %v", tc.unitID, err)
+		}
+		if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != tc.op {
+			t.Fatalf("Execute(%s) receipt = %+v", tc.unitID, receipt)
+		}
+	}
+	step2RequireIsolatedRun(t, "sofa-a", sofaA, "run-unit-a", "plan-a", "unit-a")
+	step2RequireIsolatedRun(t, "sofa-b", sofaB, "run-unit-b", "plan-b", "unit-b")
+	step2RequireNoForeignGets(t, "sofa-a", sofaA, "run-unit-b")
+	step2RequireNoForeignGets(t, "sofa-b", sofaB, "run-unit-a")
+
+	// Simulate a cold restart: fresh bridge, units loaded before recovery, then
+	// Engine.Recover binds each persisted operation and Reconcile runs.
+	cold := newHarness(t)
+	if err := cold.CachePlan("unit-a", planA); err != nil {
+		t.Fatal(err)
+	}
+	if err := cold.CachePlan("unit-b", planB); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		unitID string
+		op     string
+		ref    string
+	}{
+		{"unit-a", opA, "sofa.sofa_new_run:run-unit-a"},
+		{"unit-b", opB, "sofa.sofa_new_run:run-unit-b"},
+	} {
+		if err := cold.BindOperation(tc.op, "sofa", "sofa_new_run"); err != nil {
+			t.Fatalf("BindOperation(%s): %v", tc.unitID, err)
+		}
+		receipt, err := cold.Reconcile(t.Context(), tc.op, tc.ref)
+		if err != nil {
+			t.Fatalf("cold Reconcile(%s): %v", tc.unitID, err)
+		}
+		if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != tc.op || receipt.RemoteRef != tc.ref {
+			t.Fatalf("cold Reconcile(%s) receipt = %+v", tc.unitID, receipt)
+		}
+	}
+	if got := sofaA.getCount("run-unit-a"); got != 1 {
+		t.Fatalf("sofa-a reconcile gets for run-unit-a = %d, want 1", got)
+	}
+	if got := sofaB.getCount("run-unit-b"); got != 1 {
+		t.Fatalf("sofa-b reconcile gets for run-unit-b = %d, want 1", got)
+	}
+	step2RequireNoForeignGets(t, "sofa-a", sofaA, "run-unit-b")
+	step2RequireNoForeignGets(t, "sofa-b", sofaB, "run-unit-a")
+
+	// A cold Reconcile whose operation ID carries a changed plan revision must
+	// still select the originating unit's cached handler through candidates.
+	coldMismatch := newHarness(t)
+	if err := coldMismatch.CachePlan("unit-a", planA); err != nil {
+		t.Fatal(err)
+	}
+	if err := coldMismatch.CachePlan("unit-b", planB); err != nil {
+		t.Fatal(err)
+	}
+	otherRevA := "reflex:changed-revision:" + reflexAddress + ":key-a:signal:unit-a:event-a"
+	otherRevB := "reflex:changed-revision:" + reflexAddress + ":key-b:signal:unit-b:event-b"
+	for _, tc := range []struct {
+		unitID string
+		op     string
+		ref    string
+	}{
+		{"unit-a", otherRevA, "sofa.sofa_new_run:run-unit-a"},
+		{"unit-b", otherRevB, "sofa.sofa_new_run:run-unit-b"},
+	} {
+		if err := coldMismatch.BindOperation(tc.op, "sofa", "sofa_new_run"); err != nil {
+			t.Fatalf("BindOperation(%s): %v", tc.unitID, err)
+		}
+		receipt, err := coldMismatch.Reconcile(t.Context(), tc.op, tc.ref)
+		if err != nil {
+			t.Fatalf("changed-revision Reconcile(%s): %v", tc.unitID, err)
+		}
+		if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != tc.op {
+			t.Fatalf("changed-revision Reconcile(%s) receipt = %+v", tc.unitID, receipt)
+		}
+	}
+	if got := sofaA.getCount("run-unit-a"); got != 2 {
+		t.Fatalf("sofa-a reconcile gets for run-unit-a = %d, want 2", got)
+	}
+	if got := sofaB.getCount("run-unit-b"); got != 2 {
+		t.Fatalf("sofa-b reconcile gets for run-unit-b = %d, want 2", got)
+	}
+	step2RequireNoForeignGets(t, "sofa-a", sofaA, "run-unit-b")
+	step2RequireNoForeignGets(t, "sofa-b", sofaB, "run-unit-a")
+}
+
+// TestStep2CLI_PerUnitHandlerIsolationSiblingText locks in the residual QC-003
+// case: the structural unit field of a signal trigger must win even when opaque
+// event text later names a sibling unit.
+func TestStep2CLI_PerUnitHandlerIsolationSiblingText(t *testing.T) {
+	t.Parallel()
+	sofaCI := &step2FakeSofa{gets: make(map[string]int)}
+	sofaComment := &step2FakeSofa{gets: make(map[string]int)}
+	sofaCI.server = httptest.NewServer(http.HandlerFunc(sofaCI.serveHTTP))
+	sofaComment.server = httptest.NewServer(http.HandlerFunc(sofaComment.serveHTTP))
+	t.Cleanup(sofaCI.server.Close)
+	t.Cleanup(sofaComment.server.Close)
+
+	secrets, err := plugin.NewStaticSecretResolver(map[string]string{"sf": step2SofAuth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := step2Transport(func(r *http.Request) (*http.Response, error) {
+		root := r.URL.Scheme + "://" + r.URL.Host
+		var target *httptest.Server
+		switch root {
+		case sofaCI.server.URL:
+			target = sofaCI.server
+		case sofaComment.server.URL:
+			target = sofaComment.server
+		default:
+			return nil, fmt.Errorf("unexpected HTTP target %q", root)
+		}
+		clone := r.Clone(r.Context())
+		clone.Header.Set("X-Nerv-Test-Transport", "injected")
+		return target.Client().Transport.RoundTrip(clone)
+	})
+	deps := plugin.ProviderDeps{
+		Secrets:    secrets,
+		HTTPClient: &http.Client{Transport: transport, Timeout: 2 * time.Second},
+		Now:        func() time.Time { return step2Epoch },
+	}
+	registry := plugin.NewRegistry()
+	if err := registry.Register(sofa.NewProvider()); err != nil {
+		t.Fatal(err)
+	}
+	newHarness := func(t *testing.T) *cli.PluginActionHarness {
+		t.Helper()
+		harness, err := cli.NewPluginActionHarness(registry, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return harness
+	}
+	planDir := t.TempDir()
+	planFileCI := filepath.Join(planDir, "plan-ci.sofaplan")
+	planFileComment := filepath.Join(planDir, "plan-comment.sofaplan")
+	writeFile(t, planFileCI, []byte("plan-ci"))
+	writeFile(t, planFileComment, []byte("plan-comment"))
+	const revision = "shared-plan-revision"
+	const reflexAddress = "reflex.dispatch"
+	const resourceKey = "owner/repo#7"
+	const signalTail = "owner/repo#7:signal:ci:github_issue_comment:owner/repo#7:123:1767139200000000000"
+	const eventID = "ci:github_issue_comment:owner/repo#7:123:1767139200000000000"
+	planCI := step2IsolationPlan(revision, reflexAddress, sofaCI.server.URL)
+	planComment := step2IsolationPlan(revision, reflexAddress, sofaComment.server.URL)
+	payload, err := json.Marshal(map[string]any{
+		"plan_file": filepath.ToSlash(planFileCI),
+		"run_id":    "run-ci",
+		"envs":      map[string]string{"UNIT": "ci"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackPayload, err := json.Marshal(map[string]any{
+		"plan_file": filepath.ToSlash(planFileCI),
+		"run_id":    "run-ci-fallback",
+		"envs":      map[string]string{"UNIT": "ci"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execute := func(t *testing.T, harness *cli.PluginActionHarness, operationID, planRevision string, requestPayload []byte) {
+		t.Helper()
+		receipt, err := harness.Execute(t.Context(), plugin.ActionRequest{
+			Causal: plugin.CausalEnvelope{
+				ResourceKey:      resourceKey,
+				EventID:          eventID,
+				OperationID:      operationID,
+				PlanRevision:     planRevision,
+				SnapshotRevision: 1,
+				AuthzEpoch:       1,
+			},
+			Provider:    "sofa",
+			ActionType:  "sofa_new_run",
+			Idempotency: plugin.IdempotencyReconcilable,
+			Execution:   plugin.ExecutionPureNetworkIO,
+			PayloadJSON: requestPayload,
+		})
+		if err != nil {
+			t.Fatalf("Execute(%s): %v", operationID, err)
+		}
+		if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != operationID {
+			t.Fatalf("Execute(%s) receipt = %+v", operationID, receipt)
+		}
+	}
+	cacheBoth := func(t *testing.T, harness *cli.PluginActionHarness, ciPlan, commentPlan *lang.CompiledPlan) {
+		t.Helper()
+		if err := harness.CachePlan("ci", ciPlan); err != nil {
+			t.Fatal(err)
+		}
+		if err := harness.CachePlan("github_issue_comment", commentPlan); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	op := "reflex:" + revision + ":" + reflexAddress + ":" + signalTail
+	live := newHarness(t)
+	cacheBoth(t, live, planCI, planComment)
+	execute(t, live, op, revision, payload)
+	step2RequireIsolatedRun(t, "sofa-ci", sofaCI, "run-ci", "plan-ci", "ci")
+	if got := len(sofaComment.snapshot()); got != 0 {
+		t.Fatalf("sofa-github_issue_comment received %d foreign run creates, want 0", got)
+	}
+	step2RequireNoForeignGets(t, "sofa-github_issue_comment", sofaComment, "run-ci")
+
+	cold := newHarness(t)
+	cacheBoth(t, cold, planCI, planComment)
+	if err := cold.BindOperation(op, "sofa", "sofa_new_run"); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := cold.Reconcile(t.Context(), op, "sofa.sofa_new_run:run-ci")
+	if err != nil {
+		t.Fatalf("cold Reconcile: %v", err)
+	}
+	if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != op || receipt.RemoteRef != "sofa.sofa_new_run:run-ci" {
+		t.Fatalf("cold Reconcile receipt = %+v", receipt)
+	}
+	if got := sofaCI.getCount("run-ci"); got != 1 {
+		t.Fatalf("sofa-ci reconcile gets for run-ci = %d, want 1", got)
+	}
+	step2RequireNoForeignGets(t, "sofa-github_issue_comment", sofaComment, "run-ci")
+
+	// Different revisions force the candidate fallback path while the cached
+	// units still have distinct revisions and identical reflex addresses.
+	const ciRevision = "ci-plan-revision"
+	const commentRevision = "comment-plan-revision"
+	const operationRevision = "changed-plan-revision"
+	ciPlan := step2IsolationPlan(ciRevision, reflexAddress, sofaCI.server.URL)
+	commentPlan := step2IsolationPlan(commentRevision, reflexAddress, sofaComment.server.URL)
+	otherOp := "reflex:" + operationRevision + ":" + reflexAddress + ":" + signalTail
+	fallbackExecute := newHarness(t)
+	cacheBoth(t, fallbackExecute, ciPlan, commentPlan)
+	execute(t, fallbackExecute, otherOp, operationRevision, fallbackPayload)
+	if got := len(sofaCI.snapshot()); got != 2 {
+		t.Fatalf("sofa-ci run creates = %d, want 2", got)
+	}
+	if got := len(sofaComment.snapshot()); got != 0 {
+		t.Fatalf("sofa-github_issue_comment received %d foreign run creates, want 0", got)
+	}
+
+	fallbackReconcile := newHarness(t)
+	cacheBoth(t, fallbackReconcile, ciPlan, commentPlan)
+	if err := fallbackReconcile.BindOperation(otherOp, "sofa", "sofa_new_run"); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err = fallbackReconcile.Reconcile(t.Context(), otherOp, "sofa.sofa_new_run:run-ci-fallback")
+	if err != nil {
+		t.Fatalf("changed-revision Reconcile: %v", err)
+	}
+	if receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != otherOp || receipt.RemoteRef != "sofa.sofa_new_run:run-ci-fallback" {
+		t.Fatalf("changed-revision Reconcile receipt = %+v", receipt)
+	}
+	if got := sofaCI.getCount("run-ci"); got != 1 {
+		t.Fatalf("sofa-ci reconcile gets for run-ci = %d, want 1", got)
+	}
+	if got := sofaCI.getCount("run-ci-fallback"); got != 1 {
+		t.Fatalf("sofa-ci reconcile gets for run-ci-fallback = %d, want 1", got)
+	}
+	step2RequireNoForeignGets(t, "sofa-github_issue_comment", sofaComment, "run-ci")
+	step2RequireNoForeignGets(t, "sofa-github_issue_comment", sofaComment, "run-ci-fallback")
+}
+
+// TestStep2CLI_ColdReconcileResourceTriggerMarker locks in QC-004: a stock
+// sofa_run_event resource key can contain a trigger marker (sofa:run:signal),
+// and cold recovery must still use the persisted owning unit rather than a
+// sibling unit whose ID is also a plausible parse of the opaque tail.
+func TestStep2CLI_ColdReconcileResourceTriggerMarker(t *testing.T) {
+	t.Parallel()
+	type endpoint struct {
+		server *httptest.Server
+		mu     sync.Mutex
+		posts  int
+		gets   int
+	}
+	newEndpoint := func(ownsDownstream bool, token string) *endpoint {
+		e := &endpoint{}
+		e.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-Nerv-Test-Transport") != "injected" {
+				http.Error(w, "missing runtime HTTP client or resolved fixture credential", http.StatusUnauthorized)
+				return
+			}
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == step2Runs:
+				_, _ = io.Copy(io.Discard, r.Body)
+				e.mu.Lock()
+				e.posts++
+				e.mu.Unlock()
+				step2JSON(w, http.StatusCreated, sofa.RunInfo{RunID: "downstream", Status: "SUCCEEDED", UpdatedAt: step2Epoch})
+			case r.Method == http.MethodGet && r.URL.Path == step2Runs+"/signal":
+				step2JSON(w, http.StatusOK, sofa.RunInfo{RunID: "signal", Status: "SUCCEEDED", UpdatedAt: step2Epoch})
+			case r.Method == http.MethodGet && r.URL.Path == step2Runs+"/downstream":
+				e.mu.Lock()
+				e.gets++
+				e.mu.Unlock()
+				if !ownsDownstream {
+					http.NotFound(w, r)
+					return
+				}
+				step2JSON(w, http.StatusOK, sofa.RunInfo{RunID: "downstream", Status: "SUCCEEDED", UpdatedAt: step2Epoch})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(e.server.Close)
+		return e
+	}
+	secrets, err := plugin.NewStaticSecretResolver(map[string]string{"owner": "owner-token", "sibling": "sibling-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := sofa.NewProvider()
+	registry := plugin.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	const ownerID = "release-automation"
+	const siblingID = "signal"
+	const reflexAddress = "reflex.dispatch"
+
+	for _, tc := range []struct {
+		name       string
+		ownerRev   string
+		siblingRev string
+		opRev      string
+	}{
+		{"equal_revisions", "shared", "shared", "shared"},
+		{"different_revisions", "owner-current", "sibling-current", "operation-old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := newEndpoint(true, "owner-token")
+			sibling := newEndpoint(false, "sibling-token")
+			transport := step2Transport(func(r *http.Request) (*http.Response, error) {
+				root := r.URL.Scheme + "://" + r.URL.Host
+				var target *httptest.Server
+				switch root {
+				case owner.server.URL:
+					target = owner.server
+				case sibling.server.URL:
+					target = sibling.server
+				default:
+					return nil, fmt.Errorf("unexpected HTTP target %q", root)
+				}
+				clone := r.Clone(r.Context())
+				clone.Header.Set("X-Nerv-Test-Transport", "injected")
+				return target.Client().Transport.RoundTrip(clone)
+			})
+			deps := plugin.ProviderDeps{
+				Secrets:    secrets,
+				HTTPClient: &http.Client{Transport: transport, Timeout: 2 * time.Second},
+				Now:        func() time.Time { return step2Epoch },
+			}
+			ownerPlan := step2IsolationPlan(tc.ownerRev, reflexAddress, owner.server.URL)
+			ownerPlan.Providers[0].Attributes["token_ref"] = "secret.owner.ref"
+			siblingPlan := step2IsolationPlan(tc.siblingRev, reflexAddress, sibling.server.URL)
+			siblingPlan.Providers[0].Attributes["token_ref"] = "secret.sibling.ref"
+
+			cfg, err := json.Marshal(map[string]string{
+				"base_url":  owner.server.URL,
+				"token_ref": "secret.owner.ref",
+				"run_id":    "signal",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			poll, err := provider.NewPoller(plugin.CollectorSpec{
+				ID:         "upstream",
+				SignalType: "sofa_run_event",
+				ConfigJSON: cfg,
+				Execution:  plugin.ExecutionPureNetworkIO,
+			}, deps)
+			if err != nil {
+				t.Fatal(err)
+			}
+			polled, err := poll(t.Context(), "")
+			if err != nil || len(polled.Events) != 1 {
+				t.Fatalf("stock sofa_run_event poll = %+v, err=%v", polled, err)
+			}
+			event := polled.Events[0]
+			if event.ResourceKey != "sofa:run:signal" {
+				t.Fatalf("stock sofa_run_event resource key = %q, want sofa:run:signal", event.ResourceKey)
+			}
+			taggedEventID := ownerID + ":" + event.EventID
+			triggerKey := "signal:" + taggedEventID
+			op := "reflex:" + tc.opRev + ":" + reflexAddress + ":" + event.ResourceKey + ":" + triggerKey
+			planFile := filepath.Join(t.TempDir(), "downstream.sofaplan")
+			writeFile(t, planFile, []byte("downstream-plan"))
+			payload, err := json.Marshal(map[string]any{
+				"plan_file": filepath.ToSlash(planFile),
+				"run_id":    "downstream",
+				"envs":      map[string]string{"UNIT": ownerID},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			newHarness := func(t *testing.T) *cli.PluginActionHarness {
+				t.Helper()
+				harness, err := cli.NewPluginActionHarness(registry, deps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := harness.CachePlan(ownerID, ownerPlan); err != nil {
+					t.Fatal(err)
+				}
+				if err := harness.CachePlan(siblingID, siblingPlan); err != nil {
+					t.Fatal(err)
+				}
+				return harness
+			}
+
+			live := newHarness(t)
+			receipt, err := live.Execute(t.Context(), plugin.ActionRequest{
+				Causal: plugin.CausalEnvelope{
+					ResourceKey:      event.ResourceKey,
+					EventID:          taggedEventID,
+					OperationID:      op,
+					PlanRevision:     tc.opRev,
+					SnapshotRevision: 1,
+					AuthzEpoch:       1,
+				},
+				Provider:    "sofa",
+				ActionType:  "sofa_new_run",
+				Idempotency: plugin.IdempotencyReconcilable,
+				Execution:   plugin.ExecutionPureNetworkIO,
+				PayloadJSON: payload,
+			})
+			if err != nil || receipt.Status != plugin.ActionStatusSucceeded || receipt.OperationID != op {
+				t.Fatalf("live Execute = %+v, err=%v", receipt, err)
+			}
+			owner.mu.Lock()
+			ownerPosts := owner.posts
+			owner.mu.Unlock()
+			sibling.mu.Lock()
+			siblingPosts := sibling.posts
+			sibling.mu.Unlock()
+			if ownerPosts != 1 || siblingPosts != 0 {
+				t.Fatalf("live POSTs owner=%d sibling=%d, want 1/0", ownerPosts, siblingPosts)
+			}
+
+			// Persist the reflex actor record as Engine would, then recover with a
+			// fresh bridge that has no in-memory operation route.
+			actorID := fmt.Sprintf("%d:%s|%d:%s|%s", len(ownerID), ownerID, len(reflexAddress), reflexAddress, event.ResourceKey+"|"+triggerKey)
+			st := store.NewMemStore()
+			state, err := st.StateManager("reflex", actorID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := state.Set(t.Context(), reflexgen.KeyReflexDomainState, reflexgen.PersistedReflexDomain{
+				State: reflexdomain.ReflexState{OperationID: op},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := state.Save(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			cold := newHarness(t)
+			if err := cold.HydrateOperations(t.Context(), st); err != nil {
+				t.Fatalf("HydrateOperations: %v", err)
+			}
+			if err := cold.BindOperation(op, "sofa", "sofa_new_run"); err != nil {
+				t.Fatal(err)
+			}
+			coldReceipt, err := cold.Reconcile(t.Context(), op, receipt.RemoteRef)
+			if err != nil || coldReceipt.Status != plugin.ActionStatusSucceeded || coldReceipt.OperationID != op || coldReceipt.RemoteRef != receipt.RemoteRef {
+				t.Fatalf("cold Reconcile = %+v, err=%v", coldReceipt, err)
+			}
+			owner.mu.Lock()
+			ownerGets := owner.gets
+			owner.mu.Unlock()
+			sibling.mu.Lock()
+			siblingGets := sibling.gets
+			sibling.mu.Unlock()
+			if ownerGets != 1 || siblingGets != 0 {
+				t.Fatalf("cold GETs owner=%d sibling=%d, want 1/0", ownerGets, siblingGets)
+			}
+
+			// The same operation must also stay on the owner when cold recovery
+			// has no persisted actor route and relies on structural parsing.
+			fallback := newHarness(t)
+			if err := fallback.BindOperation(op, "sofa", "sofa_new_run"); err != nil {
+				t.Fatal(err)
+			}
+			fallbackReceipt, err := fallback.Reconcile(t.Context(), op, receipt.RemoteRef)
+			if err != nil || fallbackReceipt.Status != plugin.ActionStatusSucceeded || fallbackReceipt.OperationID != op {
+				t.Fatalf("fallback Reconcile = %+v, err=%v", fallbackReceipt, err)
+			}
+			owner.mu.Lock()
+			ownerGets = owner.gets
+			owner.mu.Unlock()
+			sibling.mu.Lock()
+			siblingGets = sibling.gets
+			sibling.mu.Unlock()
+			if ownerGets != 2 || siblingGets != 0 {
+				t.Fatalf("fallback GETs owner=%d sibling=%d, want 2/0", ownerGets, siblingGets)
+			}
+		})
+	}
+}
+
+type step2NonComparableProvider struct {
+	name       string
+	actionType string
+	mu         sync.Mutex
+	reconciles map[string]int
+	executes   map[string]int
+}
+
+func newStep2NonComparableProvider(name, actionType string) *step2NonComparableProvider {
+	return &step2NonComparableProvider{
+		name:       name,
+		actionType: actionType,
+		reconciles: make(map[string]int),
+		executes:   make(map[string]int),
+	}
+}
+
+func (p *step2NonComparableProvider) Name() string { return p.name }
+
+func (p *step2NonComparableProvider) Schemas() []plugin.BlockSchema {
+	return []plugin.BlockSchema{{
+		Kind:        plugin.KindReflex,
+		Provider:    p.name,
+		TypeName:    p.actionType,
+		Execution:   plugin.ExecutionPureNetworkIO,
+		Idempotency: plugin.IdempotencyReconcilable,
+	}}
+}
+
+func (*step2NonComparableProvider) NewPoller(plugin.CollectorSpec, plugin.ProviderDeps) (plugin.PollFunc, error) {
+	return nil, errors.New("noncomparable: pollers are not supported")
+}
+
+func (p *step2NonComparableProvider) NewActionHandler(actionType string, cfgJSON []byte, _ plugin.ProviderDeps) (plugin.ActionHandler, error) {
+	if actionType != p.actionType {
+		return nil, fmt.Errorf("noncomparable: unsupported action type %q", actionType)
+	}
+	return step2NonComparableValueHandler{
+		tag:        string(cfgJSON),
+		mu:         &p.mu,
+		reconciles: p.reconciles,
+		executes:   p.executes,
+	}, nil
+}
+
+// step2NonComparableValueHandler deliberately contains map fields and uses
+// value receivers so its dynamic value is non-comparable, mirroring a valid
+// stateful third-party SDK handler.
+type step2NonComparableValueHandler struct {
+	tag        string
+	mu         *sync.Mutex
+	reconciles map[string]int
+	executes   map[string]int
+}
+
+func (h step2NonComparableValueHandler) Execute(_ context.Context, req plugin.ActionRequest) (plugin.ActionReceipt, error) {
+	h.mu.Lock()
+	h.executes[req.Causal.OperationID]++
+	h.mu.Unlock()
+	return plugin.ActionReceipt{OperationID: req.Causal.OperationID, Status: plugin.ActionStatusSucceeded, RemoteRef: h.tag}, nil
+}
+
+func (h step2NonComparableValueHandler) Reconcile(_ context.Context, operationID, _ string) (plugin.ActionReceipt, error) {
+	h.mu.Lock()
+	h.reconciles[operationID]++
+	h.mu.Unlock()
+	return plugin.ActionReceipt{OperationID: operationID, Status: plugin.ActionStatusSucceeded, RemoteRef: h.tag}, nil
+}
+
+func step2IsolationPlan(revision, reflexAddress, baseURL string) *lang.CompiledPlan {
+	return &lang.CompiledPlan{
+		PlanRevision: revision,
+		Providers: []lang.PlanProvider{{
+			Address: "provider.sofa",
+			Name:    "sofa",
+			Attributes: map[string]string{
+				"base_url":  baseURL,
+				"token_ref": "secret.sf.ref",
+			},
+		}},
+		Reflexes: []lang.PlanExternalNode{{
+			Address:     reflexAddress,
+			Kind:        lang.KindReflex,
+			TypeName:    "sofa_new_run",
+			Name:        "dispatch",
+			Provider:    "provider.sofa",
+			Execution:   plugin.ExecutionPureNetworkIO,
+			Idempotency: plugin.IdempotencyReconcilable,
+		}},
+	}
+}
+
+func step2RequireIsolatedRun(t *testing.T, name string, fake *step2FakeSofa, wantRunID, wantPlan, wantUnit string) {
+	t.Helper()
+	posts := fake.snapshot()
+	if len(posts) != 1 || posts[0].id != wantRunID || posts[0].plan != wantPlan || !maps.Equal(posts[0].envs, map[string]string{"UNIT": wantUnit}) {
+		t.Fatalf("%s received unexpected run creates: %+v", name, posts)
+	}
+}
+
+func step2RequireNoForeignGets(t *testing.T, name string, fake *step2FakeSofa, foreignRunID string) {
+	t.Helper()
+	if got := fake.getCount(foreignRunID); got != 0 {
+		t.Fatalf("%s received %d foreign reconcile GETs for %s", name, got, foreignRunID)
+	}
+}
+
 func TestStep2WriteAttemptOracles(t *testing.T) {
 	f := newStep2Fixture(t)
 	client := f.github.server.Client()
@@ -126,7 +901,7 @@ func TestStep2WriteAttemptOracles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	unauthorized, _ := http.NewRequest(http.MethodPost, f.github.server.URL+"/repos/"+step2Repo+"/issues/42/comments", strings.NewReader(`{}`))
 	_, err = client.Do(unauthorized)
 	if err != nil {
@@ -151,7 +926,7 @@ func TestStep2WriteAttemptOracles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	badReq, _ := http.NewRequest(http.MethodPost, f.sofa.server.URL+step2Runs, bytes.NewReader(body.Bytes()))
 	badReq.Header.Set("Content-Type", writer.FormDataContentType())
 	_, err = client.Do(badReq)
@@ -211,12 +986,17 @@ func testStep2LiveRetire(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	defaultStores := cli.DefaultStoreRegistry()
+	if err := registry.Register("sqlite", func(ctx context.Context, dsn string) (store.Store, error) {
+		return defaultStores.Open(ctx, "sqlite", dsn)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	opts.StoreRegistry = registry
 	d := startStep2Daemon(t, opts, state, "--db-driver=sqlite-barrier", "--dsn="+filepath.Join(state, "nerv.db"), "--config-dir="+bootstrap)
 	select {
 	case <-barrier:
 	case <-d.done:
-		step2SkipPending(t, d.result)
 		t.Fatalf("daemon exited before startup barrier: %+v", d.result)
 	case <-time.After(7 * time.Second):
 		t.Fatal("initial SyncActive/Recover barrier was not reached")
@@ -252,7 +1032,7 @@ func testStep2LiveRetire(t *testing.T) {
 		t.Fatal("static config bytes changed during retirement")
 	}
 	requireAbsent(t, step2WatchPath(state, "archived", "static"))
-	st, err := local.OpenSQLiteStore(t.Context(), filepath.Join(state, "nerv.db"))
+	st, err := cli.DefaultStoreRegistry().Open(t.Context(), "sqlite", filepath.Join(state, "nerv.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +1132,6 @@ func testStep2ExitCodes(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			r := runCLI(ctx, cli.Options{}, append(slices.Clone(tc.args), "--state-dir="+state)...)
-			step2SkipPending(t, r)
 			r.requireError(t, tc.code)
 			if !strings.Contains(r.stderr, tc.contains) {
 				t.Fatalf("stderr %q does not contain %q", r.stderr, tc.contains)
@@ -369,7 +1148,6 @@ func TestStep2CLI_ValidationDiagnosticIsRenderedOnce(t *testing.T) {
 	state := t.TempDir()
 	malformed := configDir(t, `provider "github" {`)
 	r := runCLI(t.Context(), cli.Options{}, "watch", "add", filepath.Join(malformed, "unit.nerv.hcl"), "--state-dir="+state)
-	step2SkipPending(t, r)
 	r.requireError(t, cli.ExitUsageOrValidationError)
 	if r.stdout != "" || strings.Count(r.stderr, "error:") != 1 {
 		t.Fatalf("expected one diagnostic on stderr with no duplicate from Execute: stdout=%q stderr=%q", r.stdout, r.stderr)
@@ -476,7 +1254,6 @@ func testStep2FailedUnitWrite(t *testing.T) {
 	}
 	r := runCLI(t.Context(), cli.Options{StoreRegistry: reg}, "watch", "add", source,
 		"--state-dir="+state, "--db-driver=fixture", "--dsn=fixture-dsn")
-	step2SkipPending(t, r)
 	r.requireError(t, cli.ExitRuntimeError)
 	if !strings.Contains(r.stderr, errStep2UnitWrite.Error()) || st.writes != 1 || st.closes != 1 {
 		t.Fatalf("failing driver was not used and closed once: writes=%d closes=%d stderr=%q", st.writes, st.closes, r.stderr)
@@ -512,16 +1289,6 @@ func testStep2SingleBinary(t *testing.T) {
 	}
 }
 
-// Only the explicit placeholder result is skipped. Argument, I/O, and provider
-// failures from a real implementation must reach the normal assertions.
-func step2SkipPending(t *testing.T, r result) {
-	t.Helper()
-	if r.code == cli.ExitRuntimeError && r.stdout == "" && r.stderr == step2Pending {
-		// PENDING_IMPL: replace the Step 2 command placeholders with real CLI dispatch.
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func step2WatchPath(state, stage, id string) string {
 	return filepath.Join(state, "watches", stage, id+lang.ConfigSuffix)
 }
@@ -529,14 +1296,12 @@ func step2WatchPath(state, stage, id string) string {
 func step2Add(t *testing.T, opts cli.Options, state, source, id string, more ...string) result {
 	t.Helper()
 	r := runCLI(t.Context(), opts, append([]string{"watch", "add", source, "--id=" + id, "--state-dir=" + state, "--json"}, more...)...)
-	step2SkipPending(t, r)
 	return r
 }
 
 func step2List(t *testing.T, opts cli.Options, state string, more ...string) []watch.WatchEntry {
 	t.Helper()
 	r := runCLI(t.Context(), opts, append([]string{"watch", "list", "--state-dir=" + state, "--json"}, more...)...)
-	step2SkipPending(t, r)
 	r.requireCode(t, cli.ExitOK)
 	var entries []watch.WatchEntry
 	if err := json.Unmarshal([]byte(r.stdout), &entries); err != nil || entries == nil || r.stderr != "" {
@@ -603,7 +1368,6 @@ func (d *step2Daemon) until(t *testing.T, description string, ready func() bool)
 	for {
 		select {
 		case <-d.done:
-			step2SkipPending(t, d.result)
 			t.Fatalf("daemon exited before %s: %+v", description, d.result)
 		case <-deadline.C:
 			t.Fatalf("daemon did not reach %s", description)
@@ -632,7 +1396,6 @@ func (d *step2Daemon) stop(t *testing.T) {
 	d.join(t)
 	select {
 	case <-d.done:
-		step2SkipPending(t, d.result)
 		d.result.requireCode(t, cli.ExitOK)
 		for _, secret := range []string{step2GitAuth, step2SofAuth, step2StaticSofAuth} {
 			if strings.Contains(d.result.stdout+d.result.stderr, secret) {
@@ -646,11 +1409,11 @@ func (d *step2Daemon) stop(t *testing.T) {
 
 func step2CursorAtLeast(t *testing.T, state string, id int64) bool {
 	t.Helper()
-	st, err := local.OpenSQLiteStore(t.Context(), filepath.Join(state, "nerv.db"))
+	st, err := cli.DefaultStoreRegistry().Open(t.Context(), "sqlite", filepath.Join(state, "nerv.db"))
 	if err != nil {
 		return false
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 	cursor, found, err := st.LoadCursor(t.Context(), "intake:signal.github_issue_comment.incoming")
 	if err != nil || !found {
 		return false
@@ -670,7 +1433,7 @@ func step2WaitForGitCursor(t *testing.T, d *step2Daemon, state string, id int64)
 	if _, err := os.Stat(db); err != nil {
 		t.Fatalf("watch add did not create the default SQLite file: %v", err)
 	}
-	st, err := local.OpenSQLiteStore(t.Context(), db)
+	st, err := cli.DefaultStoreRegistry().Open(t.Context(), "sqlite", db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -822,8 +1585,7 @@ func (f *step2Fixture) staticSofaSource(t *testing.T) string {
 	return step2CompiledConfig(t, fmt.Sprintf(`
 nerv {
   retire "static_done" {
-    on = signal.sofa_run_event.bootstrap
-    when = self.event.status == "SUCCEEDED"
+    on = reflex.sofa_new_run.start_slice_208.succeeded
   }
 }
 signal "sofa_run_event" "bootstrap" {
