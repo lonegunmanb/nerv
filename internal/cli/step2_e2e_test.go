@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/lonegunmanb/nerv/internal/cli"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/replay"
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/runtime/watch"
 	"github.com/lonegunmanb/nerv/internal/store"
@@ -53,6 +56,7 @@ func TestStep2CLI_E2E(t *testing.T) {
 	t.Parallel()
 	f := newStep2Fixture(t)
 	src := f.intakeSource(t)
+	step2AssertIssueInterpolation(t, src)
 	state := filepath.Join(t.TempDir(), "state & checkpoint")
 	active := step2WatchPath(state, "active", "intake")
 	requireAbsent(t, active)
@@ -81,11 +85,15 @@ func TestStep2CLI_E2E(t *testing.T) {
 
 	before := len(f.github.snapshot().polls)
 	cold := startStep2Daemon(t, opts, state)
-	cold.until(t, "two GitHub polls from the cold daemon", func() bool {
-		return len(f.github.snapshot().polls) >= before+2
+	f.github.enableColdSentinel()
+	cold.until(t, "durable cursor includes the cold-poll sentinel", func() bool {
+		return len(f.github.snapshot().polls) >= before+2 && step2CursorAtLeast(t, state, 103)
 	})
 	cold.stop(t)
 	polls := f.github.snapshot().polls[before:]
+	if len(polls) < 2 || f.github.snapshot().postAttempts != 1 || f.sofa.postAttemptCount() != 1 {
+		t.Fatalf("cold replay changed write attempt totals: github=%d sofa=%d polls=%d", f.github.snapshot().postAttempts, f.sofa.postAttemptCount(), len(polls))
+	}
 	resumeSince := step2Epoch.Add(99 * time.Second).Format(time.RFC3339) // GitHub queries with a one-second overlap.
 	for _, poll := range polls[:2] {
 		if poll.since != resumeSince || !slices.Contains(poll.ids, int64(1)) || !slices.Contains(poll.ids, int64(100)) {
@@ -106,6 +114,53 @@ func TestStep2CLI_Adversarial(t *testing.T) {
 	t.Run("storage_and_validation", testStep2StorageAndValidation)
 	t.Run("live_retire", testStep2LiveRetire)
 	t.Run("single_binary", testStep2SingleBinary)
+}
+
+func TestStep2WriteAttemptOracles(t *testing.T) {
+	f := newStep2Fixture(t)
+	client := f.github.server.Client()
+	req, _ := http.NewRequest(http.MethodPost, f.github.server.URL+"/repos/"+step2Repo+"/issues/42/comments", strings.NewReader(`{"body":"accepted"}`))
+	req.Header.Set("Authorization", "Bearer "+step2GitAuth)
+	req.Header.Set("X-Nerv-Test-Transport", "injected")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	unauthorized, _ := http.NewRequest(http.MethodPost, f.github.server.URL+"/repos/"+step2Repo+"/issues/42/comments", strings.NewReader(`{}`))
+	_, err = client.Do(unauthorized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.github.snapshot(); got.postAttempts != 2 || len(got.replies) != 1 {
+		t.Fatalf("GitHub attempts=%d accepted=%d", got.postAttempts, len(got.replies))
+	}
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	_ = writer.WriteField("run_id", "valid-run")
+	_ = writer.WriteField("envs", `{}`)
+	part, _ := writer.CreateFormFile("plan", "plan.sofaplan")
+	_, _ = part.Write([]byte("plan"))
+	_ = writer.Close()
+	sofaReq, _ := http.NewRequest(http.MethodPost, f.sofa.server.URL+step2Runs, &body)
+	sofaReq.Header.Set("Content-Type", writer.FormDataContentType())
+	sofaReq.Header.Set("Authorization", "Bearer "+step2SofAuth)
+	sofaReq.Header.Set("X-Nerv-Test-Transport", "injected")
+	resp, err = client.Do(sofaReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	badReq, _ := http.NewRequest(http.MethodPost, f.sofa.server.URL+step2Runs, bytes.NewReader(body.Bytes()))
+	badReq.Header.Set("Content-Type", writer.FormDataContentType())
+	_, err = client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if attempts, accepted := f.sofa.postAttemptCount(), len(f.sofa.snapshot()); attempts != 2 || accepted != 1 {
+		t.Fatalf("sofa attempts=%d accepted=%d", attempts, accepted)
+	}
 }
 
 func testStep2TwoFactorEcho(t *testing.T) {
@@ -131,8 +186,8 @@ func testStep2TwoFactorEcho(t *testing.T) {
 	slices.Sort(issues)
 	slices.Sort(replies)
 	want := []string{"42", "43", "44"}
-	if !slices.Equal(issues, want) || !slices.Equal(replies, want) {
-		t.Fatalf("only the genuine bot echo should be filtered: sofa issues=%v GitHub replies=%v want=%v", issues, replies, want)
+	if !slices.Equal(issues, want) || !slices.Equal(replies, want) || f.sofa.postAttemptCount() != 3 || f.github.snapshot().postAttempts != 3 {
+		t.Fatalf("only the genuine bot echo should be filtered: sofa issues=%v GitHub replies=%v attempts=%d/%d want=%v", issues, replies, f.sofa.postAttemptCount(), f.github.snapshot().postAttempts, want)
 	}
 }
 
@@ -142,10 +197,30 @@ func testStep2LiveRetire(t *testing.T) {
 	state := t.TempDir()
 	opts := f.options(t)
 	bootstrap := f.staticSofaSource(t)
+	staticBytes := readFile(t, filepath.Join(bootstrap, "unit.nerv.hcl"))
 	src := f.chainSource(t)
 	original := readFile(t, src)
-	d := startStep2Daemon(t, opts, state, "--config-dir="+bootstrap)
-	d.until(t, "static collector readiness", func() bool { return f.sofa.getCount("ready") > 0 })
+	barrier := make(chan struct{})
+	registry := store.NewRegistry()
+	if err := registry.Register("sqlite-barrier", func(ctx context.Context, dsn string) (store.Store, error) {
+		st, err := local.OpenSQLiteStore(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		return &step2RecoveryBarrierStore{Store: st, ready: barrier}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.StoreRegistry = registry
+	d := startStep2Daemon(t, opts, state, "--db-driver=sqlite-barrier", "--dsn="+filepath.Join(state, "nerv.db"), "--config-dir="+bootstrap)
+	select {
+	case <-barrier:
+	case <-d.done:
+		step2SkipPending(t, d.result)
+		t.Fatalf("daemon exited before startup barrier: %+v", d.result)
+	case <-time.After(7 * time.Second):
+		t.Fatal("initial SyncActive/Recover barrier was not reached")
+	}
 	active := step2WatchPath(state, "active", "chain")
 	archived := step2WatchPath(state, "archived", "chain")
 	requireAbsent(t, active)
@@ -157,12 +232,35 @@ func testStep2LiveRetire(t *testing.T) {
 	if calls := f.sofa.snapshot(); len(calls) != 0 {
 		t.Fatalf("RUNNING upstream dispatched %d successor(s)", len(calls))
 	}
+	f.sofa.holdSuccessorReceipt()
 	f.sofa.succeedUpstream()
+	select {
+	case <-f.sofa.successorArrived:
+	case <-time.After(7 * time.Second):
+		t.Fatal("successor POST did not reach receipt barrier")
+	}
+	if got := step2FindWatch(t, step2List(t, opts, state), "chain"); got.Status != store.UnitStatusActive {
+		t.Fatalf("watch archived before successor receipt: %+v", got)
+	}
+	f.sofa.releaseSuccessorReceipt()
 	d.until(t, "retire commits the archive and the sibling action completes", func() bool {
 		entry := step2FindWatch(t, step2List(t, opts, state), "chain")
 		return entry.Status == store.UnitStatusArchived && filepath.Clean(entry.SourcePath) == archived && len(f.sofa.snapshot()) >= 2
 	})
 	d.stop(t)
+	if string(readFile(t, filepath.Join(bootstrap, "unit.nerv.hcl"))) != string(staticBytes) {
+		t.Fatal("static config bytes changed during retirement")
+	}
+	requireAbsent(t, step2WatchPath(state, "archived", "static"))
+	st, err := local.OpenSQLiteStore(t.Context(), filepath.Join(state, "nerv.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticRecord, found, err := st.GetUnit(t.Context(), "static")
+	_ = st.Close()
+	if err != nil || !found || filepath.Clean(staticRecord.SourcePath) != filepath.Clean(bootstrap) {
+		t.Fatalf("static retire mutated managed source boundary: record=%+v found=%v err=%v", staticRecord, found, err)
+	}
 	step2AssertArchived(t, f, state, active, archived, original, entry.PlanRevision)
 
 	// A second daemon must still run its static collector while leaving the
@@ -235,6 +333,11 @@ func testStep2ExitCodes(t *testing.T) {
 		{"watch_list_unknown", []string{"watch", "list", "--db-driver=postgres"}, 1, store.ErrDriverNotFound.Error()},
 		{"server_unknown", []string{"server", "--dev", "--db-driver=postgres"}, 1, store.ErrDriverNotFound.Error()},
 		{"server_without_dev", []string{"server"}, 2, "--dev"},
+		{"watch_add_zero_args", []string{"watch", "add"}, 2, "accepts 1 arg"},
+		{"watch_add_two_args", []string{"watch", "add", file, file}, 2, "accepts 1 arg"},
+		{"watch_list_extra_arg", []string{"watch", "list", "extra"}, 2, "accepts no arguments"},
+		{"server_extra_arg", []string{"server", "--dev", "extra"}, 2, "accepts no arguments"},
+		{"watch_add_unknown_flag", []string{"watch", "add", file, "--wat"}, 2, "unknown flag"},
 		{"bad_origin", []string{"server", "--dev", "--origin-id=bad--id"}, 2, "bad--id"},
 		{"zero_watch_interval", []string{"server", "--dev", "--watch-sync-interval=0"}, 2, "watch-sync-interval"},
 		{"zero_reminder_interval", []string{"server", "--dev", "--reminder-interval=0"}, 2, "reminder-interval"},
@@ -260,6 +363,18 @@ func testStep2ExitCodes(t *testing.T) {
 			requireAbsent(t, filepath.Join(state, "escaped.nerv.hcl"))
 		})
 	}
+}
+
+func TestStep2CLI_ValidationDiagnosticIsRenderedOnce(t *testing.T) {
+	state := t.TempDir()
+	malformed := configDir(t, `provider "github" {`)
+	r := runCLI(t.Context(), cli.Options{}, "watch", "add", filepath.Join(malformed, "unit.nerv.hcl"), "--state-dir="+state)
+	step2SkipPending(t, r)
+	r.requireError(t, cli.ExitUsageOrValidationError)
+	if r.stdout != "" || strings.Count(r.stderr, "error:") != 1 {
+		t.Fatalf("expected one diagnostic on stderr with no duplicate from Execute: stdout=%q stderr=%q", r.stdout, r.stderr)
+	}
+	requireAbsent(t, step2WatchPath(state, "active", "unit"))
 }
 
 func testStep2MemoryDaemon(t *testing.T) {
@@ -312,6 +427,18 @@ func testStep2DSNAndDuplicate(t *testing.T) {
 		t.Fatalf("explicit SQLite DSN was not used: %v", err)
 	}
 	requireAbsent(t, filepath.Join(state, "nerv.db"))
+}
+
+type step2RecoveryBarrierStore struct {
+	store.Store
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (s *step2RecoveryBarrierStore) ListActors(ctx context.Context, actorType string) ([]string, error) {
+	actors, err := s.Store.ListActors(ctx, actorType)
+	s.once.Do(func() { close(s.ready) })
+	return actors, err
 }
 
 type step2FailingStore struct {
@@ -517,6 +644,26 @@ func (d *step2Daemon) stop(t *testing.T) {
 	}
 }
 
+func step2CursorAtLeast(t *testing.T, state string, id int64) bool {
+	t.Helper()
+	st, err := local.OpenSQLiteStore(t.Context(), filepath.Join(state, "nerv.db"))
+	if err != nil {
+		return false
+	}
+	defer st.Close()
+	cursor, found, err := st.LoadCursor(t.Context(), "intake:signal.github_issue_comment.incoming")
+	if err != nil || !found {
+		return false
+	}
+	var watermark struct {
+		LastID int64 `json:"last_id"`
+	}
+	if json.Unmarshal([]byte(cursor), &watermark) != nil {
+		return false
+	}
+	return watermark.LastID >= id
+}
+
 func step2WaitForGitCursor(t *testing.T, d *step2Daemon, state string, id int64) {
 	t.Helper()
 	db := filepath.Join(state, "nerv.db")
@@ -631,7 +778,7 @@ reflex "sofa_new_run" "dispatch" {
   on = signal.github_issue_comment.incoming
   when = self.event.author_association == "MEMBER" && can(regex("@themachine fix", self.event.body))
   plan_file = %[3]q
-  envs = { ISSUE_NUMBER = tostring(self.event.issue_number), REPO = "acme/nerv" }
+  envs = { ISSUE_NUMBER = "${self.event.issue_number}${""}", REPO = "acme/nerv" }
 }
 reflex "github_comment_issue" "reply" {
   on = signal.github_issue_comment.incoming
@@ -646,11 +793,39 @@ reflex "github_comment_issue" "reply" {
 	return filepath.Join(dir, "unit.nerv.hcl")
 }
 
+func step2AssertIssueInterpolation(t *testing.T, source string) {
+	t.Helper()
+	schemas := lang.NewSchemaRegistry()
+	if err := step2Providers(t, sofa.NewProvider()).RegisterSchemas(schemas); err != nil {
+		t.Fatal(err)
+	}
+	plan, diags, err := lang.CompileDir(t.Context(), filepath.Dir(source), schemas, lang.ValidateOptions{})
+	if err != nil || diags.HasErrors() || plan == nil {
+		t.Fatalf("compile interpolation fixture: %v\n%s", err, lang.FormatDiagnostics(diags))
+	}
+	evaluator, err := replay.NewExprEvaluator(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, issue := range []int{42, 43, 44} {
+		attrs, evalErr := evaluator.EvalReflexAttrs("reflex.sofa_new_run.dispatch", replay.EvalContext{SelfEvent: map[string]any{"issue_number": issue}})
+		if evalErr != nil || attrs["envs"].(map[string]any)["ISSUE_NUMBER"] != strconv.Itoa(issue) {
+			t.Fatalf("evaluated ISSUE_NUMBER for issue %d: attrs=%#v err=%v", issue, attrs, evalErr)
+		}
+	}
+}
+
 func (f *step2Fixture) staticSofaSource(t *testing.T) string {
 	t.Helper()
 	plan := filepath.Join(t.TempDir(), "static.sofaplan")
 	writeFile(t, plan, []byte("static-plan"))
 	return step2CompiledConfig(t, fmt.Sprintf(`
+nerv {
+  retire "static_done" {
+    on = signal.sofa_run_event.bootstrap
+    when = self.event.status == "SUCCEEDED"
+  }
+}
 signal "sofa_run_event" "bootstrap" {
   run_id = "ready"
   base_url = %[1]q
@@ -735,9 +910,10 @@ func step2AssertIntake(t *testing.T, f *step2Fixture, p *step2ObservedSofa) {
 	p.mu.Lock()
 	op := p.op
 	p.mu.Unlock()
-	runs, replies := f.sofa.snapshot(), f.github.snapshot().replies
-	if len(runs) != 1 || len(replies) != 1 {
-		t.Fatalf("want exactly one sofa POST and one GitHub reply, got %d and %d", len(runs), len(replies))
+	runs, gitLog := f.sofa.snapshot(), f.github.snapshot()
+	replies := gitLog.replies
+	if len(runs) != 1 || len(replies) != 1 || f.sofa.postAttemptCount() != 1 || gitLog.postAttempts != 1 {
+		t.Fatalf("want exactly one sofa and GitHub POST attempt, got accepted=%d/%d attempts=%d/%d", len(runs), len(replies), f.sofa.postAttemptCount(), gitLog.postAttempts)
 	}
 	if op == "" || runs[0].id != sofa.DeriveRunID(op) || runs[0].plan != "intake-plan" ||
 		!maps.Equal(runs[0].envs, map[string]string{"ISSUE_NUMBER": "42", "REPO": step2Repo}) {
@@ -759,22 +935,31 @@ type step2GitReply struct {
 }
 
 type step2GitLog struct {
-	polls   []step2GitPoll
-	replies []step2GitReply
+	polls        []step2GitPoll
+	replies      []step2GitReply
+	postAttempts int
 }
 
 type step2FakeGitHub struct {
-	server   *httptest.Server
-	mu       sync.Mutex
-	feed     []github.IssueComment
-	controls bool
-	log      step2GitLog
+	server       *httptest.Server
+	mu           sync.Mutex
+	feed         []github.IssueComment
+	controls     bool
+	coldSentinel bool
+	log          step2GitLog
 }
 
 func (g *step2FakeGitHub) seed(comments ...github.IssueComment) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.feed = append(g.feed, comments...)
+}
+
+func (g *step2FakeGitHub) enableColdSentinel() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.coldSentinel = true
+	g.feed = append(g.feed, g.comment(103, 99, "maintainer", "ordinary status update"))
 }
 
 func (g *step2FakeGitHub) enableControls() {
@@ -797,10 +982,15 @@ func (g *step2FakeGitHub) comment(id int64, issue int, author, body string) gith
 func (g *step2FakeGitHub) snapshot() step2GitLog {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return step2GitLog{polls: slices.Clone(g.log.polls), replies: slices.Clone(g.log.replies)}
+	return step2GitLog{polls: slices.Clone(g.log.polls), replies: slices.Clone(g.log.replies), postAttempts: g.log.postAttempts}
 }
 
 func (g *step2FakeGitHub) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		g.mu.Lock()
+		g.log.postAttempts++
+		g.mu.Unlock()
+	}
 	if !step2CheckAuth(w, r, step2GitAuth) {
 		return
 	}
@@ -855,11 +1045,15 @@ type step2SofaPost struct {
 }
 
 type step2FakeSofa struct {
-	server    *httptest.Server
-	mu        sync.Mutex
-	posts     []step2SofaPost
-	gets      map[string]int
-	succeeded bool
+	server           *httptest.Server
+	mu               sync.Mutex
+	posts            []step2SofaPost
+	postAttempts     int
+	gets             map[string]int
+	succeeded        bool
+	holdReceipt      bool
+	successorArrived chan struct{}
+	releaseReceipt   chan struct{}
 }
 
 func (s *step2FakeSofa) snapshot() []step2SofaPost {
@@ -868,10 +1062,30 @@ func (s *step2FakeSofa) snapshot() []step2SofaPost {
 	return slices.Clone(s.posts)
 }
 
+func (s *step2FakeSofa) postAttemptCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.postAttempts
+}
+
 func (s *step2FakeSofa) getCount(run string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.gets[run]
+}
+
+func (s *step2FakeSofa) holdSuccessorReceipt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.holdReceipt = true
+	s.successorArrived = make(chan struct{})
+	s.releaseReceipt = make(chan struct{})
+}
+func (s *step2FakeSofa) releaseSuccessorReceipt() {
+	s.mu.Lock()
+	ch := s.releaseReceipt
+	s.mu.Unlock()
+	close(ch)
 }
 
 func (s *step2FakeSofa) succeedUpstream() {
@@ -881,6 +1095,11 @@ func (s *step2FakeSofa) succeedUpstream() {
 }
 
 func (s *step2FakeSofa) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		s.mu.Lock()
+		s.postAttempts++
+		s.mu.Unlock()
+	}
 	if r.Method == http.MethodPost && r.URL.Path == step2Runs {
 		s.create(w, r)
 		return
@@ -941,7 +1160,13 @@ func (s *step2FakeSofa) create(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	duplicate := slices.ContainsFunc(s.posts, func(post step2SofaPost) bool { return post.id == id })
 	s.posts = append(s.posts, step2SofaPost{id: id, plan: string(bytes), envs: envs})
+	hold := s.holdReceipt && envs["UPSTREAM_RUN_ID"] == step2Run207
+	arrived, release := s.successorArrived, s.releaseReceipt
 	s.mu.Unlock()
+	if hold {
+		close(arrived)
+		<-release
+	}
 	if duplicate {
 		w.WriteHeader(http.StatusConflict)
 		return
