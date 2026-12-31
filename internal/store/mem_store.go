@@ -24,23 +24,36 @@ type reminderKey struct {
 	name      string
 }
 
+type directoryGrantKey struct {
+	dirPath       string
+	principalType PrincipalType
+	principalID   string
+}
+
 // MemStore is the in-memory backend.
 type MemStore struct {
-	mu        sync.Mutex
-	committed map[actorKey]map[string][]byte
-	cursors   map[string]string
-	units     map[string]UnitRecord
-	reminders map[reminderKey]ReminderRecord
+	mu          sync.Mutex
+	committed   map[actorKey]map[string][]byte
+	cursors     map[string]string
+	units       map[string]UnitRecord
+	reminders   map[reminderKey]ReminderRecord
+	directories map[string]DirectoryRecord
+	grants      map[directoryGrantKey]DirectoryGrant
 }
 
 var _ Store = (*MemStore)(nil)
 
 func NewMemStore() *MemStore {
+	now := normalizeTime(time.Now())
 	return &MemStore{
 		committed: make(map[actorKey]map[string][]byte),
 		cursors:   make(map[string]string),
 		units:     make(map[string]UnitRecord),
 		reminders: make(map[reminderKey]ReminderRecord),
+		directories: map[string]DirectoryRecord{
+			"/": {Path: "/", Visibility: VisibilityInternal, CreatedAt: now, UpdatedAt: now},
+		},
+		grants: make(map[directoryGrantKey]DirectoryGrant),
 	}
 }
 
@@ -138,7 +151,7 @@ func (s *MemStore) GetUnit(ctx context.Context, unitID string) (UnitRecord, bool
 	if !found {
 		return UnitRecord{}, false, nil
 	}
-	return cloneUnitRecord(rec), true, nil
+	return cloneUnitRecord(normalizeUnitRecord(rec)), true, nil
 }
 
 func (s *MemStore) ListUnits(ctx context.Context) ([]UnitRecord, error) {
@@ -149,7 +162,7 @@ func (s *MemStore) ListUnits(ctx context.Context) ([]UnitRecord, error) {
 	defer s.mu.Unlock()
 	units := make([]UnitRecord, 0, len(s.units))
 	for _, rec := range s.units {
-		units = append(units, cloneUnitRecord(rec))
+		units = append(units, cloneUnitRecord(normalizeUnitRecord(rec)))
 	}
 	sort.Slice(units, func(i, j int) bool { return units[i].UnitID < units[j].UnitID })
 	return units, nil
@@ -432,6 +445,9 @@ func normalizeUnitRecord(rec UnitRecord) UnitRecord {
 		archived := normalizeTime(*rec.ArchivedAt)
 		rec.ArchivedAt = &archived
 	}
+	if path, err := NormalizeDirPath(rec.DirPath); err == nil {
+		rec.DirPath = path
+	}
 	return rec
 }
 
@@ -441,25 +457,148 @@ func normalizeReminderRecord(rec ReminderRecord) ReminderRecord {
 	return rec
 }
 
-// DirectoryStore stubs for the Slice 038 contract tests.
-func (*MemStore) UpsertDirectory(context.Context, DirectoryRecord) error {
-	return errDirectoryPending
+func (s *MemStore) UpsertDirectory(ctx context.Context, rec DirectoryRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	rec = normalizeDirectoryRecord(rec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.directories == nil {
+		s.directories = make(map[string]DirectoryRecord)
+	}
+	if existing, ok := s.directories[rec.Path]; ok {
+		rec.CreatedAt = existing.CreatedAt
+	}
+	s.directories[rec.Path] = cloneDirectoryRecord(rec)
+	return nil
 }
 
-func (*MemStore) GetDirectory(context.Context, string) (DirectoryRecord, bool, error) {
-	return DirectoryRecord{}, false, errDirectoryPending
+func (s *MemStore) GetDirectory(ctx context.Context, path string) (DirectoryRecord, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return DirectoryRecord{}, false, err
+	}
+	normalized, err := NormalizeDirPath(path)
+	if err != nil {
+		return DirectoryRecord{}, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, found := s.directories[normalized]
+	if !found {
+		return DirectoryRecord{}, false, nil
+	}
+	return cloneDirectoryRecord(rec), true, nil
 }
 
-func (*MemStore) ListDirectories(context.Context) ([]DirectoryRecord, error) {
-	return nil, errDirectoryPending
+func (s *MemStore) ListDirectories(ctx context.Context) ([]DirectoryRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	records := make([]DirectoryRecord, 0, len(s.directories))
+	for _, rec := range s.directories {
+		records = append(records, cloneDirectoryRecord(rec))
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].Path < records[j].Path })
+	return records, nil
 }
 
-func (*MemStore) UpsertGrant(context.Context, DirectoryGrant) error { return errDirectoryPending }
-
-func (*MemStore) DeleteGrant(context.Context, string, PrincipalType, string) error {
-	return errDirectoryPending
+func (s *MemStore) UpsertGrant(ctx context.Context, grant DirectoryGrant) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := grant.Validate(); err != nil {
+		return err
+	}
+	grant = normalizeGrantRecord(grant)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.grants == nil {
+		s.grants = make(map[directoryGrantKey]DirectoryGrant)
+	}
+	key := directoryGrantKey{dirPath: grant.DirPath, principalType: grant.PrincipalType, principalID: grant.PrincipalID}
+	if existing, ok := s.grants[key]; ok {
+		grant.CreatedAt = existing.CreatedAt
+	}
+	s.grants[key] = grant
+	return nil
 }
 
-func (*MemStore) ListGrants(context.Context, string) ([]DirectoryGrant, error) {
-	return nil, errDirectoryPending
+func (s *MemStore) DeleteGrant(ctx context.Context, dirPath string, pType PrincipalType, pID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	normalized, err := NormalizeDirPath(dirPath)
+	if err != nil {
+		return err
+	}
+	if !validPrincipalType(pType) {
+		return fmt.Errorf("%w: unknown principal type %q", ErrInvalidArgument, pType)
+	}
+	if strings.TrimSpace(pID) == "" {
+		return fmt.Errorf("%w: principal ID must not be blank", ErrInvalidArgument)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.grants, directoryGrantKey{dirPath: normalized, principalType: pType, principalID: pID})
+	return nil
+}
+
+func (s *MemStore) ListGrants(ctx context.Context, dirPath string) ([]DirectoryGrant, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	normalized, err := NormalizeDirPath(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	grants := make([]DirectoryGrant, 0)
+	for key, grant := range s.grants {
+		if key.dirPath == normalized {
+			grants = append(grants, grant)
+		}
+	}
+	sort.Slice(grants, func(i, j int) bool {
+		if grants[i].PrincipalType != grants[j].PrincipalType {
+			return grants[i].PrincipalType < grants[j].PrincipalType
+		}
+		return grants[i].PrincipalID < grants[j].PrincipalID
+	})
+	return grants, nil
+}
+
+func normalizeDirectoryRecord(rec DirectoryRecord) DirectoryRecord {
+	if path, err := NormalizeDirPath(rec.Path); err == nil {
+		rec.Path = path
+	}
+	rec.CreatedAt = normalizeTime(rec.CreatedAt)
+	rec.UpdatedAt = normalizeTime(rec.UpdatedAt)
+	if rec.ArchivedAt != nil {
+		archived := normalizeTime(*rec.ArchivedAt)
+		rec.ArchivedAt = &archived
+	}
+	return rec
+}
+
+func cloneDirectoryRecord(rec DirectoryRecord) DirectoryRecord {
+	if rec.ArchivedAt != nil {
+		archived := *rec.ArchivedAt
+		rec.ArchivedAt = &archived
+	}
+	return rec
+}
+
+func normalizeGrantRecord(grant DirectoryGrant) DirectoryGrant {
+	if path, err := NormalizeDirPath(grant.DirPath); err == nil {
+		grant.DirPath = path
+	}
+	grant.CreatedAt = normalizeTime(grant.CreatedAt)
+	return grant
 }

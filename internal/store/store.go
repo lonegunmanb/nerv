@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,12 @@ func (u UnitRecord) Validate() error {
 	}
 	if u.CreatedAt.IsZero() || u.UpdatedAt.IsZero() {
 		return fmt.Errorf("%w: unit timestamps must not be zero", ErrInvalidArgument)
+	}
+	if _, err := NormalizeDirPath(u.DirPath); err != nil {
+		return err
+	}
+	if u.Visibility != "" && !validVisibility(u.Visibility) {
+		return fmt.Errorf("%w: unknown unit visibility %q", ErrInvalidArgument, u.Visibility)
 	}
 	return nil
 }
@@ -182,14 +189,113 @@ type DirectoryStore interface {
 	ListGrants(ctx context.Context, dirPath string) ([]DirectoryGrant, error)
 }
 
-var errDirectoryPending = errors.New("store: directory support pending implementation")
+var directorySegmentPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // NormalizeDirPath returns the canonical absolute directory path.
-func NormalizeDirPath(string) (string, error) { return "", errDirectoryPending }
+func NormalizeDirPath(raw string) (string, error) {
+	path := strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/")
+	if path == "" || path == "/" {
+		return "/", nil
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "", fmt.Errorf("%w: directory path %q must be absolute", ErrInvalidArgument, raw)
+	}
+	if strings.Contains(path, "//") {
+		return "", fmt.Errorf("%w: directory path %q contains an empty segment", ErrInvalidArgument, raw)
+	}
+	path = strings.TrimSuffix(path, "/")
+	if path == "" {
+		return "/", nil
+	}
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if len(segments) == 0 || len(segments) > 8 {
+		return "", fmt.Errorf("%w: directory path %q must have 1 to 8 segments", ErrInvalidArgument, raw)
+	}
+	for _, segment := range segments {
+		if !directorySegmentPattern.MatchString(segment) || strings.Contains(segment, "..") || strings.HasSuffix(segment, ".") {
+			return "", fmt.Errorf("%w: invalid directory segment %q", ErrInvalidArgument, segment)
+		}
+		if isWindowsReservedName(segment) {
+			return "", fmt.Errorf("%w: reserved directory segment %q", ErrInvalidArgument, segment)
+		}
+	}
+	return "/" + strings.Join(segments, "/"), nil
+}
 
-func (DirectoryRecord) Validate() error { return errDirectoryPending }
+func isWindowsReservedName(segment string) bool {
+	base := strings.ToUpper(strings.SplitN(segment, ".", 2)[0])
+	switch base {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
+		return base[3] >= '1' && base[3] <= '9'
+	}
+	return false
+}
 
-func (DirectoryGrant) Validate() error { return errDirectoryPending }
+func validVisibility(v Visibility) bool {
+	switch v {
+	case VisibilityPublic, VisibilityInternal, VisibilityPrivate:
+		return true
+	default:
+		return false
+	}
+}
+
+func validPrincipalType(p PrincipalType) bool {
+	return p == PrincipalUser || p == PrincipalAgent
+}
+
+func validRole(r Role) bool {
+	switch r {
+	case RoleViewer, RoleOperator, RoleOwner:
+		return true
+	default:
+		return false
+	}
+}
+
+// Validate checks a directory record before persistence.
+func (d DirectoryRecord) Validate() error {
+	path, err := NormalizeDirPath(d.Path)
+	if err != nil {
+		return err
+	}
+	if !validVisibility(d.Visibility) {
+		return fmt.Errorf("%w: unknown directory visibility %q", ErrInvalidArgument, d.Visibility)
+	}
+	if d.CreatedAt.IsZero() || d.UpdatedAt.IsZero() {
+		return fmt.Errorf("%w: directory timestamps must not be zero", ErrInvalidArgument)
+	}
+	if d.ArchivedAt != nil && d.ArchivedAt.IsZero() {
+		return fmt.Errorf("%w: directory archived_at must not be zero", ErrInvalidArgument)
+	}
+	if path == "/" && d.ArchivedAt != nil {
+		return fmt.Errorf("%w: root directory cannot be archived", ErrInvalidArgument)
+	}
+	return nil
+}
+
+// Validate checks a directory grant before persistence.
+func (g DirectoryGrant) Validate() error {
+	if _, err := NormalizeDirPath(g.DirPath); err != nil {
+		return err
+	}
+	if !validPrincipalType(g.PrincipalType) {
+		return fmt.Errorf("%w: unknown principal type %q", ErrInvalidArgument, g.PrincipalType)
+	}
+	if strings.TrimSpace(g.PrincipalID) == "" {
+		return fmt.Errorf("%w: principal ID must not be blank", ErrInvalidArgument)
+	}
+	if !validRole(g.Role) {
+		return fmt.Errorf("%w: unknown role %q", ErrInvalidArgument, g.Role)
+	}
+	if g.CreatedAt.IsZero() {
+		return fmt.Errorf("%w: grant created_at must not be zero", ErrInvalidArgument)
+	}
+	return nil
+}
 
 type Store interface {
 	StateStore

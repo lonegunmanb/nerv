@@ -57,10 +57,6 @@ func testVisibilityNarrowing(t *testing.T) {
 			got := authz.EffectiveVisibility(tc.chain, tc.unit)
 			p := authz.Principal{Type: store.PrincipalUser, ID: "observer"}
 			access := authz.EvaluateAccess(p, tc.chain, nil, tc.unit)
-			if got == "" && access == (authz.AccessDecision{}) {
-				// PENDING_IMPL: both policy entrypoints must use the narrowest visibility.
-				t.Skip("pending implementation in next worker")
-			}
 			if got != tc.want {
 				t.Errorf("EffectiveVisibility = %q, want %q", got, tc.want)
 			}
@@ -109,10 +105,6 @@ func testVaultFenceTruthTable(t *testing.T) {
 					grants[leaf] = []store.DirectoryGrant{grant(leaf, p, role)}
 				}
 				got := authz.EvaluateAccess(p, chain, grants, "")
-				if got == (authz.AccessDecision{}) {
-					// PENDING_IMPL: fence cuts off root owner and implicit internal read, while leaf grants still count.
-					t.Skip("pending implementation in next worker")
-				}
 				wantDecision(t, got, tc.vis, role, tc.want[i])
 			})
 		}
@@ -150,10 +142,6 @@ func testInheritedRoles(t *testing.T) {
 				chain[i].VaultFence = true
 			}
 			got := authz.EvaluateAccess(tc.principal, chain, grants, "")
-			if got == (authz.AccessDecision{}) {
-				// PENDING_IMPL: only matching grants at or below the nearest fence can contribute.
-				t.Skip("pending implementation in next worker")
-			}
 			wantDecision(t, got, store.VisibilityInternal, tc.role, tc.perms)
 		})
 	}
@@ -183,10 +171,6 @@ func testRootFenceAndChildGrants(t *testing.T) {
 				grants[child] = []store.DirectoryGrant{grant(child, p, tc.childRole)}
 			}
 			got := authz.EvaluateAccess(p, chain, grants, "")
-			if got == (authz.AccessDecision{}) {
-				// PENDING_IMPL: use the highest matching role and include the root when checking fences.
-				t.Skip("pending implementation in next worker")
-			}
 			wantDecision(t, got, store.VisibilityInternal, tc.wantRole, tc.perms)
 		})
 	}
@@ -234,10 +218,6 @@ func testPrincipals(t *testing.T) {
 			if tc.p.Type == store.PrincipalAgent && got.CanGovern {
 				t.Errorf("local owner flag allowed an agent to govern: %+v", got)
 			}
-			if got == (authz.AccessDecision{}) {
-				// PENDING_IMPL: local users receive owner access, and agents retain only ordinary grant access.
-				t.Skip("pending implementation in next worker")
-			}
 			wantDecision(t, got, store.VisibilityPrivate, tc.role, tc.perms)
 		})
 	}
@@ -260,10 +240,6 @@ func testPaths(t *testing.T) {
 			got, storeErr := store.NormalizeDirPath(tc.raw)
 			wrapped, authzErr := authz.NormalizeDirPath(tc.raw)
 			ancestors, ancestorErr := authz.AncestorsOf(tc.raw)
-			if stubPathError(storeErr) {
-				// PENDING_IMPL: both normalizers return the canonical leaf and AncestorsOf walks from the root.
-				t.Skip("pending implementation in next worker")
-			}
 			leaf := tc.want[len(tc.want)-1]
 			if storeErr != nil || authzErr != nil || got != leaf || wrapped != leaf {
 				t.Errorf("NormalizeDirPath: store=(%q, %v), authz=(%q, %v), want %q", got, storeErr, wrapped, authzErr, leaf)
@@ -286,10 +262,6 @@ func testPaths(t *testing.T) {
 			_, storeErr := store.NormalizeDirPath(raw)
 			_, authzErr := authz.NormalizeDirPath(raw)
 			_, ancestorErr := authz.AncestorsOf(raw)
-			if stubPathError(storeErr) {
-				// PENDING_IMPL: validation errors from all entrypoints wrap the shared sentinel.
-				t.Skip("pending implementation in next worker")
-			}
 			for _, err := range []error{storeErr, authzErr, ancestorErr} {
 				if !errors.Is(err, store.ErrInvalidArgument) {
 					t.Errorf("path %q: got error %v, want ErrInvalidArgument", raw, err)
@@ -297,10 +269,6 @@ func testPaths(t *testing.T) {
 			}
 		})
 	}
-}
-
-func stubPathError(err error) bool {
-	return err != nil && err.Error() == "store: directory support pending implementation"
 }
 
 func testMove(t *testing.T) {
@@ -312,10 +280,6 @@ func testMove(t *testing.T) {
 			src := authz.AccessDecision{CanRead: true, CanOperate: true, CanGovern: tc.src}
 			dst := authz.AccessDecision{CanRead: true, CanOperate: true, CanGovern: tc.dst}
 			got := authz.CanMoveUnit(p, src, dst)
-			if tc.want && !got {
-				// PENDING_IMPL: the two-sided owner case must allow the move.
-				t.Skip("pending implementation in next worker")
-			}
 			if got != tc.want {
 				t.Errorf("CanMoveUnit = %t, want %t", got, tc.want)
 			}

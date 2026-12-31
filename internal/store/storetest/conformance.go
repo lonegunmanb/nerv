@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -498,13 +497,12 @@ func directoryAndGrantLifecycle(t *testing.T, openFn OpenStoreFunc) {
 			tc.run(t, s)
 		})
 	}
-	t.Run("ColdRestart", func(t *testing.T) {
-		s, reopen := openFn(t)
-		if reopen == nil {
-			t.Skip("backend does not support reopen")
-		}
-		coldRestartDirectories(t, s, reopen)
-	})
+	s, reopen := openFn(t)
+	if reopen != nil {
+		t.Run("ColdRestart", func(t *testing.T) {
+			coldRestartDirectories(t, s, reopen)
+		})
+	}
 }
 
 func directoryLifecycle(t *testing.T, s store.Store) {
@@ -538,11 +536,6 @@ func directoryLifecycle(t *testing.T, s store.Store) {
 	wantCursor(t, s, alpha.Path, "kept")
 	all, listErr := s.ListDirectories(ctx)
 	got, updatedFound, getErr := s.GetDirectory(ctx, ` \alpha\ `)
-
-	if directoryStub(rootErr) {
-		// PENDING_IMPL: seed root, canonicalize both paths, preserve CreatedAt, and sort directories.
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, "get default root", rootErr, nil)
 	equal(t, "root found", found, true)
 	wantRoot(t, root)
@@ -589,10 +582,6 @@ func directoryGrantLifecycle(t *testing.T, s store.Store) {
 	before, beforeErr := s.ListGrants(ctx, "/ops/")
 	deleteErr := s.DeleteGrant(ctx, `\ops\`, agent.PrincipalType, agent.PrincipalID)
 	repeatDeleteErr := s.DeleteGrant(ctx, dir, agent.PrincipalType, agent.PrincipalID)
-	if directoryStub(updateErr) {
-		// PENDING_IMPL: the full grant key isolates siblings, and upsert retains the original timestamp.
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, "seed grant directory", seedDir, nil)
 	wantError(t, "seed sibling directory", seedSibling, nil)
 	for _, err := range seedErrors {
@@ -613,10 +602,6 @@ func directoryValidation(t *testing.T, s store.Store) {
 		dir := directoryFixture("/valid", store.VisibilityPrivate)
 		g := grantFixture(dir.Path, store.PrincipalUser, "valid", store.RoleOwner)
 		dirErr, grantErr := dir.Validate(), g.Validate()
-		if directoryStub(dirErr) && directoryStub(grantErr) {
-			// PENDING_IMPL: valid directory and grant records pass validation.
-			t.Skip("pending implementation in next worker")
-		}
 		wantError(t, "validate good directory", dirErr, nil)
 		wantError(t, "validate good grant", grantErr, nil)
 	})
@@ -644,10 +629,6 @@ func validateDirectories(t *testing.T, s store.Store) {
 			tc.mutate(&bad)
 			validateErr := bad.Validate()
 			writeErr := s.UpsertDirectory(ctx, bad)
-			if directoryStub(validateErr) && directoryStub(writeErr) {
-				// PENDING_IMPL: reject invalid directory records through validation and persistence.
-				t.Skip("pending implementation in next worker")
-			}
 			wantError(t, "validate invalid directory", validateErr, store.ErrInvalidArgument)
 			wantError(t, "write invalid directory", writeErr, store.ErrInvalidArgument)
 			_, found, err := s.GetDirectory(ctx, base.Path)
@@ -677,11 +658,6 @@ func rootArchiveAliases(t *testing.T, s store.Store) {
 			afterValidation, validationFound, validationReadErr := s.GetDirectory(t.Context(), "/")
 			writeErr := s.UpsertDirectory(t.Context(), bad)
 			after, found, afterErr := s.GetDirectory(t.Context(), "/")
-			if directoryStub(beforeErr) && directoryStub(validateErr) && directoryStub(validationReadErr) &&
-				directoryStub(writeErr) && directoryStub(afterErr) {
-				// PENDING_IMPL: every canonical spelling of root rejects archive and leaves every field unchanged.
-				t.Skip("pending implementation in next worker")
-			}
 			wantError(t, "read root before archive", beforeErr, nil)
 			equal(t, "root before archive found", beforeFound, true)
 			wantRoot(t, root)
@@ -716,10 +692,6 @@ func validateGrants(t *testing.T, s store.Store) {
 			bad := base
 			tc.mutate(&bad)
 			validateErr, writeErr := bad.Validate(), s.UpsertGrant(ctx, bad)
-			if directoryStub(validateErr) && directoryStub(writeErr) {
-				// PENDING_IMPL: validate all grant fields before writing.
-				t.Skip("pending implementation in next worker")
-			}
 			wantError(t, "validate invalid grant", validateErr, store.ErrInvalidArgument)
 			wantError(t, "write invalid grant", writeErr, store.ErrInvalidArgument)
 			wantGrants(t, s, "/")
@@ -732,10 +704,6 @@ func validateGrants(t *testing.T, s store.Store) {
 		badPath := s.DeleteGrant(ctx, "/a//", base.PrincipalType, base.PrincipalID)
 		badType := s.DeleteGrant(ctx, base.DirPath, "", base.PrincipalID)
 		blankID := s.DeleteGrant(ctx, base.DirPath, base.PrincipalType, " \t")
-		if directoryStub(getErr) {
-			// PENDING_IMPL: reject malformed read paths and every malformed delete key.
-			t.Skip("pending implementation in next worker")
-		}
 		wantError(t, "seed grant to detect accidental deletion", seedErr, nil)
 		wantError(t, "get directory with invalid path", getErr, store.ErrInvalidArgument)
 		wantError(t, "list grants with invalid path", listErr, store.ErrInvalidArgument)
@@ -769,11 +737,6 @@ func directoryFaultAndAliasIsolation(t *testing.T, s store.Store) {
 	_, _, getErr := s.GetDirectory(canceled, dir.Path)
 	_, dirsErr := s.ListDirectories(canceled)
 	_, grantsErr := s.ListGrants(canceled, dir.Path)
-
-	if directoryStub(seedDir) && directoryStub(seedGrant) {
-		// PENDING_IMPL: canceled operations preserve the committed records; input and output aliases cannot mutate state.
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, "seed archived directory", seedDir, nil)
 	wantError(t, "seed durable grant", seedGrant, nil)
 	wantError(t, "get directory after mutating input", beforeErr, nil)
@@ -821,10 +784,6 @@ func unitDirectoryFields(t *testing.T, s store.Store) {
 	writeErr := s.UpsertUnit(ctx, u)
 	got, found, readErr := s.GetUnit(ctx, u.UnitID)
 	listed, listErr := s.ListUnits(ctx)
-	if directoryStub(seedDir) && gotLegacy.DirPath == "" {
-		// PENDING_IMPL: store unit metadata in GetUnit and ListUnits and default an omitted directory to root.
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, "write unit directory", seedDir, nil)
 	wantError(t, "write explicit unit metadata", writeErr, nil)
 	wantError(t, "read explicit unit metadata", readErr, nil)
@@ -859,10 +818,6 @@ func unitArchiveDirectoryFields(t *testing.T, s store.Store) {
 	archived.Status, archived.RetireReason, archived.UpdatedAt, archived.ArchivedAt = store.UnitStatusArchived, reason, at, &at
 	archived = normalizedUnit(archived)
 	equal(t, "archive updates status, timestamps and reason", legacyUnitFields(got), legacyUnitFields(archived))
-	if directoryStub(seedErr) {
-		// PENDING_IMPL: ArchiveUnit leaves explicit directory metadata intact in both unit readers.
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, "seed unit directory", seedErr, nil)
 	equal(t, "unit has explicit directory metadata before archive", before, normalizedUnit(u))
 	equal(t, "get archived unit with directory metadata", got, archived)
@@ -885,11 +840,8 @@ func validateUnitDirectoryFields(t *testing.T, s store.Store) {
 			bad := u
 			bad.DirPath, bad.Visibility, bad.PlanRevision = tc.path, tc.vis, "must not replace"
 			_, _, rootErr := s.GetDirectory(ctx, "/")
+			wantError(t, "read root before invalid unit write", rootErr, nil)
 			validateErr, writeErr := bad.Validate(), s.UpsertUnit(ctx, bad)
-			if directoryStub(rootErr) && validateErr == nil && writeErr == nil {
-				// PENDING_IMPL: invalid directory fields are rejected before a unit replacement becomes visible.
-				t.Skip("pending implementation in next worker")
-			}
 			wantError(t, "validate unit directory fields", validateErr, store.ErrInvalidArgument)
 			wantError(t, "write invalid unit metadata", writeErr, store.ErrInvalidArgument)
 			want := normalizedUnit(u)
@@ -915,10 +867,6 @@ func coldRestartDirectories(t *testing.T, s store.Store, reopen func(*testing.T)
 	s = reopen(t)
 	gotDir, found, getDirErr := s.GetDirectory(ctx, dir.Path)
 	gotGrants, listErr := s.ListGrants(ctx, dir.Path)
-	if directoryStub(dirErr) && directoryStub(grantErr) {
-		// PENDING_IMPL: a fresh handle reads the same root, directory, grant and unit metadata from durable storage.
-		t.Skip("pending implementation in next worker")
-	}
 	wantError(t, "read initial root", rootErr, nil)
 	equal(t, "initial root found", rootFound, true)
 	wantError(t, "update root before reopen", rootUpdateErr, nil)
@@ -995,9 +943,4 @@ func normalizedGrants(records ...store.DirectoryGrant) []store.DirectoryGrant {
 		want = append(want, g)
 	}
 	return want
-}
-
-// directoryStub identifies the test-author placeholders without hiding other errors.
-func directoryStub(err error) bool {
-	return err != nil && strings.HasSuffix(err.Error(), "directory support pending implementation")
 }

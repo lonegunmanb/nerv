@@ -239,7 +239,7 @@ func (f watchFixture) seedActive(t *testing.T, id string) store.UnitRecord {
 	writeFile(t, path, watchChain)
 	rec := store.UnitRecord{
 		UnitID: id, PlanRevision: f.compile(t, id, watchChain).PlanRevision, SourcePath: path,
-		Status: store.UnitStatusActive, AuthzEpoch: 7, CreatedAt: watchTime(), UpdatedAt: watchTime(),
+		Status: store.UnitStatusActive, AuthzEpoch: 7, CreatedAt: watchTime(), UpdatedAt: watchTime(), DirPath: "/",
 	}
 	must(t, f.units.UpsertUnit(t.Context(), rec))
 	return rec
@@ -360,7 +360,7 @@ func testLoaderOwnedRow(t *testing.T) {
 	must(t, err)
 	path := f.path("active", id)
 	want := store.UnitRecord{UnitID: id, SourcePath: path, PlanRevision: plan.PlanRevision,
-		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: loaderTime, UpdatedAt: loaderTime}
+		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: loaderTime, UpdatedAt: loaderTime, DirPath: "/"}
 	assertBytes(t, path, watchChain)
 	assertUnitRecord(t, f, want)
 	assertEntry(t, entry, want)
@@ -1307,7 +1307,7 @@ func assertActiveAdd(t *testing.T, f watchFixture, id string, got watch.WatchEnt
 	t.Helper()
 	path := f.path("active", id)
 	want := store.UnitRecord{UnitID: id, PlanRevision: revision, Status: store.UnitStatusActive, SourcePath: path,
-		CreatedAt: watchTime(), UpdatedAt: watchTime(), AuthzEpoch: 1}
+		CreatedAt: watchTime(), UpdatedAt: watchTime(), AuthzEpoch: 1, DirPath: "/"}
 	assertBytes(t, path, watchChain)
 	assertAbsent(t, f.path("archived", id))
 	if rec := getUnit(t, f, id); !reflect.DeepEqual(rec, want) {

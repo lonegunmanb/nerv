@@ -3,8 +3,14 @@ package store_test
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
+	"path/filepath"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +30,106 @@ func openMemStore(t *testing.T) (store.Store, func(*testing.T) store.Store) {
 func TestMemStoreConformance(t *testing.T) {
 	t.Parallel()
 	storetest.RunStoreConformance(t, openMemStore)
+}
+
+func TestDirectoryConformanceHasNoSkips(t *testing.T) {
+	t.Parallel()
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join("storetest", "conformance.go"), nil, 0)
+	if err != nil {
+		t.Fatalf("parse storetest/conformance.go: %v", err)
+	}
+	var target *ast.FuncDecl
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Name.Name == "directoryAndGrantLifecycle" {
+			target = fn
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("directoryAndGrantLifecycle declaration not found")
+	}
+	ast.Inspect(target.Body, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "Skip", "Skipf", "SkipNow":
+			t.Errorf("directoryAndGrantLifecycle must not call %s", sel.Sel.Name)
+		}
+		return true
+	})
+}
+
+type memDirectoryProbe struct {
+	*store.MemStore
+	used atomic.Bool
+}
+
+func (p *memDirectoryProbe) GetDirectory(ctx context.Context, path string) (store.DirectoryRecord, bool, error) {
+	p.used.Store(true)
+	return p.MemStore.GetDirectory(ctx, path)
+}
+
+func (p *memDirectoryProbe) ListDirectories(ctx context.Context) ([]store.DirectoryRecord, error) {
+	p.used.Store(true)
+	return p.MemStore.ListDirectories(ctx)
+}
+
+func (p *memDirectoryProbe) UpsertDirectory(ctx context.Context, rec store.DirectoryRecord) error {
+	p.used.Store(true)
+	return p.MemStore.UpsertDirectory(ctx, rec)
+}
+
+func (p *memDirectoryProbe) UpsertGrant(ctx context.Context, grant store.DirectoryGrant) error {
+	p.used.Store(true)
+	return p.MemStore.UpsertGrant(ctx, grant)
+}
+
+func (p *memDirectoryProbe) DeleteGrant(ctx context.Context, dirPath string, pType store.PrincipalType, pID string) error {
+	p.used.Store(true)
+	return p.MemStore.DeleteGrant(ctx, dirPath, pType, pID)
+}
+
+func (p *memDirectoryProbe) ListGrants(ctx context.Context, dirPath string) ([]store.DirectoryGrant, error) {
+	p.used.Store(true)
+	return p.MemStore.ListGrants(ctx, dirPath)
+}
+
+func TestMemStoreDirectoryConformanceWithoutReopen(t *testing.T) {
+	t.Parallel()
+	var (
+		mu     sync.Mutex
+		probes []*memDirectoryProbe
+	)
+	storetest.RunStoreConformance(t, func(t *testing.T) (store.Store, func(*testing.T) store.Store) {
+		s := store.NewMemStore()
+		t.Cleanup(func() { memError(t, "close memory store", s.Close(), nil) })
+		memEqual(t, "memory driver", s.Driver(), "memory")
+		probe := &memDirectoryProbe{MemStore: s}
+		mu.Lock()
+		probes = append(probes, probe)
+		mu.Unlock()
+		return probe, nil
+	})
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		used := 0
+		for _, probe := range probes {
+			if probe.used.Load() {
+				used++
+			}
+		}
+		if used < 6 {
+			t.Errorf("directory lifecycle stores exercised = %d, want >= 6", used)
+		}
+	})
 }
 
 func TestRegistry(t *testing.T) {
@@ -253,7 +359,7 @@ func memReminderAlias(t *testing.T, s store.Store, canceled context.Context, at 
 func memUnit(id string) store.UnitRecord {
 	at := time.Date(2040, time.February, 2, 13, 0, 0, 123456000, time.UTC)
 	return store.UnitRecord{UnitID: id, PlanRevision: "v1", SourcePath: "watch.hcl", Status: store.UnitStatusActive,
-		AuthzEpoch: 12, CreatedAt: at, UpdatedAt: at.Add(time.Minute)}
+		AuthzEpoch: 12, CreatedAt: at, UpdatedAt: at.Add(time.Minute), DirPath: "/"}
 }
 
 func memGetUnit(t *testing.T, s store.Store, id string) store.UnitRecord {

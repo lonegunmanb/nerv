@@ -6,11 +6,15 @@ import (
 	"go/parser"
 	"go/token"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,11 +250,6 @@ func sqliteRejectedPolicyWrites(t *testing.T) {
 	public.Visibility, public.UpdatedAt = store.VisibilityPublic, dir.UpdatedAt.Add(time.Minute)
 	owner.Role = store.RoleOwner
 	seedDirErr, seedGrantErr := s.UpsertDirectory(ctx, dir), s.UpsertGrant(ctx, grant)
-	if sqliteDirectoryStub(seedDirErr) && sqliteDirectoryStub(seedGrantErr) &&
-		sqliteDirectoryStub(s.UpsertDirectory(ctx, public)) && sqliteDirectoryStub(s.UpsertGrant(ctx, owner)) {
-		// PENDING_IMPL: valid policy mutations hit SQLite's abort triggers and leave committed policy unchanged.
-		t.Skip("pending implementation in next worker")
-	}
 	requireOK(t, "seed private fenced directory", seedDirErr)
 	requireOK(t, "seed viewer grant", seedGrantErr)
 	assertSQLitePolicy(t, s, dir, grant)
@@ -303,10 +302,6 @@ func requireSQLiteAbort(t *testing.T, operation string, err error, triggerMessag
 	if err == nil || !strings.Contains(err.Error(), triggerMessage) {
 		t.Fatalf("%s: expected SQLite trigger error %q, got %v", operation, triggerMessage, err)
 	}
-}
-
-func sqliteDirectoryStub(err error) bool {
-	return err != nil && err.Error() == "local: SQLite directory support pending implementation"
 }
 
 func TestStoreProductionImportBoundary(t *testing.T) {
@@ -427,6 +422,257 @@ func TestSQLiteStoreConformance_Stage4Migration(t *testing.T) {
 	}
 }
 
+func TestSQLiteStoreConformance_MigrationEscapesURIPath(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		return
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	targetPath := filepath.Join(dir, "restore?2026.db")
+	siblingPath := filepath.Join(dir, "restore")
+	targetLegacy := sqliteUnitFixture("target '雪'")
+	siblingLegacy := sqliteUnitFixture("sibling '雪'")
+	seedStage4Database(t, targetPath, targetLegacy, nil)
+	seedStage4Database(t, siblingPath, siblingLegacy, nil)
+
+	targetDSN := sqliteTestFileDSN(targetPath)
+	s, err := local.OpenSQLiteStore(ctx, targetDSN)
+	requireOK(t, "open Stage 4 database through encoded file URI", err)
+	open := true
+	t.Cleanup(func() {
+		if open {
+			requireOK(t, "close encoded URI store", s.Close())
+		}
+	})
+	wantTarget := targetLegacy
+	wantTarget.DirPath = "/"
+	assertSQLiteUnitReads(t, s, wantTarget)
+	assertEncodedTargetMigrated(t, targetDSN, wantTarget)
+	assertStage4SQLiteFixtureUnchanged(t, siblingPath, siblingLegacy)
+
+	requireOK(t, "close encoded URI store before reopen", s.Close())
+	open = false
+	reopened, err := local.OpenSQLiteStore(ctx, targetDSN)
+	requireOK(t, "reopen Stage 4 database through encoded file URI", err)
+	t.Cleanup(func() { requireOK(t, "close reopened encoded URI store", reopened.Close()) })
+	assertSQLiteUnitReads(t, reopened, wantTarget)
+	assertEncodedTargetMigrated(t, targetDSN, wantTarget)
+	assertStage4SQLiteFixtureUnchanged(t, siblingPath, siblingLegacy)
+}
+
+func assertEncodedTargetMigrated(t *testing.T, targetDSN string, want store.UnitRecord) {
+	t.Helper()
+	db := openRawSQLite(t, targetDSN+"?mode=ro")
+	defer func() { requireOK(t, "close encoded target observer", db.Close()) }()
+	assertMigratedSQLite(t, db, readUnitColumns(t, db), countPolicyTables(t, db), want)
+}
+
+func assertStage4SQLiteFixtureUnchanged(t *testing.T, path string, want store.UnitRecord) {
+	t.Helper()
+	db := openRawSQLite(t, path)
+	defer func() { requireOK(t, "close untouched Stage 4 fixture", db.Close()) }()
+	sqliteEqual(t, "sibling retains neither migrated unit column", len(readUnitColumns(t, db)), 0)
+	sqliteEqual(t, "sibling retains no policy tables", countPolicyTables(t, db), 0)
+	sqliteEqual(t, "sibling retains original Stage 4 row", readStage4SQLiteUnit(t, db, want.UnitID), want)
+}
+
+func TestSQLiteStoreConformance_RawObservationDoesNotMigrate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "raw-observation.db")
+	legacy := sqliteUnitFixture("raw '雪'")
+	seedStage4Database(t, path, legacy, nil)
+	want := legacy
+	want.DirPath = "/"
+
+	assertRawStage4Observation(t, path, legacy.UnitID)
+	assertRawStage4Observation(t, "file:"+filepath.ToSlash(path)+"?mode=ro", legacy.UnitID)
+
+	s, err := local.OpenSQLiteStore(ctx, path)
+	requireOK(t, "open store to migrate Stage 4 database", err)
+	observer := openRawSQLite(t, path)
+	root := assertMigratedSQLite(t, observer, readUnitColumns(t, observer), countPolicyTables(t, observer), want)
+	requireOK(t, "close post-migration observer", observer.Close())
+	assertSQLiteUnitReads(t, s, want)
+	gotRoot, found, err := s.GetDirectory(ctx, "/")
+	requireOK(t, "read migrated root through store", err)
+	sqliteEqual(t, "migrated root found", found, true)
+	sqliteEqual(t, "migrated root matches physical row", gotRoot, root)
+
+	requireOK(t, "close migrated store before reopen", s.Close())
+	reopened, err := local.OpenSQLiteStore(ctx, path)
+	requireOK(t, "reopen migrated store", err)
+	t.Cleanup(func() { requireOK(t, "close reopened migrated store", reopened.Close()) })
+	reopenedObserver := openRawSQLite(t, path)
+	defer func() { requireOK(t, "close reopened migration observer", reopenedObserver.Close()) }()
+	reopenedRoot := assertMigratedSQLite(t, reopenedObserver,
+		readUnitColumns(t, reopenedObserver), countPolicyTables(t, reopenedObserver), want)
+	sqliteEqual(t, "idempotent reopen preserves root", reopenedRoot, root)
+	assertSQLiteUnitReads(t, reopened, want)
+}
+
+func assertRawStage4Observation(t *testing.T, dsn, unitID string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dsn)
+	requireOK(t, "open raw Stage 4 observer", err)
+	defer func() { requireOK(t, "close raw Stage 4 observer", db.Close()) }()
+	var gotID string
+	requireOK(t, "raw observer SELECT", db.QueryRowContext(t.Context(),
+		`SELECT unit_id FROM managed_units WHERE unit_id = ?`, unitID).Scan(&gotID))
+	sqliteEqual(t, "raw observer selected unit", gotID, unitID)
+	sqliteEqual(t, "raw observer sees no migrated unit columns", len(readUnitColumns(t, db)), 0)
+	sqliteEqual(t, "raw observer sees no policy tables", countPolicyTables(t, db), 0)
+}
+
+func TestSQLiteStoreConformance_Stage4MigrationUppercase(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		ddl      string
+		update   string
+		wantCols []sqliteUnitColumn
+		wantDir  string
+		wantVis  store.Visibility
+	}{
+		{
+			name:   "UppercaseDirPath",
+			ddl:    `ALTER TABLE managed_units ADD COLUMN DIR_PATH TEXT NOT NULL DEFAULT '/'`,
+			update: `UPDATE managed_units SET DIR_PATH = '/ops' WHERE unit_id = ?`,
+			wantCols: []sqliteUnitColumn{
+				{"DIR_PATH", "TEXT", true, "'/'"},
+				{"visibility", "TEXT", true, "''"},
+			},
+			wantDir: "/ops",
+			wantVis: "",
+		},
+		{
+			name:   "UppercaseVisibility",
+			ddl:    `ALTER TABLE managed_units ADD COLUMN VISIBILITY TEXT NOT NULL DEFAULT ''`,
+			update: `UPDATE managed_units SET VISIBILITY = 'private' WHERE unit_id = ?`,
+			wantCols: []sqliteUnitColumn{
+				{"dir_path", "TEXT", true, "'/'"},
+				{"VISIBILITY", "TEXT", true, "''"},
+			},
+			wantDir: "/",
+			wantVis: store.VisibilityPrivate,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "stage4-uppercase.db")
+			legacy := sqliteUnitFixture("uppercase '雪'")
+			seedStage4Database(t, path, legacy, nil)
+			seedUppercaseUnitColumn(t, path, tc.ddl, tc.update, legacy.UnitID)
+			want := legacy
+			want.DirPath, want.Visibility = tc.wantDir, tc.wantVis
+
+			s, err := local.OpenSQLiteStore(t.Context(), path)
+			requireOK(t, "open store with uppercase partial migration", err)
+			t.Cleanup(func() { requireOK(t, "close uppercase migrated store", s.Close()) })
+			assertSQLiteUnitReads(t, s, want)
+			gotRoot, found, err := s.GetDirectory(t.Context(), "/")
+			requireOK(t, "read root after uppercase migration", err)
+			sqliteEqual(t, "root found after uppercase migration", found, true)
+			sqliteEqual(t, "root visibility after uppercase migration", gotRoot.Visibility, store.VisibilityInternal)
+
+			observer := openRawSQLite(t, path)
+			sqliteEqual(t, "uppercase partial migration columns", readUnitColumns(t, observer), tc.wantCols)
+			sqliteEqual(t, "uppercase physical row", readRawSQLiteUnit(t, observer, want.UnitID), want)
+			sqliteEqual(t, "uppercase migration policy tables", countPolicyTables(t, observer), 2)
+			requireOK(t, "close uppercase observer", observer.Close())
+
+			reopened, err := local.OpenSQLiteStore(t.Context(), path)
+			requireOK(t, "reopen uppercase partial migration", err)
+			t.Cleanup(func() { requireOK(t, "close reopened uppercase store", reopened.Close()) })
+			assertSQLiteUnitReads(t, reopened, want)
+		})
+	}
+}
+
+func seedUppercaseUnitColumn(t *testing.T, path, ddl, update, unitID string) {
+	t.Helper()
+	db := openRawSQLite(t, path)
+	defer func() { requireOK(t, "close uppercase fixture", db.Close()) }()
+	_, err := db.ExecContext(t.Context(), ddl)
+	requireOK(t, "seed uppercase unit column", err)
+	_, err = db.ExecContext(t.Context(), update, unitID)
+	requireOK(t, "seed uppercase unit value", err)
+}
+
+type conformanceDirectoryProbe struct {
+	store.Store
+	directoryOps atomic.Bool
+	reopens      atomic.Int32
+}
+
+func (p *conformanceDirectoryProbe) GetDirectory(ctx context.Context, path string) (store.DirectoryRecord, bool, error) {
+	p.directoryOps.Store(true)
+	return p.Store.GetDirectory(ctx, path)
+}
+
+func (p *conformanceDirectoryProbe) ListDirectories(ctx context.Context) ([]store.DirectoryRecord, error) {
+	p.directoryOps.Store(true)
+	return p.Store.ListDirectories(ctx)
+}
+
+func (p *conformanceDirectoryProbe) UpsertDirectory(ctx context.Context, rec store.DirectoryRecord) error {
+	p.directoryOps.Store(true)
+	return p.Store.UpsertDirectory(ctx, rec)
+}
+
+func (p *conformanceDirectoryProbe) UpsertGrant(ctx context.Context, grant store.DirectoryGrant) error {
+	p.directoryOps.Store(true)
+	return p.Store.UpsertGrant(ctx, grant)
+}
+
+func (p *conformanceDirectoryProbe) DeleteGrant(ctx context.Context, dirPath string, pType store.PrincipalType, pID string) error {
+	p.directoryOps.Store(true)
+	return p.Store.DeleteGrant(ctx, dirPath, pType, pID)
+}
+
+func (p *conformanceDirectoryProbe) ListGrants(ctx context.Context, dirPath string) ([]store.DirectoryGrant, error) {
+	p.directoryOps.Store(true)
+	return p.Store.ListGrants(ctx, dirPath)
+}
+
+func TestSQLiteStoreConformance_DirectoryColdRestartReopens(t *testing.T) {
+	t.Parallel()
+	var (
+		mu     sync.Mutex
+		probes []*conformanceDirectoryProbe
+	)
+	storetest.RunStoreConformance(t, func(t *testing.T) (store.Store, func(*testing.T) store.Store) {
+		s, reopen := openSQLiteConformance(t, filepath.Join(t.TempDir(), "cold-restart-reopens.db"))
+		probe := &conformanceDirectoryProbe{Store: s}
+		mu.Lock()
+		probes = append(probes, probe)
+		mu.Unlock()
+		return probe, func(t *testing.T) store.Store {
+			probe.reopens.Add(1)
+			probe.Store = reopen(t)
+			return probe
+		}
+	})
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		var directoryReopens, totalReopens int32
+		for _, probe := range probes {
+			n := probe.reopens.Load()
+			totalReopens += n
+			if probe.directoryOps.Load() && n > directoryReopens {
+				directoryReopens = n
+			}
+		}
+		if directoryReopens < 2 {
+			t.Errorf("directory cold restart reopens = %d, want >= 2", directoryReopens)
+		}
+		if totalReopens < 4 {
+			t.Errorf("total cold restart reopens = %d, want >= 4", totalReopens)
+		}
+	})
+}
+
 func sqliteStage4Migration(t *testing.T, legacy, want store.UnitRecord, present []sqliteUnitColumn) {
 	path := filepath.Join(t.TempDir(), "stage4.db")
 	seedStage4Database(t, path, want, present)
@@ -455,13 +701,6 @@ func checkFirstMigrationOpen(t *testing.T, path string, s store.Store, legacy, w
 	tables := countPolicyTables(t, db)
 	if reflect.DeepEqual(cols, present) && tables == 0 {
 		assertSQLiteLegacyUnit(t, s, legacy)
-		_, found, err := s.GetDirectory(t.Context(), "/")
-		if !found && sqliteDirectoryStub(err) {
-			sqliteEqual(t, "stub leaves unit schema unchanged", readUnitColumns(t, db), present)
-			sqliteEqual(t, "stub leaves policy tables absent", countPolicyTables(t, db), 0)
-			// PENDING_IMPL: opening the file eagerly adds each missing column and creates policy tables and root.
-			t.Skip("pending implementation in next worker")
-		}
 	}
 	return assertMigratedSQLite(t, db, cols, tables, want)
 }
@@ -469,7 +708,7 @@ func checkFirstMigrationOpen(t *testing.T, path string, s store.Store, legacy, w
 func seedStage4Database(t *testing.T, path string, u store.UnitRecord, present []sqliteUnitColumn) {
 	t.Helper()
 	ctx := t.Context()
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqliteTestFileDSN(path))
 	requireOK(t, "open raw legacy database", err)
 	defer func() { requireOK(t, "close legacy fixture before production open", db.Close()) }()
 	_, err = db.ExecContext(ctx, `CREATE TABLE managed_units (
@@ -484,9 +723,13 @@ func seedStage4Database(t *testing.T, path string, u store.UnitRecord, present [
 		archived_at INTEGER
 	)`)
 	requireOK(t, "create unchanged Stage 4 managed_units table", err)
+	var archivedAt sql.NullInt64
+	if u.ArchivedAt != nil {
+		archivedAt = sql.NullInt64{Int64: u.ArchivedAt.UnixMicro(), Valid: true}
+	}
 	_, err = db.ExecContext(ctx, `INSERT INTO managed_units VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		u.UnitID, u.PlanRevision, u.SourcePath, u.Status, u.RetireReason, u.AuthzEpoch,
-		u.CreatedAt.UnixMicro(), u.UpdatedAt.UnixMicro(), u.ArchivedAt.UnixMicro())
+		u.CreatedAt.UnixMicro(), u.UpdatedAt.UnixMicro(), archivedAt)
 	requireOK(t, "insert Stage 4 row using raw SQL", err)
 	for _, c := range present {
 		seedExistingUnitColumn(t, db, c.name, u)
@@ -531,11 +774,19 @@ func openRawSQLite(t *testing.T, path string) *sql.DB {
 	return db
 }
 
+func sqliteTestFileDSN(path string) string {
+	escapedPath := (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath()
+	if strings.HasPrefix(escapedPath, "//") {
+		escapedPath = "%2F" + escapedPath[1:]
+	}
+	return "file:" + escapedPath
+}
+
 func readUnitColumns(t *testing.T, db *sql.DB) []sqliteUnitColumn {
 	t.Helper()
 	rows, err := db.QueryContext(t.Context(), `
 		SELECT name, upper(type), "notnull", dflt_value FROM pragma_table_info('managed_units')
-		WHERE name IN ('dir_path', 'visibility') ORDER BY name`)
+		WHERE lower(name) IN ('dir_path', 'visibility') ORDER BY lower(name)`)
 	requireOK(t, "query physical unit column declarations", err)
 	defer func() { requireOK(t, "close unit schema rows", rows.Close()) }()
 	var cols []sqliteUnitColumn
@@ -605,6 +856,24 @@ func readRawSQLiteUnit(t *testing.T, db *sql.DB, id string) store.UnitRecord {
 			archived_at, dir_path, visibility FROM managed_units WHERE unit_id = ?`, id).
 		Scan(&u.UnitID, &u.PlanRevision, &u.SourcePath, &u.Status, &u.RetireReason, &u.AuthzEpoch,
 			&created, &updated, &archived, &u.DirPath, &u.Visibility))
+	u.CreatedAt, u.UpdatedAt = time.UnixMicro(created).UTC(), time.UnixMicro(updated).UTC()
+	if archived.Valid {
+		at := time.UnixMicro(archived.Int64).UTC()
+		u.ArchivedAt = &at
+	}
+	return u
+}
+
+func readStage4SQLiteUnit(t *testing.T, db *sql.DB, id string) store.UnitRecord {
+	t.Helper()
+	var u store.UnitRecord
+	var created, updated int64
+	var archived sql.NullInt64
+	requireOK(t, "read untouched Stage 4 unit row", db.QueryRowContext(t.Context(), `
+		SELECT unit_id, plan_revision, source_path, status, retire_reason, authz_epoch, created_at, updated_at, archived_at
+		FROM managed_units WHERE unit_id = ?`, id).
+		Scan(&u.UnitID, &u.PlanRevision, &u.SourcePath, &u.Status, &u.RetireReason, &u.AuthzEpoch,
+			&created, &updated, &archived))
 	u.CreatedAt, u.UpdatedAt = time.UnixMicro(created).UTC(), time.UnixMicro(updated).UTC()
 	if archived.Valid {
 		at := time.UnixMicro(archived.Int64).UTC()
