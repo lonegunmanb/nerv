@@ -2284,10 +2284,6 @@ func testMirroredAdd(t *testing.T, online bool) {
 	assertAbsent(t, wantPath)
 	assertNoUnit(t, f, id)
 	entry, err := m.AddWithOptions(t.Context(), watch.AddOptions{SourcePath: source, UnitID: id, DirPath: dir + "/", Visibility: want.Visibility})
-	// PENDING_IMPL: the new method only has a declaration.
-	if errors.Is(err, watch.ErrWatchUnsupported) {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	assertBytes(t, wantPath, watchChain)
 	assertAbsent(t, f.path("active", id))
@@ -2316,11 +2312,6 @@ func testMirroredConflict(t *testing.T, alreadyLoaded bool) {
 	writeFile(t, duplicate, watchChain+"\n# different source\n")
 	writeFile(t, valid, watchChain)
 	_, err := m.SyncActive(t.Context())
-	// PENDING_IMPL: the old scanner never descends into a, b, or c.
-	if err == nil && len(loader.calls()) == 0 {
-		assertNoUnit(t, f, id)
-		t.Skip("pending implementation in next worker")
-	}
 	if !errors.Is(err, watch.ErrWatchAlreadyExists) {
 		t.Fatalf("cross-directory duplicate: got %v, want %v", err, watch.ErrWatchAlreadyExists)
 	}
@@ -2370,11 +2361,6 @@ func testMirroredArchive(t *testing.T, crash bool) {
 		must(t, m.Archive(t.Context(), before.UnitID, reason))
 	}
 	assertLoads(t, loader)
-	// PENDING_IMPL: archiving still leaves the mirrored active file behind.
-	if _, err := os.Stat(before.SourcePath); err == nil {
-		assertBytes(t, before.SourcePath, watchChain)
-		t.Skip("pending implementation in next worker")
-	}
 	assertAbsent(t, filepath.Join(f.root, "active", "ops"))
 	info, err := os.Stat(filepath.Join(f.root, "active"))
 	must(t, err)
@@ -2400,10 +2386,6 @@ func testMirroredMove(t *testing.T) {
 	must(t, err)
 	assertUnitRecord(t, f, before)
 	entry, err := m.MoveUnit(t.Context(), before.UnitID, "/ops/sofa")
-	// PENDING_IMPL: the new method only has a declaration.
-	if errors.Is(err, watch.ErrWatchUnsupported) {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	want := before
 	want.DirPath, want.SourcePath, want.UpdatedAt = "/ops/sofa", f.path(filepath.Join("active", "ops", "sofa"), before.UnitID), watchTime()

@@ -1,7 +1,6 @@
 package engine_test
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +10,6 @@ import (
 
 	reflex "github.com/lonegunmanb/nerv/internal/actor/gen/reflex"
 	domain "github.com/lonegunmanb/nerv/internal/actor/reflex/domain"
-	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/runtime/engine"
 	"github.com/lonegunmanb/nerv/internal/spi"
@@ -43,10 +41,6 @@ reflex "fixture_merge" "merge" {
 			must(t, os.WriteFile(filepath.Join(root, "unit.nerv.hcl"), []byte(src), 0o600))
 			plan, diags, err := lang.CompileDir(t.Context(), root, cooldownRegistry(t), lang.ValidateOptions{})
 			must(t, err)
-			// PENDING_IMPL: the legacy compiler rejects the attribute as unknown regardless of value.
-			if tc.attribute != "" && strings.Contains(strings.ToLower(diags.Error()), "unknown attribute") && strings.Contains(diags.Error(), "cooldown") {
-				t.Skip("pending implementation in next worker")
-			}
 			if tc.invalid {
 				if plan != nil || !diags.HasErrors() || !strings.Contains(strings.ToLower(diags.Error()), "cooldown") {
 					t.Fatalf("invalid cooldown compiled: plan=%+v diagnostics=%s", plan, diags)
@@ -154,11 +148,6 @@ func testCooldownRuntime(t *testing.T, driver string, restart bool) {
 	id := persistedID(unitA, mergeAddr, resource)
 	var record cooldownRecord
 	err = stateManager(t, s, "reflex_cooldown", id).Get(t.Context(), "nerv:reflex:cooldown", &record)
-	writes, _ := log.snapshot()
-	// PENDING_IMPL: the old engine sends both jitter writes and has no cooldown record.
-	if errors.Is(err, actorrt.ErrStateNotFound) && len(writes) == 4 {
-		t.Skip("pending implementation in next worker")
-	}
 	must(t, err)
 	requireEffects(t, log, resource, "fixture_merge", 1)
 	assertCooldownPhase(t, s, "rise-4", domain.PhaseAborted)

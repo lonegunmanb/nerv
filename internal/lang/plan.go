@@ -436,6 +436,10 @@ func buildPlanExternalNode(block ExternalBlock, filesByPath map[string][]byte) (
 	if block.PollIntervalSet {
 		pollIntervalNS = block.PollInterval.Nanoseconds()
 	}
+	var cooldownNS int64
+	if block.CooldownSet {
+		cooldownNS = block.Cooldown.Nanoseconds()
+	}
 	return PlanExternalNode{
 		Address:        block.Address(),
 		Kind:           block.Kind,
@@ -448,6 +452,7 @@ func buildPlanExternalNode(block ExternalBlock, filesByPath map[string][]byte) (
 		WhenExpr:       whenExpr,
 		Model:          block.Model,
 		TimeoutNS:      timeoutNS,
+		CooldownNS:     cooldownNS,
 		PollIntervalNS: pollIntervalNS,
 		Require:        require,
 		Attrs:          attrs,

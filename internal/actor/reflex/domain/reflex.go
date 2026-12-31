@@ -123,8 +123,18 @@ func (s ReflexState) Clone() ReflexState {
 	return next
 }
 
-// CheckCooldown is a compile-time stub for the Slice 039 implementation.
-func CheckCooldown(_ *time.Time, _ time.Duration, _ time.Time) (bool, time.Duration) {
+// CheckCooldown reports whether a reflex activation is inside its deterministic logical-time cooldown window.
+func CheckCooldown(lastSucceededAt *time.Time, cooldown time.Duration, logicalNow time.Time) (bool, time.Duration) {
+	if cooldown <= 0 || lastSucceededAt == nil || logicalNow.IsZero() {
+		return false, 0
+	}
+	elapsed := logicalNow.UTC().Sub(lastSucceededAt.UTC())
+	if elapsed < 0 {
+		return true, cooldown
+	}
+	if elapsed < cooldown {
+		return true, cooldown - elapsed
+	}
 	return false, 0
 }
 
@@ -145,7 +155,23 @@ func EvaluateAndDispatch(cur ReflexState, causal protocol.CausalEnvelope, mode I
 	if normalized.Phase != PhaseIdle {
 		return normalized, ReflexDecision{Kind: DecisionNoOp}, nil
 	}
-	if reason := requireFailureReason(cur, causal, req); reason != "" {
+	if reason := authzFailureReason(cur, causal, req); reason != "" {
+		next := normalized
+		next.Phase = PhaseAborted
+		next.OperationID = causal.OperationID
+		next.Causal = causal
+		next.UpdatedAt = &now
+		return next, ReflexDecision{Kind: DecisionAbort, Reason: reason}, nil
+	}
+	if suppressed, _ := CheckCooldown(req.LastSucceededAt, req.Cooldown, now); suppressed {
+		next := normalized
+		next.Phase = PhaseAborted
+		next.OperationID = causal.OperationID
+		next.Causal = causal
+		next.UpdatedAt = &now
+		return next, ReflexDecision{Kind: DecisionSuppressedCooldown, Reason: "suppressed_cooldown"}, nil
+	}
+	if reason := conditionFailureReason(req); reason != "" {
 		next := normalized
 		next.Phase = PhaseAborted
 		next.OperationID = causal.OperationID
@@ -195,6 +221,7 @@ func OnReceipt(cur ReflexState, receipt ReceiptInput, logicalNow time.Time) (Ref
 	case OutcomeSucceeded:
 		next.Phase = PhaseSucceeded
 		next.RemoteRef = receipt.RemoteRef
+		next.LastSucceededAt = &now
 		decision = ReflexDecision{Kind: DecisionEmitSucceeded}
 	case OutcomeConflict:
 		next.Phase = PhaseAborted
@@ -240,6 +267,7 @@ func OnReconcileResult(cur ReflexState, res ReconcileInput, logicalNow time.Time
 	case ReconcileConfirmedSucceeded:
 		next.Phase = PhaseSucceeded
 		next.RemoteRef = res.RemoteRef
+		next.LastSucceededAt = &now
 		decision = ReflexDecision{Kind: DecisionEmitSucceeded}
 	case ReconcileConfirmedNotExecuted:
 		decision = reduceNotExecutedReconcile(&next, cur.Mode, cur.Revoked)
@@ -324,12 +352,16 @@ func validReconcileOutcome(outcome ReconcileOutcome) bool {
 	}
 }
 
-func requireFailureReason(cur ReflexState, causal protocol.CausalEnvelope, req RequireSnapshot) string {
+func authzFailureReason(cur ReflexState, causal protocol.CausalEnvelope, req RequireSnapshot) string {
 	if cur.Revoked || req.RuleRevoked || req.ActiveAuthzEpoch == 0 ||
 		causal.AuthzEpoch != req.ActiveAuthzEpoch ||
 		(cur.MinAuthzEpoch > 0 && causal.AuthzEpoch < cur.MinAuthzEpoch) {
 		return reasonAuthzRevokedOrStale
 	}
+	return ""
+}
+
+func conditionFailureReason(req RequireSnapshot) string {
 	if !req.ConditionMet {
 		return reasonConditionFalse
 	}

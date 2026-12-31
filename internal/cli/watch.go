@@ -32,6 +32,8 @@ func newWatchAddCmd(opts Options) *cobra.Command {
 		},
 	}
 	cmd.Flags().String("id", "", "Override the watch unit ID")
+	cmd.Flags().String("dir", "/", "Placement directory inside the watch tree")
+	cmd.Flags().String("visibility", "", "Directory visibility (public, internal, private)")
 	cmd.Flags().String("state-dir", ".nerv", "Directory for watch state and database")
 	cmd.Flags().String("db-driver", "sqlite", "Storage driver")
 	cmd.Flags().String("dsn", "", "Driver-specific data source name")
@@ -50,6 +52,7 @@ func newWatchListCmd(opts Options) *cobra.Command {
 		},
 	}
 	cmd.Flags().String("state-dir", ".nerv", "Directory for watch state and database")
+	cmd.Flags().String("dir", "", "Filter watches by directory boundary")
 	cmd.Flags().String("db-driver", "sqlite", "Storage driver")
 	cmd.Flags().String("dsn", "", "Driver-specific data source name")
 	cmd.Flags().Bool("json", false, "Write JSON output")
@@ -57,6 +60,10 @@ func newWatchListCmd(opts Options) *cobra.Command {
 }
 
 func runWatchAdd(cmd *cobra.Command, args []string, opts Options) error {
+	dirPath, visibility, err := watchPlacementFlags(cmd)
+	if err != nil {
+		return err
+	}
 	stateDir, driver, dsn, err := watchStoreConfig(cmd)
 	if err != nil {
 		return err
@@ -93,7 +100,12 @@ func runWatchAdd(cmd *cobra.Command, args []string, opts Options) error {
 	if err != nil {
 		return &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	entry, err := mgr.Add(cmd.Context(), args[0], id)
+	entry, err := mgr.AddWithOptions(cmd.Context(), watch.AddOptions{
+		SourcePath: args[0],
+		UnitID:     id,
+		DirPath:    dirPath,
+		Visibility: visibility,
+	})
 	if err != nil {
 		code := ExitRuntimeError
 		if isWatchUsageError(err) {
@@ -114,6 +126,10 @@ func runWatchAdd(cmd *cobra.Command, args []string, opts Options) error {
 }
 
 func runWatchList(cmd *cobra.Command, opts Options) error {
+	dirFilter, err := watchDirFlag(cmd)
+	if err != nil {
+		return err
+	}
 	stateDir, driver, dsn, err := watchStoreConfig(cmd)
 	if err != nil {
 		return err
@@ -147,6 +163,15 @@ func runWatchList(cmd *cobra.Command, opts Options) error {
 	}
 	if entries == nil {
 		entries = []watch.WatchEntry{}
+	}
+	if dirFilter != "" {
+		filtered := make([]watch.WatchEntry, 0, len(entries))
+		for _, entry := range entries {
+			if watchEntryInDir(entry.DirPath, dirFilter) {
+				filtered = append(filtered, entry)
+			}
+		}
+		entries = filtered
 	}
 	if asJSON {
 		if err := writeJSON(cmd.OutOrStdout(), entries); err != nil {
@@ -187,6 +212,62 @@ func watchStoreConfig(cmd *cobra.Command) (stateDir, driver, dsn string, err err
 	return stateDir, driver, dsn, nil
 }
 
+func watchPlacementFlags(cmd *cobra.Command) (string, store.Visibility, error) {
+	dirPath, err := watchDirFlag(cmd)
+	if err != nil {
+		return "", "", err
+	}
+	if dirPath == "" {
+		dirPath = "/"
+	}
+	rawVisibility, err := cmd.Flags().GetString("visibility")
+	if err != nil {
+		return "", "", &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if rawVisibility == "" {
+		return dirPath, "", nil
+	}
+	visibility := store.Visibility(rawVisibility)
+	switch visibility {
+	case store.VisibilityPublic, store.VisibilityInternal, store.VisibilityPrivate:
+		return dirPath, visibility, nil
+	default:
+		return "", "", &ExitError{
+			Code: ExitUsageOrValidationError,
+			Err:  fmt.Errorf("nerv: invalid --visibility value %q: must be public, internal, or private", rawVisibility),
+		}
+	}
+}
+
+func watchDirFlag(cmd *cobra.Command) (string, error) {
+	raw, err := cmd.Flags().GetString("dir")
+	if err != nil {
+		return "", &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if raw == "" {
+		return "", nil
+	}
+	normalized, err := store.NormalizeDirPath(raw)
+	if err != nil {
+		return "", &ExitError{
+			Code: ExitUsageOrValidationError,
+			Err:  fmt.Errorf("nerv: invalid --dir value %q: %w", raw, err),
+		}
+	}
+	return normalized, nil
+}
+
+func watchEntryInDir(entryDir, normDir string) bool {
+	if normDir == "/" {
+		return true
+	}
+	entryDir, err := store.NormalizeDirPath(entryDir)
+	if err != nil {
+		return false
+	}
+	return entryDir == normDir || strings.HasPrefix(entryDir, normDir+"/")
+}
+
 func openCLIStore(ctx context.Context, opts Options, driver, dsn string) (store.Store, error) {
 	reg := opts.StoreRegistry
 	if reg == nil {
@@ -200,7 +281,7 @@ func openCLIStore(ctx context.Context, opts Options, driver, dsn string) (store.
 }
 
 func isWatchUsageError(err error) bool {
-	if errors.Is(err, watch.ErrInvalidUnitID) || errors.Is(err, watch.ErrWatchAlreadyExists) {
+	if errors.Is(err, watch.ErrInvalidUnitID) || errors.Is(err, watch.ErrWatchAlreadyExists) || errors.Is(err, store.ErrInvalidArgument) {
 		return true
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

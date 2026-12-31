@@ -56,7 +56,7 @@ func (a ReflexDomainAdapter) EvalDispatch(req actors.ReflexDispatchReq) (actors.
 		default:
 			return "", actors.ReflexDispatchResp{}, fmt.Errorf("reflex: unsupported idempotency mode %q", req.ActionSpec.Idempotency)
 		}
-	case domain.DecisionAbort:
+	case domain.DecisionAbort, domain.DecisionSuppressedCooldown:
 		outcome = actors.OutcomeDispatchAborted
 	case domain.DecisionNoOp:
 		return actors.OutcomeDispatchNoOp, decision, nil

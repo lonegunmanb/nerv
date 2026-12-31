@@ -532,10 +532,6 @@ func TestCheckCooldown_Slice039(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			suppressed, remaining := domain.CheckCooldown(tc.last, tc.cooldown, tc.now)
-			// PENDING_IMPL: the declaration-only helper always returns false, 0.
-			if tc.suppressed && !suppressed && remaining == 0 {
-				t.Skip("pending implementation in next worker")
-			}
 			if suppressed != tc.suppressed || remaining != tc.remaining {
 				t.Fatalf("CheckCooldown = (%v, %v), want (%v, %v)", suppressed, remaining, tc.suppressed, tc.remaining)
 			}
@@ -557,10 +553,6 @@ func testCooldownRequireOrder(t *testing.T) {
 		t.Fatalf("cooldown masked stale authorization: %+v", decision)
 	}
 	next, decision, err = domain.EvaluateAndDispatch(domain.ReflexState{}, causal, domain.ModeIdempotent, req, now)
-	// PENDING_IMPL: cooldown must be checked before the false condition.
-	if err == nil && decision.Kind == domain.DecisionAbort && decision.Reason == "condition_false" {
-		t.Skip("pending implementation in next worker")
-	}
 	assertTransition(t, next, decision, err, domain.PhaseAborted, domain.DecisionSuppressedCooldown, 0, now)
 	if next.Causal != causal || next.OperationID != causal.OperationID || decision.Reason != "suppressed_cooldown" {
 		t.Fatalf("lost suppressed dispatch identity or reason: %+v %+v", next, decision)
@@ -588,10 +580,6 @@ func testCooldownSuccessTimestamp(t *testing.T) {
 				next, decision, err = domain.OnReceipt(cur, domain.ReceiptInput{OperationID: cur.OperationID, Outcome: domain.OutcomeSucceeded}, now)
 			}
 			assertTransition(t, next, decision, err, domain.PhaseSucceeded, domain.DecisionEmitSucceeded, 1, now)
-			// PENDING_IMPL: successful reducers must stamp logical time for cooldown.
-			if next.LastSucceededAt == nil {
-				t.Skip("pending implementation in next worker")
-			}
 			if *next.LastSucceededAt != now.UTC() || cur.LastSucceededAt != nil {
 				t.Fatalf("success timestamp = %v, want %v; prior state = %+v", next.LastSucceededAt, now.UTC(), cur)
 			}

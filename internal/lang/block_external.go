@@ -35,6 +35,9 @@ type ExternalBlock struct {
 	PollInterval      time.Duration
 	PollIntervalSet   bool
 	PollIntervalRange hcl.Range
+	Cooldown          time.Duration
+	CooldownSet       bool
+	CooldownRange     hcl.Range
 	Require           *RequireSpec
 	Attrs             map[string]hcl.Expression
 	Schema            BlockSchema
@@ -282,6 +285,10 @@ func decodeExternalKernelAttr(kind BlockKind, name string, attr *golden.HclAttri
 		if kind == KindSignal {
 			return decodePollIntervalAttr(attr, out)
 		}
+	case "cooldown":
+		if kind == KindReflex {
+			return decodeCooldownAttr(attr, out)
+		}
 	}
 	return nil
 }
@@ -351,6 +358,29 @@ func decodePollIntervalAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.D
 	out.PollInterval = duration
 	out.PollIntervalSet = true
 	out.PollIntervalRange = attr.SrcRange
+	return nil
+}
+
+func decodeCooldownAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagnostics {
+	value, ok := staticStringLiteral(attr.Expr)
+	if !ok || strings.TrimSpace(value) == "" {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid reflex cooldown",
+			fmt.Sprintf("reflex %q attribute \"cooldown\" must be a non-blank static duration string literal", out.Address()),
+			rangePtr(attr.SrcRange),
+		)}
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration < 0 {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid reflex cooldown",
+			fmt.Sprintf("reflex %q attribute \"cooldown\" must be a non-negative duration, got %q", out.Address(), value),
+			rangePtr(attr.SrcRange),
+		)}
+	}
+	out.Cooldown = duration
+	out.CooldownSet = true
+	out.CooldownRange = attr.SrcRange
 	return nil
 }
 
@@ -479,6 +509,8 @@ func isExternalNonBusinessAttr(kind BlockKind, name string) bool {
 		return kind == KindTask
 	case "poll_interval":
 		return kind == KindSignal
+	case "cooldown":
+		return kind == KindReflex
 	default:
 		return false
 	}

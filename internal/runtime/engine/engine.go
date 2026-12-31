@@ -44,7 +44,14 @@ const (
 	maxExpectedSnapshotEntries  = 4096
 	engineWakeActorType         = "engine"
 	engineWakeActorID           = "wake"
+	keyReflexCooldown           = "nerv:reflex:cooldown"
 )
+
+type reflexCooldownRecord struct {
+	LastSucceededAt time.Time
+	SuppressedCount uint64
+	UpdatedAt       time.Time
+}
 
 // OperationBinder restores an action runner's routing for an operation after restart.
 type OperationBinder interface {
@@ -1122,6 +1129,41 @@ func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang
 	if authzEpoch == 0 {
 		authzEpoch = 1
 	}
+	request, err := e.buildReflexActionRequest(unit, node, key, eventID, triggerKey, authzEpoch, payload)
+	if err != nil {
+		return err
+	}
+	actorKey := key + "|" + triggerKey
+	actor, err := e.getReflexActor(unit, node.Address, actorKey)
+	if err != nil {
+		return err
+	}
+	require, err := e.reflexRequireSnapshot(ctx, unit.unitID, node.Address, key, node, reflexdomain.RequireSnapshot{
+		ActiveAuthzEpoch: authzEpoch,
+		ConditionMet:     conditionMet,
+		ExpectedDigests:  expectedDigests,
+		CurrentDigests:   currentDigests,
+	})
+	if err != nil {
+		return err
+	}
+	decision, err := actor.EvaluateAndDispatch(ctx, actors.ReflexDispatchReq{
+		ActionSpec: request,
+		Require:    require,
+	})
+	if errors.Is(err, actorrt.ErrPreconditionFailed) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if decision.Kind == reflexdomain.DecisionSuppressedCooldown {
+		return e.recordReflexCooldownSuppression(ctx, unit.unitID, node.Address, key)
+	}
+	return nil
+}
+
+func (e *Engine) buildReflexActionRequest(unit *loadedUnit, node lang.PlanExternalNode, key, eventID, triggerKey string, authzEpoch uint64, payload []byte) (spi.ActionRequest, error) {
 	operationID := fmt.Sprintf("reflex:%s:%s:%s:%s", unit.plan.PlanRevision, node.Address, key, triggerKey)
 	request := spi.ActionRequest{
 		Causal: protocol.CausalEnvelope{
@@ -1140,26 +1182,25 @@ func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang
 		PayloadJSON: payload,
 	}
 	if err := request.Validate(); err != nil {
-		return err
+		return spi.ActionRequest{}, err
 	}
-	actorKey := key + "|" + triggerKey
-	actor, err := e.getReflexActor(unit, node.Address, actorKey)
+	return request, nil
+}
+
+func (e *Engine) reflexRequireSnapshot(ctx context.Context, unitID, reflexAddr, resourceKey string, node lang.PlanExternalNode, base reflexdomain.RequireSnapshot) (reflexdomain.RequireSnapshot, error) {
+	if node.CooldownNS <= 0 {
+		return base, nil
+	}
+	record, err := e.readReflexCooldown(ctx, unitID, reflexAddr, resourceKey)
 	if err != nil {
-		return err
+		return reflexdomain.RequireSnapshot{}, err
 	}
-	_, err = actor.EvaluateAndDispatch(ctx, actors.ReflexDispatchReq{
-		ActionSpec: request,
-		Require: reflexdomain.RequireSnapshot{
-			ActiveAuthzEpoch: authzEpoch,
-			ConditionMet:     conditionMet,
-			ExpectedDigests:  expectedDigests,
-			CurrentDigests:   currentDigests,
-		},
-	})
-	if errors.Is(err, actorrt.ErrPreconditionFailed) {
-		return nil
+	base.Cooldown = time.Duration(node.CooldownNS)
+	if !record.LastSucceededAt.IsZero() {
+		lastSucceededAt := record.LastSucceededAt
+		base.LastSucceededAt = &lastSucceededAt
 	}
-	return err
+	return base, nil
 }
 
 func (e *Engine) handleGateTrigger(ctx context.Context, sourceGateID, outboxOperationID string) error {
@@ -1243,9 +1284,13 @@ func (e *Engine) handleReflexDownstream(ctx context.Context, payload []byte) err
 		return fmt.Errorf("engine: invalid reflex actor ID %q", sourceID)
 	}
 	resourceKey := key
+	succeededAt := e.now().UTC()
 	if persisted, stateErr := e.readPersistedReflex(ctx, sourceID); stateErr == nil {
 		if persistedKey := persisted.State.Causal.ResourceKey; strings.TrimSpace(persistedKey) != "" {
 			resourceKey = persistedKey
+		}
+		if persisted.State.LastSucceededAt != nil && !persisted.State.LastSucceededAt.IsZero() {
+			succeededAt = persisted.State.LastSucceededAt.UTC()
 		}
 	} else if !errors.Is(stateErr, actorrt.ErrStateNotFound) {
 		return stateErr
@@ -1263,10 +1308,63 @@ func (e *Engine) handleReflexDownstream(ctx context.Context, payload []byte) err
 	if err := synthetic.Validate(); err != nil {
 		return err
 	}
+	if err := e.recordReflexCooldownSuccess(ctx, unitID, reflexAddr, resourceKey, succeededAt); err != nil {
+		return err
+	}
 	e.internalMu.Lock()
 	e.internalEvents = append(e.internalEvents, engineInternalEvent{unitID: unitID, ev: synthetic})
 	e.internalMu.Unlock()
 	return nil
+}
+
+func (e *Engine) reflexCooldownManager(unitID, reflexAddr, resourceKey string) (actorrt.StateManager, error) {
+	return e.cfg.Store.StateManager("reflex_cooldown", encodeActorID(unitID, reflexAddr, resourceKey))
+}
+
+func (e *Engine) readReflexCooldown(ctx context.Context, unitID, reflexAddr, resourceKey string) (reflexCooldownRecord, error) {
+	sm, err := e.reflexCooldownManager(unitID, reflexAddr, resourceKey)
+	if err != nil {
+		return reflexCooldownRecord{}, err
+	}
+	var record reflexCooldownRecord
+	if err := sm.Get(ctx, keyReflexCooldown, &record); err != nil {
+		if errors.Is(err, actorrt.ErrStateNotFound) {
+			return reflexCooldownRecord{}, nil
+		}
+		return reflexCooldownRecord{}, err
+	}
+	return record, nil
+}
+
+func (e *Engine) recordReflexCooldownSuccess(ctx context.Context, unitID, reflexAddr, resourceKey string, succeededAt time.Time) error {
+	record, err := e.readReflexCooldown(ctx, unitID, reflexAddr, resourceKey)
+	if err != nil {
+		return err
+	}
+	record.LastSucceededAt = succeededAt.UTC()
+	record.UpdatedAt = e.now().UTC()
+	return e.saveReflexCooldown(ctx, unitID, reflexAddr, resourceKey, record)
+}
+
+func (e *Engine) recordReflexCooldownSuppression(ctx context.Context, unitID, reflexAddr, resourceKey string) error {
+	record, err := e.readReflexCooldown(ctx, unitID, reflexAddr, resourceKey)
+	if err != nil {
+		return err
+	}
+	record.SuppressedCount++
+	record.UpdatedAt = e.now().UTC()
+	return e.saveReflexCooldown(ctx, unitID, reflexAddr, resourceKey, record)
+}
+
+func (e *Engine) saveReflexCooldown(ctx context.Context, unitID, reflexAddr, resourceKey string, record reflexCooldownRecord) error {
+	sm, err := e.reflexCooldownManager(unitID, reflexAddr, resourceKey)
+	if err != nil {
+		return err
+	}
+	if err := sm.Set(ctx, keyReflexCooldown, record); err != nil {
+		return err
+	}
+	return sm.Save(ctx)
 }
 
 func (e *Engine) popInternalEvent() (engineInternalEvent, bool) {
