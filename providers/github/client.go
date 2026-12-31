@@ -183,9 +183,10 @@ type requestSpec struct {
 }
 
 type responseData struct {
-	status int
-	header http.Header
-	body   []byte
+	status    int
+	header    http.Header
+	body      []byte
+	tokenUsed string
 }
 
 func (c *Client) do(ctx context.Context, spec requestSpec) (responseData, error) {
@@ -193,15 +194,16 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (responseData, error)
 	if err != nil {
 		return responseData{}, safeResolveError(err)
 	}
+	token := secret.Value()
 	var bodyReader io.Reader
 	if spec.body != nil {
 		bodyReader = bytes.NewReader(spec.body)
 	}
 	req, err := http.NewRequestWithContext(ctx, spec.method, spec.url.String(), bodyReader)
 	if err != nil {
-		return responseData{}, safeBuildRequestError(err)
+		return responseData{tokenUsed: token}, safeBuildRequestError(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+secret.Value())
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", apiVersionHeader)
 	req.Header.Set("User-Agent", userAgentHeader)
@@ -213,7 +215,7 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (responseData, error)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return responseData{}, safeHTTPError(err)
+		return responseData{tokenUsed: token}, safeHTTPError(err)
 	}
 	if resp.Body == nil {
 		resp.Body = http.NoBody
@@ -223,12 +225,36 @@ func (c *Client) do(ctx context.Context, spec requestSpec) (responseData, error)
 	}()
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
 	if readErr != nil {
-		return responseData{status: resp.StatusCode, header: resp.Header}, safeReadError(readErr)
+		return responseData{status: resp.StatusCode, header: resp.Header, tokenUsed: token}, safeReadError(readErr)
 	}
 	if len(data) > maxResponseBodyBytes {
-		return responseData{status: resp.StatusCode, header: resp.Header}, fmt.Errorf("github: response exceeds %d bytes", maxResponseBodyBytes)
+		return responseData{status: resp.StatusCode, header: resp.Header, tokenUsed: token}, fmt.Errorf("github: response exceeds %d bytes", maxResponseBodyBytes)
 	}
-	return responseData{status: resp.StatusCode, header: resp.Header, body: data}, nil
+	return responseData{status: resp.StatusCode, header: resp.Header, body: data, tokenUsed: token}, nil
+}
+
+func redactSecret(text, token string) string {
+	if token == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, token, "[REDACTED]")
+}
+
+func redactSecretError(err error, token string) error {
+	if err == nil || token == "" {
+		return err
+	}
+	leaked := false
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		if strings.Contains(current.Error(), token) {
+			leaked = true
+			break
+		}
+	}
+	if !leaked {
+		return err
+	}
+	return errors.New(redactSecret(err.Error(), token))
 }
 
 func safeResolveError(err error) error {
@@ -1230,20 +1256,22 @@ func (c *Client) MergePullRequest(ctx context.Context, owner, repo string, prNum
 	}
 	resp, err := c.do(ctx, requestSpec{method: http.MethodPut, url: &u, body: body})
 	status := resp.status
+	token := resp.tokenUsed
 	if resp.status != 0 {
 		if _, statusErr := c.checkStatus(resp); statusErr != nil {
-			return MergePRResult{}, status, statusErr
+			return MergePRResult{}, status, redactSecretError(statusErr, token)
 		}
 	}
 	if err != nil {
-		return MergePRResult{}, status, err
+		return MergePRResult{}, status, redactSecretError(err, token)
 	}
 	if resp.status != http.StatusOK {
-		return MergePRResult{}, status, &statusError{StatusCode: resp.status}
+		return MergePRResult{}, status, redactSecretError(&statusError{StatusCode: resp.status}, token)
 	}
 	var result MergePRResult
 	if err := json.Unmarshal(resp.body, &result); err != nil {
-		return MergePRResult{}, status, fmt.Errorf("github: decode merge response: %w", err)
+		return MergePRResult{}, status, redactSecretError(fmt.Errorf("github: decode merge response: %w", err), token)
 	}
+	result.Message = redactSecret(result.Message, token)
 	return result, status, nil
 }
