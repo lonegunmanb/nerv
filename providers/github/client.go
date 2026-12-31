@@ -1180,3 +1180,39 @@ func (c *Client) ListPullReviews(ctx context.Context, owner, repo string, prNumb
 	}
 	return reviews, truncated, nil
 }
+
+// MergePRRequest describes a conditional pull request merge.
+type MergePRRequest struct {
+	ExpectedHeadSHA string
+	MergeMethod     string
+	CommitTitle     string
+	CommitMessage   string
+}
+
+// MergePRResult is GitHub's response to a pull request merge request.
+type MergePRResult struct {
+	Merged  bool   `json:"merged"`
+	SHA     string `json:"sha"`
+	Message string `json:"message"`
+}
+
+// MergePullRequest is a fail-closed placeholder for the Slice 035 merge client.
+func (c *Client) MergePullRequest(ctx context.Context, owner, repo string, prNumber int64, req MergePRRequest) (MergePRResult, int, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return MergePRResult{}, 0, err
+	}
+	if prNumber <= 0 {
+		return MergePRResult{}, 0, errors.New("github: pull request number must be positive")
+	}
+	if err := ValidateRef(req.ExpectedHeadSHA); err != nil {
+		return MergePRResult{}, 0, err
+	}
+	method := req.MergeMethod
+	if method == "" {
+		method = "squash"
+	}
+	if method != "merge" && method != "squash" && method != "rebase" {
+		return MergePRResult{}, 0, errors.New("github: invalid merge method")
+	}
+	return MergePRResult{}, 0, errors.New("github: MergePullRequest pending Slice 035 implementation")
+}
