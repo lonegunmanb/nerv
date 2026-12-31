@@ -24,18 +24,16 @@ import (
 )
 
 const (
-	prSignal       = "github_pr_state"
-	prListPath     = "/repos/acme/nerv/pulls"
-	prSignalID     = "pr-intake"
-	prUpdated      = "2025-01-01T00:00:00.1234561Z"
-	prSameMicro    = "2025-01-01T00:00:00.1234569Z"
-	prOffset       = "2025-01-01T08:00:00.1234561+08:00"
-	prNewer        = "2025-01-01T00:01:00Z"
-	prOlder        = "2024-12-31T23:59:00Z"
-	prStartRev     = uint64(1735689600123456)
-	prValidator    = `"initial-representation"`
-	prClientStub   = "github: pull request client pending implementation"
-	prFactoryError = `github: unsupported signal type "github_pr_state"`
+	prSignal    = "github_pr_state"
+	prListPath  = "/repos/acme/nerv/pulls"
+	prSignalID  = "pr-intake"
+	prUpdated   = "2025-01-01T00:00:00.1234561Z"
+	prSameMicro = "2025-01-01T00:00:00.1234569Z"
+	prOffset    = "2025-01-01T08:00:00.1234561+08:00"
+	prNewer     = "2025-01-01T00:01:00Z"
+	prOlder     = "2024-12-31T23:59:00Z"
+	prStartRev  = uint64(1735689600123456)
+	prValidator = `"initial-representation"`
 )
 
 func TestGitHubPRState_Adversarial(t *testing.T) {
@@ -147,11 +145,6 @@ func prCollector(s *httptest.Server) spi.CollectorSpec {
 func prPoller(t *testing.T, s *prScript) plugin.PollFunc {
 	t.Helper()
 	p, err := gh.NewProvider().NewPoller(prCollector(s.Server), deps(t, s.Server))
-	if p == nil && err != nil && err.Error() == prFactoryError {
-		s.assertCalls(t, 0)
-		// PENDING_IMPL: the public provider factory routes github_pr_state.
-		t.Skip("pending implementation in next worker")
-	}
 	if must(t, p, err) == nil {
 		t.Fatal("PR poller factory returned a nil poller without error")
 	}
@@ -265,11 +258,6 @@ func testPRPagination(t *testing.T) {
 	t.Run("client", func(t *testing.T) {
 		s := newPRScript(t, pages...)
 		rows, etag, unchanged, err := newClient(t, s.Server, 0).ListPullRequests(t.Context(), "acme", "nerv", prValidator)
-		if err != nil && err.Error() == prClientStub && len(rows) == 0 && etag == "" && !unchanged {
-			s.assertCalls(t, 0)
-			// PENDING_IMPL: list returns normalized and deduplicated snapshots across pages.
-			t.Skip("pending implementation in next worker")
-		}
 		want := []gh.PullRequest{
 			{Number: 1, State: "open", HeadSHA: "first", Labels: []string{}, UpdatedAt: prTime(t, prUpdated)},
 			{Number: 7, State: "open", HeadSHA: "new", Labels: []string{"a", "z"}, UpdatedAt: prTime(t, prNewer)},
@@ -378,8 +366,10 @@ func testPRCursor(t *testing.T) {
 	s := newPRScript(t, prReply{body: listing(openPR(1, prUpdated, "a"), openPR(2, prUpdated, "b"))},
 		prReply{body: listing(openPR(1, prUpdated, "a"), openPR(2, prUpdated, "b"))})
 	p := prPoller(t, s)
-	got, err := p(t.Context(), `{"order":[`)
-	assertPRPollFailure(t, got, err, "")
+	for _, raw := range []string{`{"order":[`, "null", " null ", `[]`, `"cursor"`, `42`, `true`} {
+		got, err := p(t.Context(), raw)
+		assertPRPollFailure(t, got, err, "")
+	}
 	s.assertCalls(t, 0)
 
 	first := runPoll(t, p, `{"seen":null,"order":null}`)
@@ -428,6 +418,35 @@ func testPRETag(t *testing.T) {
 		t.Fatal("unchanged 200 after two 304s reemitted the old PR or advanced its watermark")
 	}
 	s.assertCalls(t, 4)
+
+	t.Run("full_page", func(t *testing.T) {
+		const fullPageETag = `"full-page"`
+		fullPage := make([]string, 0, 100)
+		for n := int64(1); n <= 100; n++ {
+			fullPage = append(fullPage, openPR(n, prUpdated, fmt.Sprintf("head-%d", n)))
+		}
+		s := newPRScript(t,
+			prReply{body: listing(fullPage...), etag: fullPageETag},
+			prReply{status: http.StatusNotModified, match: fullPageETag},
+		)
+		p := prPoller(t, s)
+		first := runPoll(t, p, "")
+		if len(first.Events) != 100 {
+			t.Fatalf("full-page PR poll emitted %d events; want 100", len(first.Events))
+		}
+		cur := prReadCursor(t, first)
+		if cur.ETag != fullPageETag || len(cur.Seen) != 100 || len(cur.Order) != 100 {
+			t.Fatalf("full-page PR cursor = %+v; want ETag %q and 100 watermarks", cur, fullPageETag)
+		}
+		next := runPoll(t, p, first.NextCursor)
+		if next.Events == nil || len(next.Events) != 0 {
+			t.Fatalf("full-page 304 emitted %d events; want zero", len(next.Events))
+		}
+		if got := prReadCursor(t, next); got.ETag != fullPageETag {
+			t.Fatalf("full-page 304 cursor ETag = %q; want %q", got.ETag, fullPageETag)
+		}
+		s.assertCalls(t, 2)
+	})
 }
 
 func testPRMultipageETag(t *testing.T) {
@@ -584,10 +603,6 @@ func testPRBodyLimit(t *testing.T) {
 				return resp, err
 			})
 			rows, etag, unchanged, err := newClient(t, s, 0).ListPullRequests(t.Context(), "acme", "nerv", "")
-			if err != nil && err.Error() == prClientStub && observed.Load() == nil && calls.Load() == 0 {
-				// PENDING_IMPL: PR response reads are bounded at 4 MiB.
-				t.Skip("pending implementation in next worker")
-			}
 			body := observed.Load()
 			if calls.Load() != 1 || body == nil || !body.closed.Load() || len(rows) != 0 || etag != "" || unchanged {
 				t.Fatal("PR list did not close a single HTTP body or reported an unexpected result")
@@ -671,12 +686,6 @@ func testPRSchema(t *testing.T) {
 	}
 	schema, registered := reg.Lookup(lang.KindSignal, prSignal)
 	if !registered {
-		p, err := provider.NewPoller(prCollector(s.Server), deps(t, s.Server))
-		if p == nil && err != nil && err.Error() == prFactoryError {
-			s.assertCalls(t, 0)
-			// PENDING_IMPL: provider registration publishes the typed PR signal schema.
-			t.Skip("pending implementation in next worker")
-		}
 		t.Fatal("PR state signal schema is missing from the provider registry")
 	}
 	if schema.Kind != lang.KindSignal || schema.Provider != "github" || schema.TypeName != prSignal || schema.Execution != spi.ExecutionPureNetworkIO {
@@ -729,7 +738,6 @@ func TestGitHubPRClient_GetPullRequest(t *testing.T) {
 		body := prWire(7, "closed", prOffset, "head", `"2025-01-01T00:00:00Z"`, true, "z", "a", "z")
 		client, calls := prDetailClient(t, http.StatusOK, body)
 		got, status, err := client.GetPullRequest(t.Context(), "acme", "nerv", 7)
-		assertPRDetailAvailable(t, got, status, err, calls)
 		want := gh.PullRequest{Number: 7, State: "closed", Merged: true, Draft: true, HeadSHA: "head", HeadRef: "feature",
 			BaseRef: "main", Author: "maintainer", Labels: []string{"a", "z"}, UpdatedAt: prTime(t, prUpdated)}
 		if err != nil || status != http.StatusOK || !reflect.DeepEqual(got, want) || calls.Load() != 1 {
@@ -739,8 +747,7 @@ func TestGitHubPRClient_GetPullRequest(t *testing.T) {
 	t.Run("invalid_number", func(t *testing.T) {
 		client, calls := prDetailClient(t, http.StatusOK, openPR(7, prUpdated, "valid"))
 		got, status, err := client.GetPullRequest(t.Context(), "acme", "nerv", 0)
-		assertPRDetailAvailable(t, got, status, err, calls)
-		if err == nil || status != 0 || calls.Load() != 0 {
+		if err == nil || status != 0 || calls.Load() != 0 || !reflect.DeepEqual(got, gh.PullRequest{}) {
 			t.Fatalf("invalid PR number: error=%t, status=%d, requests=%d; want preflight rejection", err != nil, status, calls.Load())
 		}
 	})
@@ -749,7 +756,6 @@ func TestGitHubPRClient_GetPullRequest(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				client, calls := prDetailClient(t, http.StatusOK, body)
 				got, status, err := client.GetPullRequest(t.Context(), "acme", "nerv", 7)
-				assertPRDetailAvailable(t, got, status, err, calls)
 				if err == nil || got.Number != 0 || status != http.StatusOK || calls.Load() != 1 {
 					t.Fatalf("invalid PR response: result=%+v, status=%d, error=%t, requests=%d", got, status, err != nil, calls.Load())
 				}
@@ -771,12 +777,4 @@ func prDetailClient(t *testing.T, status int, body string) (*gh.Client, *atomic.
 		reply(w, status, body)
 	})
 	return newClient(t, s, 0), &calls
-}
-
-func assertPRDetailAvailable(t *testing.T, got gh.PullRequest, status int, err error, calls *atomic.Int32) {
-	t.Helper()
-	if err != nil && err.Error() == prClientStub && reflect.DeepEqual(got, gh.PullRequest{}) && status == 0 && calls.Load() == 0 {
-		// PENDING_IMPL: GET validates the requested number and returns a normalized snapshot or a response error.
-		t.Skip("pending implementation in next worker")
-	}
 }

@@ -2,6 +2,7 @@ package github
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +26,7 @@ const (
 	apiVersionHeader         = "2022-11-28"
 	userAgentHeader          = "nerv-provider-github/0.1"
 	commentsPerPage          = 100
+	pullRequestsPerPage      = 100
 	maxRedirects             = 10
 	maxContinuationURLLength = 2048
 )
@@ -750,12 +753,201 @@ type PullRequest struct {
 	UpdatedAt time.Time
 }
 
-var errPullRequestsPending = errors.New("github: pull request client pending implementation")
-
-func (*Client) ListPullRequests(_ context.Context, _, _, _ string) ([]PullRequest, string, bool, error) {
-	return nil, "", false, errPullRequestsPending
+type prWireLabel struct {
+	Name string `json:"name"`
 }
 
-func (*Client) GetPullRequest(_ context.Context, _, _ string, _ int64) (PullRequest, int, error) {
-	return PullRequest{}, 0, errPullRequestsPending
+type prWireRecord struct {
+	Number    int64         `json:"number"`
+	State     string        `json:"state"`
+	Draft     bool          `json:"draft"`
+	MergedAt  *string       `json:"merged_at"`
+	Labels    []prWireLabel `json:"labels"`
+	UpdatedAt string        `json:"updated_at"`
+	Head      struct {
+		SHA string `json:"sha"`
+		Ref string `json:"ref"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+type pullRequestPage struct {
+	rows        []PullRequest
+	header      http.Header
+	notModified bool
+}
+
+func normalizePullRequest(raw prWireRecord) (PullRequest, error) {
+	if raw.Number <= 0 {
+		return PullRequest{}, errors.New("github: pull request has non-positive number")
+	}
+	updated, err := time.Parse(time.RFC3339Nano, raw.UpdatedAt)
+	if err != nil {
+		return PullRequest{}, fmt.Errorf("github: parse pull request updated_at: %w", err)
+	}
+	if updated.IsZero() {
+		return PullRequest{}, errors.New("github: pull request updated_at must not be zero")
+	}
+	if strings.TrimSpace(raw.Head.SHA) == "" {
+		return PullRequest{}, errors.New("github: pull request head sha must not be blank")
+	}
+	return PullRequest{
+		Number:    raw.Number,
+		State:     strings.ToLower(strings.TrimSpace(raw.State)),
+		Merged:    raw.MergedAt != nil,
+		Draft:     raw.Draft,
+		HeadSHA:   raw.Head.SHA,
+		HeadRef:   raw.Head.Ref,
+		BaseRef:   raw.Base.Ref,
+		Author:    raw.User.Login,
+		Labels:    normalizePRLabels(raw.Labels),
+		UpdatedAt: updated.UTC(),
+	}, nil
+}
+
+func normalizePRLabels(raw []prWireLabel) []string {
+	seen := make(map[string]struct{}, len(raw))
+	labels := make([]string, 0, len(raw))
+	for _, label := range raw {
+		if _, ok := seen[label.Name]; ok {
+			continue
+		}
+		seen[label.Name] = struct{}{}
+		labels = append(labels, label.Name)
+	}
+	slices.Sort(labels)
+	return labels
+}
+
+func (c *Client) pullRequestsURL(owner, repo string) *url.URL {
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/pulls"
+	q := url.Values{}
+	q.Set("state", "all")
+	q.Set("sort", "updated")
+	q.Set("direction", "desc")
+	q.Set("per_page", strconv.Itoa(pullRequestsPerPage))
+	u.RawQuery = q.Encode()
+	return &u
+}
+
+func (c *Client) fetchPullRequestPage(ctx context.Context, target *url.URL, validator string) (pullRequestPage, error) {
+	resp, err := c.do(ctx, requestSpec{method: http.MethodGet, url: target, ifNoneMatch: validator})
+	if resp.status == http.StatusNotModified {
+		return pullRequestPage{header: resp.header, notModified: true}, nil
+	}
+	if resp.status != 0 {
+		if _, statusErr := c.checkStatus(resp); statusErr != nil {
+			return pullRequestPage{}, statusErr
+		}
+	}
+	if err != nil {
+		return pullRequestPage{}, err
+	}
+	if resp.status != http.StatusOK {
+		return pullRequestPage{}, &statusError{StatusCode: resp.status}
+	}
+	var records []prWireRecord
+	if err := json.Unmarshal(resp.body, &records); err != nil {
+		return pullRequestPage{}, fmt.Errorf("github: decode pull requests: %w", err)
+	}
+	rows := make([]PullRequest, 0, len(records))
+	for _, record := range records {
+		pr, err := normalizePullRequest(record)
+		if err != nil {
+			return pullRequestPage{}, err
+		}
+		rows = append(rows, pr)
+	}
+	return pullRequestPage{rows: rows, header: resp.header}, nil
+}
+
+func (c *Client) ListPullRequests(ctx context.Context, owner, repo, etag string) ([]PullRequest, string, bool, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return nil, "", false, err
+	}
+	nextURL := c.pullRequestsURL(owner, repo)
+	byNumber := make(map[int64]PullRequest)
+	singlePageETag := ""
+	for fetched := 1; fetched <= c.maxPages; fetched++ {
+		validator := ""
+		if fetched == 1 {
+			validator = etag
+		}
+		page, err := c.fetchPullRequestPage(ctx, nextURL, validator)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if page.notModified {
+			return nil, page.header.Get("ETag"), true, nil
+		}
+		for _, pr := range page.rows {
+			existing, ok := byNumber[pr.Number]
+			if !ok || pr.UpdatedAt.After(existing.UpdatedAt) {
+				byNumber[pr.Number] = pr
+			}
+		}
+		rawNext, hasNext := nextLinkURL(page.header.Values("Link"))
+		if !hasNext {
+			if fetched == 1 {
+				singlePageETag = page.header.Get("ETag")
+			}
+			break
+		}
+		nextURL, err = c.validateSameOrigin(rawNext)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if fetched == c.maxPages {
+			if len(nextURL.String()) > maxContinuationURLLength {
+				return nil, "", false, errors.New("github: pagination continuation exceeds limit")
+			}
+			break
+		}
+	}
+	rows := make([]PullRequest, 0, len(byNumber))
+	for _, pr := range byNumber {
+		rows = append(rows, pr)
+	}
+	slices.SortFunc(rows, func(a, b PullRequest) int { return cmp.Compare(a.Number, b.Number) })
+	return rows, singlePageETag, false, nil
+}
+
+func (c *Client) GetPullRequest(ctx context.Context, owner, repo string, prNumber int64) (PullRequest, int, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return PullRequest{}, 0, err
+	}
+	if prNumber <= 0 {
+		return PullRequest{}, 0, errors.New("github: pull request number must be positive")
+	}
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/pulls/" + strconv.FormatInt(prNumber, 10)
+	u.RawQuery = ""
+	resp, err := c.do(ctx, requestSpec{method: http.MethodGet, url: &u})
+	status := resp.status
+	if resp.status != 0 {
+		if _, statusErr := c.checkStatus(resp); statusErr != nil {
+			return PullRequest{}, status, statusErr
+		}
+	}
+	if err != nil {
+		return PullRequest{}, status, err
+	}
+	if resp.status != http.StatusOK {
+		return PullRequest{}, status, &statusError{StatusCode: resp.status}
+	}
+	var record prWireRecord
+	if err := json.Unmarshal(resp.body, &record); err != nil {
+		return PullRequest{}, status, fmt.Errorf("github: decode pull request: %w", err)
+	}
+	pr, err := normalizePullRequest(record)
+	if err != nil {
+		return PullRequest{}, status, err
+	}
+	return pr, status, nil
 }

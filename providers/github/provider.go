@@ -20,6 +20,34 @@ func (*Provider) Schemas() []plugin.BlockSchema {
 	return []plugin.BlockSchema{
 		issueCommentSignalSchema(),
 		commentIssueActionSchema(),
+		pullRequestStateSignalSchema(),
+	}
+}
+
+func pullRequestStateSignalSchema() plugin.BlockSchema {
+	return plugin.BlockSchema{
+		Kind:      plugin.KindSignal,
+		Provider:  "github",
+		TypeName:  PullRequestStateSignal,
+		Execution: plugin.ExecutionPureNetworkIO,
+		Attributes: map[string]plugin.AttrSchema{
+			"repo":      {Name: "repo", Type: cty.String, Required: true},
+			"token_ref": {Name: "token_ref", Type: cty.String, Required: true, SecretRef: true},
+			"base_url":  {Name: "base_url", Type: cty.String, Required: false},
+		},
+		Outputs: map[string]cty.Type{
+			"pr_number":  cty.Number,
+			"state":      cty.String,
+			"head_sha":   cty.String,
+			"head_ref":   cty.String,
+			"base_ref":   cty.String,
+			"draft":      cty.Bool,
+			"merged":     cty.Bool,
+			"labels":     cty.List(cty.String),
+			"author":     cty.String,
+			"revision":   cty.Number,
+			"updated_at": cty.String,
+		},
 	}
 }
 
@@ -63,10 +91,14 @@ func commentIssueActionSchema() plugin.BlockSchema {
 }
 
 func (*Provider) NewPoller(spec spi.CollectorSpec, deps plugin.ProviderDeps) (plugin.PollFunc, error) {
-	if spec.SignalType != IssueCommentSignal {
+	switch spec.SignalType {
+	case IssueCommentSignal:
+		return newIssueCommentPoller(spec, deps)
+	case PullRequestStateSignal:
+		return newPullRequestStatePoller(spec, deps)
+	default:
 		return nil, fmt.Errorf("github: unsupported signal type %q", spec.SignalType)
 	}
-	return newIssueCommentPoller(spec, deps)
 }
 
 func (*Provider) NewActionHandler(actionType string, cfgJSON []byte, deps plugin.ProviderDeps) (plugin.ActionHandler, error) {

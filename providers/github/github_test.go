@@ -2123,8 +2123,8 @@ func testAssembly(t *testing.T) {
 
 func assertGitHubSchemas(t *testing.T, provider plugin.Provider, reg *lang.SchemaRegistry) {
 	t.Helper()
-	if provider.Name() != "github" || len(provider.Schemas()) != 2 {
-		t.Fatal("expected the GitHub provider to export exactly two schemas")
+	if provider.Name() != "github" || len(provider.Schemas()) != 3 {
+		t.Fatal("expected the GitHub provider to export exactly three schemas")
 	}
 	for _, tc := range []struct {
 		kind               lang.BlockKind
