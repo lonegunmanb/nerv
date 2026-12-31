@@ -44,6 +44,7 @@ type PlanRequireSpec struct {
 }
 
 type PlanExternalNode struct {
+	ModulePath     string               `json:"module_path,omitempty"`
 	Address        string               `json:"address"`
 	Kind           BlockKind            `json:"kind"`
 	TypeName       string               `json:"type_name"`
@@ -74,16 +75,18 @@ type PlanGateGC struct {
 }
 
 type PlanGateNode struct {
-	Address string            `json:"address"`
-	Name    string            `json:"name"`
-	KeyBy   KeyType           `json:"key_by"`
-	OnSlots []PlanGateOnSlot  `json:"on_slots"`
-	Merge   map[string]string `json:"merge"`
-	Derived map[string]string `json:"derived"`
-	GC      *PlanGateGC       `json:"gc,omitempty"`
+	ModulePath string            `json:"module_path,omitempty"`
+	Address    string            `json:"address"`
+	Name       string            `json:"name"`
+	KeyBy      KeyType           `json:"key_by"`
+	OnSlots    []PlanGateOnSlot  `json:"on_slots"`
+	Merge      map[string]string `json:"merge"`
+	Derived    map[string]string `json:"derived"`
+	GC         *PlanGateGC       `json:"gc,omitempty"`
 }
 
 type PlanTimeoutNode struct {
+	ModulePath    string `json:"module_path,omitempty"`
 	Address       string `json:"address"`
 	Name          string `json:"name"`
 	WhileExpr     string `json:"while_expr"`
@@ -106,6 +109,7 @@ type PlanNeuronEmit struct {
 }
 
 type PlanNeuronNode struct {
+	ModulePath        string            `json:"module_path,omitempty"`
 	Address           string            `json:"address"`
 	Name              string            `json:"name"`
 	KeyBy             KeyType           `json:"key_by"`
@@ -122,7 +126,19 @@ type PlanEdge struct {
 	Kind string `json:"kind"` // "event" | "state" | "retire".
 }
 
+// PlanSourceFile preserves original module source for the observation surface.
+type PlanSourceFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// PlanModuleMetadata is optional for plans compiled without modules.
+type PlanModuleMetadata struct {
+	ExpandedSourceFiles []PlanSourceFile `json:"expanded_source_files,omitempty"`
+}
+
 type CompiledPlan struct {
+	PlanModuleMetadata
 	FormatVersion     int                    `json:"format_version"`
 	PlanRevision      string                 `json:"plan_revision"`
 	NibRequired       bool                   `json:"nib_required"`

@@ -1,6 +1,7 @@
 package lang
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -32,18 +33,22 @@ var (
 
 // ValidateOptions controls which execution classes are available.
 type ValidateOptions struct {
-	NibEnabled bool
+	NibEnabled     bool
+	ModuleResolver ModuleResolver
+	Context        context.Context
 }
 
 // ValidatedModule holds the compiler front end's decoded configuration.
 type ValidatedModule struct {
-	Loaded    LoadedConfig
-	Nerv      *NervBlock
-	Providers []ProviderBlock
-	External  ExternalBlocks
-	Kernel    KernelBlocks
-	Locals    map[string]hcl.Expression
-	Symbols   *SymbolTable
+	Loaded              LoadedConfig
+	Nerv                *NervBlock
+	Providers           []ProviderBlock
+	External            ExternalBlocks
+	Kernel              KernelBlocks
+	Locals              map[string]hcl.Expression
+	Symbols             *SymbolTable
+	ModulePaths         map[string]string
+	ExpandedSourceFiles []PlanSourceFile
 }
 
 // CheckStaticGates checks the model, purity, offload, credential, and merge rules.
