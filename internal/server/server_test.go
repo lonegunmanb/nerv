@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -511,6 +512,8 @@ func probePulseRoutes(t *testing.T) {
 		"index.html":         {Data: []byte(index)},
 		"assets/app.js":      {Data: []byte(js)},
 		"api/v1/nonexistent": {Data: []byte("private static shadow")},
+		"outside-secret":     {Data: []byte("OUTSIDE_SENTINEL_DO_NOT_SERVE")},
+		"assets/escape":      {Data: []byte("../../outside-secret"), Mode: fs.ModeSymlink},
 	}})
 	ts := pulseHTTP(t, srv, srv)
 	client := ts.Client()
@@ -546,6 +549,48 @@ func probePulseRoutes(t *testing.T) {
 			}
 		})
 	}
+
+	// Send raw request targets so net/http's client URL handling cannot erase dot segments.
+	for _, target := range []string{
+		"/../outside-secret",
+		"/assets/%2e%2e/outside-secret",
+		"/assets/escape",
+	} {
+		t.Run("hostile static path "+target, func(t *testing.T) {
+			r := rawPulseRequest(t, ts, target)
+			skipStubHTTP(t, r.status, string(r.body))
+			if strings.Contains(string(r.body), "OUTSIDE_SENTINEL_DO_NOT_SERVE") {
+				t.Fatalf("hostile path %q exposed outside sentinel: status=%d body=%q", target, r.status, r.body)
+			}
+			if r.status != http.StatusNotFound && !(r.status == http.StatusOK && string(r.body) == index) {
+				t.Fatalf("hostile path %q: status=%d body=%q; want 404 or safe SPA fallback", target, r.status, r.body)
+			}
+		})
+	}
+}
+
+func rawPulseRequest(t *testing.T, ts *httptest.Server, target string) pulseHTTPResult {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target, ts.Listener.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL, nil)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pulseHTTPResult{status: resp.StatusCode, header: resp.Header, body: body}
 }
 
 func probePulseCLI(t *testing.T) {
@@ -721,6 +766,7 @@ func TestServerWSPermissionRechecks(t *testing.T) {
 type gatedPulseStore struct {
 	store.Store
 	fail    atomic.Bool
+	block   atomic.Bool
 	reads   atomic.Int32
 	entered chan struct{}
 	release chan struct{}
@@ -729,13 +775,15 @@ type gatedPulseStore struct {
 
 func (s *gatedPulseStore) GetDirectory(ctx context.Context, path string) (store.DirectoryRecord, bool, error) {
 	s.reads.Add(1)
-	if s.fail.Load() && path == "/ops/ci" {
+	if (s.fail.Load() || s.block.Load()) && path == "/ops/ci" {
 		s.once.Do(func() { close(s.entered) })
 		select {
 		case <-ctx.Done():
 			return store.DirectoryRecord{}, false, ctx.Err()
 		case <-s.release:
-			return store.DirectoryRecord{}, false, errors.New("directory backend unavailable")
+			if s.fail.Load() {
+				return store.DirectoryRecord{}, false, errors.New("directory backend unavailable")
+			}
 		}
 	}
 	return s.Store.GetDirectory(ctx, path)
@@ -795,5 +843,41 @@ func TestServerWSPublishFaultAndClose(t *testing.T) {
 	h.Publish(t.Context(), pulseEvent("/ops/ci", "after-close"))
 	if got := st.reads.Load(); got != reads {
 		t.Fatalf("Publish after Close read the store: before=%d after=%d", reads, got)
+	}
+}
+
+func TestServerWSPublishCloseOverlap(t *testing.T) {
+	t.Parallel()
+	st := &gatedPulseStore{Store: pulseStore(t), entered: make(chan struct{}), release: make(chan struct{})}
+	srv := server.New(server.ServerConfig{Store: st, Auth: pulseAuth(true)})
+	ts := pulseHTTP(t, srv, srv)
+	conn := assertPulseUpgrade(t, ts.URL, "", nil, http.StatusSwitchingProtocols, "")
+	pingPulse(t, conn)
+
+	st.block.Store(true)
+	publishDone := make(chan struct{})
+	go func() {
+		srv.Hub().Publish(context.Background(), pulseEvent("/ops/ci", "in-flight-close"))
+		close(publishDone)
+	}()
+	awaitPulseSignal(t, st.entered, "Publish reached gated GetDirectory")
+
+	closeStarted := make(chan struct{})
+	closeDone := make(chan struct{})
+	go func() {
+		close(closeStarted)
+		srv.Hub().Close()
+		close(closeDone)
+	}()
+	awaitPulseSignal(t, closeStarted, "hub Close started during gated Publish")
+	close(st.release)
+	awaitPulseSignal(t, publishDone, "in-flight Publish returned after Store release")
+	awaitPulseSignal(t, closeDone, "hub Close returned after gated Publish release")
+	assertPulseSocketClose(t, conn, websocket.StatusGoingAway)
+
+	reads := st.reads.Load()
+	srv.Hub().Publish(context.Background(), pulseEvent("/ops/ci", "after-overlap-close"))
+	if got := st.reads.Load(); got != reads {
+		t.Fatalf("Publish after overlapping Close read the Store: before=%d after=%d", reads, got)
 	}
 }
