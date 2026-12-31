@@ -35,3 +35,10 @@ go.work.sum
 .cache/
 
 tools/tla/tla2tools.jar
+
+# WebUI dependencies and generated assets; keep the placeholder dist/index.html.
+/web/node_modules/
+/internal/webui/dist/assets/
+/internal/webui/dist/*.js
+/internal/webui/dist/*.css
+/internal/webui/dist/*.map
