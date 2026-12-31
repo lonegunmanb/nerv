@@ -3,6 +3,7 @@ module github.com/lonegunmanb/nerv
 go 1.27
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/hashicorp/hcl/v2 v2.26.0
 	github.com/lonegunmanb/golden v0.0.0-20261125162047-059cc8cb0d1d
 	github.com/spf13/cobra v1.10.2

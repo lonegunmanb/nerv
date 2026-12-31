@@ -1,6 +1,7 @@
 package lang
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -32,18 +33,22 @@ var (
 
 // ValidateOptions controls which execution classes are available.
 type ValidateOptions struct {
-	NibEnabled bool
+	NibEnabled     bool
+	ModuleResolver ModuleResolver
+	Context        context.Context
 }
 
 // ValidatedModule holds the compiler front end's decoded configuration.
 type ValidatedModule struct {
-	Loaded    LoadedConfig
-	Nerv      *NervBlock
-	Providers []ProviderBlock
-	External  ExternalBlocks
-	Kernel    KernelBlocks
-	Locals    map[string]hcl.Expression
-	Symbols   *SymbolTable
+	Loaded              LoadedConfig
+	Nerv                *NervBlock
+	Providers           []ProviderBlock
+	External            ExternalBlocks
+	Kernel              KernelBlocks
+	Locals              map[string]hcl.Expression
+	Symbols             *SymbolTable
+	ModulePaths         map[string]string
+	ExpandedSourceFiles []PlanSourceFile
 }
 
 // CheckStaticGates checks the model, purity, offload, credential, and merge rules.
@@ -59,8 +64,15 @@ func CheckStaticGates(mod ValidatedModule, opts ValidateOptions) hcl.Diagnostics
 
 // ValidateModule decodes and checks a loaded configuration.
 func ValidateModule(loaded LoadedConfig, reg *SchemaRegistry, opts ValidateOptions) (ValidatedModule, hcl.Diagnostics) {
-	mod, decodeDiags := decodeValidatedModule(loaded, reg)
-	diags := slices.Clone(decodeDiags)
+	flat, modulePaths, sources, expandDiags := ExpandModules(loaded, opts)
+	if expandDiags.HasErrors() {
+		return ValidatedModule{Loaded: flat, ModulePaths: modulePaths, ExpandedSourceFiles: sources}, sortModuleDiagnostics(slices.Clone(expandDiags))
+	}
+	mod, decodeDiags := decodeValidatedModule(flat, reg)
+	mod.ModulePaths = modulePaths
+	mod.ExpandedSourceFiles = sources
+	diags := slices.Clone(expandDiags)
+	diags = append(diags, decodeDiags...)
 	if !decodeDiags.HasErrors() {
 		sym, symDiags := BuildSymbolTable(mod.External, mod.Kernel, mod.Locals)
 		mod.Symbols = sym
@@ -69,7 +81,7 @@ func ValidateModule(loaded LoadedConfig, reg *SchemaRegistry, opts ValidateOptio
 	}
 	diags = append(diags, CheckStaticGates(mod, opts)...)
 	if decodeDiags.HasErrors() {
-		diags = append(diags, partialOffloadDiagnostics(loaded, mod.External, reg, opts)...)
+		diags = append(diags, partialOffloadDiagnostics(flat, mod.External, reg, opts)...)
 	}
 	return mod, sortModuleDiagnostics(diags)
 }

@@ -44,6 +44,7 @@ type PlanRequireSpec struct {
 }
 
 type PlanExternalNode struct {
+	ModulePath     string               `json:"module_path,omitempty"`
 	Address        string               `json:"address"`
 	Kind           BlockKind            `json:"kind"`
 	TypeName       string               `json:"type_name"`
@@ -55,6 +56,7 @@ type PlanExternalNode struct {
 	WhenExpr       string               `json:"when_expr,omitempty"`
 	Model          string               `json:"model,omitempty"`
 	TimeoutNS      int64                `json:"timeout_ns,omitempty"`
+	CooldownNS     int64                `json:"cooldown_ns,omitempty"`
 	PollIntervalNS int64                `json:"poll_interval_ns,omitempty"`
 	Require        *PlanRequireSpec     `json:"require,omitempty"`
 	Attrs          map[string]string    `json:"attrs"`
@@ -73,16 +75,18 @@ type PlanGateGC struct {
 }
 
 type PlanGateNode struct {
-	Address string            `json:"address"`
-	Name    string            `json:"name"`
-	KeyBy   KeyType           `json:"key_by"`
-	OnSlots []PlanGateOnSlot  `json:"on_slots"`
-	Merge   map[string]string `json:"merge"`
-	Derived map[string]string `json:"derived"`
-	GC      *PlanGateGC       `json:"gc,omitempty"`
+	ModulePath string            `json:"module_path,omitempty"`
+	Address    string            `json:"address"`
+	Name       string            `json:"name"`
+	KeyBy      KeyType           `json:"key_by"`
+	OnSlots    []PlanGateOnSlot  `json:"on_slots"`
+	Merge      map[string]string `json:"merge"`
+	Derived    map[string]string `json:"derived"`
+	GC         *PlanGateGC       `json:"gc,omitempty"`
 }
 
 type PlanTimeoutNode struct {
+	ModulePath    string `json:"module_path,omitempty"`
 	Address       string `json:"address"`
 	Name          string `json:"name"`
 	WhileExpr     string `json:"while_expr"`
@@ -105,6 +109,7 @@ type PlanNeuronEmit struct {
 }
 
 type PlanNeuronNode struct {
+	ModulePath        string            `json:"module_path,omitempty"`
 	Address           string            `json:"address"`
 	Name              string            `json:"name"`
 	KeyBy             KeyType           `json:"key_by"`
@@ -121,7 +126,19 @@ type PlanEdge struct {
 	Kind string `json:"kind"` // "event" | "state" | "retire".
 }
 
+// PlanSourceFile preserves original module source for the observation surface.
+type PlanSourceFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// PlanModuleMetadata is optional for plans compiled without modules.
+type PlanModuleMetadata struct {
+	ExpandedSourceFiles []PlanSourceFile `json:"expanded_source_files,omitempty"`
+}
+
 type CompiledPlan struct {
+	PlanModuleMetadata
 	FormatVersion     int                    `json:"format_version"`
 	PlanRevision      string                 `json:"plan_revision"`
 	NibRequired       bool                   `json:"nib_required"`
@@ -141,6 +158,9 @@ type CompiledPlan struct {
 
 // CompileDir loads, validates, and compiles a directory of nerv source files.
 func CompileDir(ctx context.Context, dir string, reg *SchemaRegistry, opts ValidateOptions) (*CompiledPlan, hcl.Diagnostics, error) {
+	if ctx != nil {
+		opts.Context = ctx
+	}
 	loaded, loadDiags, err := LoadDirectory(ctx, dir)
 	if err != nil {
 		return nil, loadDiags, err
@@ -245,21 +265,43 @@ func buildPlanDTOs(mod ValidatedModule) (*CompiledPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	for i := range signals {
+		signals[i].ModulePath = mod.ModulePaths[signals[i].Address]
+	}
+	for i := range judges {
+		judges[i].ModulePath = mod.ModulePaths[judges[i].Address]
+	}
+	for i := range tasks {
+		tasks[i].ModulePath = mod.ModulePaths[tasks[i].Address]
+	}
+	for i := range reflexes {
+		reflexes[i].ModulePath = mod.ModulePaths[reflexes[i].Address]
+	}
+	for i := range gates {
+		gates[i].ModulePath = mod.ModulePaths[gates[i].Address]
+	}
+	for i := range timeouts {
+		timeouts[i].ModulePath = mod.ModulePaths[timeouts[i].Address]
+	}
+	for i := range neurons {
+		neurons[i].ModulePath = mod.ModulePaths[neurons[i].Address]
+	}
 	return &CompiledPlan{
-		FormatVersion:     PlanFormatVersion,
-		NibRequired:       requiresNib(mod),
-		RequiredProviders: buildPlanRequiredProviders(mod.Nerv),
-		Providers:         providers,
-		RetireRules:       retireRules,
-		Signals:           signals,
-		Judges:            judges,
-		Tasks:             tasks,
-		Reflexes:          reflexes,
-		Gates:             gates,
-		Timeouts:          timeouts,
-		Neurons:           neurons,
-		Locals:            locals,
-		Edges:             make([]PlanEdge, 0),
+		PlanModuleMetadata: PlanModuleMetadata{ExpandedSourceFiles: mod.ExpandedSourceFiles},
+		FormatVersion:      PlanFormatVersion,
+		NibRequired:        requiresNib(mod),
+		RequiredProviders:  buildPlanRequiredProviders(mod.Nerv),
+		Providers:          providers,
+		RetireRules:        retireRules,
+		Signals:            signals,
+		Judges:             judges,
+		Tasks:              tasks,
+		Reflexes:           reflexes,
+		Gates:              gates,
+		Timeouts:           timeouts,
+		Neurons:            neurons,
+		Locals:             locals,
+		Edges:              make([]PlanEdge, 0),
 	}, nil
 }
 
@@ -435,6 +477,10 @@ func buildPlanExternalNode(block ExternalBlock, filesByPath map[string][]byte) (
 	if block.PollIntervalSet {
 		pollIntervalNS = block.PollInterval.Nanoseconds()
 	}
+	var cooldownNS int64
+	if block.CooldownSet {
+		cooldownNS = block.Cooldown.Nanoseconds()
+	}
 	return PlanExternalNode{
 		Address:        block.Address(),
 		Kind:           block.Kind,
@@ -447,6 +493,7 @@ func buildPlanExternalNode(block ExternalBlock, filesByPath map[string][]byte) (
 		WhenExpr:       whenExpr,
 		Model:          block.Model,
 		TimeoutNS:      timeoutNS,
+		CooldownNS:     cooldownNS,
 		PollIntervalNS: pollIntervalNS,
 		Require:        require,
 		Attrs:          attrs,

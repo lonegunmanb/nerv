@@ -31,6 +31,8 @@ const (
 )
 
 type RequireSnapshot struct {
+	Cooldown         time.Duration     `json:"cooldown,omitempty"`
+	LastSucceededAt  *time.Time        `json:"last_succeeded_at,omitempty"`
 	ActiveAuthzEpoch uint64            `json:"active_authz_epoch"`
 	RuleRevoked      bool              `json:"rule_revoked"`
 	ConditionMet     bool              `json:"condition_met"`
@@ -39,27 +41,29 @@ type RequireSnapshot struct {
 }
 
 type ReflexState struct {
-	Phase         ReflexPhase             `json:"phase"`
-	OperationID   string                  `json:"operation_id"`
-	Mode          IdempotencyMode         `json:"mode"`
-	Causal        protocol.CausalEnvelope `json:"causal"`
-	Revoked       bool                    `json:"revoked"`
-	MinAuthzEpoch uint64                  `json:"min_authz_epoch"`
-	RemoteRef     string                  `json:"remote_ref,omitempty"`
-	Attempt       uint64                  `json:"attempt"`
-	LastError     string                  `json:"last_error,omitempty"`
-	UpdatedAt     *time.Time              `json:"updated_at,omitempty"`
+	Phase           ReflexPhase             `json:"phase"`
+	OperationID     string                  `json:"operation_id"`
+	Mode            IdempotencyMode         `json:"mode"`
+	Causal          protocol.CausalEnvelope `json:"causal"`
+	Revoked         bool                    `json:"revoked"`
+	MinAuthzEpoch   uint64                  `json:"min_authz_epoch"`
+	RemoteRef       string                  `json:"remote_ref,omitempty"`
+	Attempt         uint64                  `json:"attempt"`
+	LastError       string                  `json:"last_error,omitempty"`
+	UpdatedAt       *time.Time              `json:"updated_at,omitempty"`
+	LastSucceededAt *time.Time              `json:"last_succeeded_at,omitempty"`
 }
 
 type DecisionKind string
 
 const (
-	DecisionNoOp          DecisionKind = "NOOP"
-	DecisionExecute       DecisionKind = "EXECUTE"
-	DecisionReconcile     DecisionKind = "RECONCILE"
-	DecisionEmitSucceeded DecisionKind = "EMIT_SUCCEEDED"
-	DecisionAbort         DecisionKind = "ABORT"
-	DecisionManualReview  DecisionKind = "MANUAL_REVIEW"
+	DecisionNoOp               DecisionKind = "NOOP"
+	DecisionExecute            DecisionKind = "EXECUTE"
+	DecisionReconcile          DecisionKind = "RECONCILE"
+	DecisionEmitSucceeded      DecisionKind = "EMIT_SUCCEEDED"
+	DecisionAbort              DecisionKind = "ABORT"
+	DecisionManualReview       DecisionKind = "MANUAL_REVIEW"
+	DecisionSuppressedCooldown DecisionKind = "SUPPRESSED_COOLDOWN"
 )
 
 type ReflexDecision struct {
@@ -112,7 +116,26 @@ func (s ReflexState) Clone() ReflexState {
 		stamp := *s.UpdatedAt
 		next.UpdatedAt = &stamp
 	}
+	if s.LastSucceededAt != nil {
+		stamp := *s.LastSucceededAt
+		next.LastSucceededAt = &stamp
+	}
 	return next
+}
+
+// CheckCooldown reports whether a reflex activation is inside its deterministic logical-time cooldown window.
+func CheckCooldown(lastSucceededAt *time.Time, cooldown time.Duration, logicalNow time.Time) (bool, time.Duration) {
+	if cooldown <= 0 || lastSucceededAt == nil || logicalNow.IsZero() {
+		return false, 0
+	}
+	elapsed := logicalNow.UTC().Sub(lastSucceededAt.UTC())
+	if elapsed < 0 {
+		return true, cooldown
+	}
+	if elapsed < cooldown {
+		return true, cooldown - elapsed
+	}
+	return false, 0
 }
 
 func EvaluateAndDispatch(cur ReflexState, causal protocol.CausalEnvelope, mode IdempotencyMode, req RequireSnapshot, logicalNow time.Time) (ReflexState, ReflexDecision, error) {
@@ -132,7 +155,23 @@ func EvaluateAndDispatch(cur ReflexState, causal protocol.CausalEnvelope, mode I
 	if normalized.Phase != PhaseIdle {
 		return normalized, ReflexDecision{Kind: DecisionNoOp}, nil
 	}
-	if reason := requireFailureReason(cur, causal, req); reason != "" {
+	if reason := authzFailureReason(cur, causal, req); reason != "" {
+		next := normalized
+		next.Phase = PhaseAborted
+		next.OperationID = causal.OperationID
+		next.Causal = causal
+		next.UpdatedAt = &now
+		return next, ReflexDecision{Kind: DecisionAbort, Reason: reason}, nil
+	}
+	if suppressed, _ := CheckCooldown(req.LastSucceededAt, req.Cooldown, now); suppressed {
+		next := normalized
+		next.Phase = PhaseAborted
+		next.OperationID = causal.OperationID
+		next.Causal = causal
+		next.UpdatedAt = &now
+		return next, ReflexDecision{Kind: DecisionSuppressedCooldown, Reason: "suppressed_cooldown"}, nil
+	}
+	if reason := conditionFailureReason(req); reason != "" {
 		next := normalized
 		next.Phase = PhaseAborted
 		next.OperationID = causal.OperationID
@@ -182,6 +221,7 @@ func OnReceipt(cur ReflexState, receipt ReceiptInput, logicalNow time.Time) (Ref
 	case OutcomeSucceeded:
 		next.Phase = PhaseSucceeded
 		next.RemoteRef = receipt.RemoteRef
+		next.LastSucceededAt = &now
 		decision = ReflexDecision{Kind: DecisionEmitSucceeded}
 	case OutcomeConflict:
 		next.Phase = PhaseAborted
@@ -227,6 +267,7 @@ func OnReconcileResult(cur ReflexState, res ReconcileInput, logicalNow time.Time
 	case ReconcileConfirmedSucceeded:
 		next.Phase = PhaseSucceeded
 		next.RemoteRef = res.RemoteRef
+		next.LastSucceededAt = &now
 		decision = ReflexDecision{Kind: DecisionEmitSucceeded}
 	case ReconcileConfirmedNotExecuted:
 		decision = reduceNotExecutedReconcile(&next, cur.Mode, cur.Revoked)
@@ -311,12 +352,16 @@ func validReconcileOutcome(outcome ReconcileOutcome) bool {
 	}
 }
 
-func requireFailureReason(cur ReflexState, causal protocol.CausalEnvelope, req RequireSnapshot) string {
+func authzFailureReason(cur ReflexState, causal protocol.CausalEnvelope, req RequireSnapshot) string {
 	if cur.Revoked || req.RuleRevoked || req.ActiveAuthzEpoch == 0 ||
 		causal.AuthzEpoch != req.ActiveAuthzEpoch ||
 		(cur.MinAuthzEpoch > 0 && causal.AuthzEpoch < cur.MinAuthzEpoch) {
 		return reasonAuthzRevokedOrStale
 	}
+	return ""
+}
+
+func conditionFailureReason(req RequireSnapshot) string {
 	if !req.ConditionMet {
 		return reasonConditionFalse
 	}

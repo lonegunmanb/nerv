@@ -239,7 +239,7 @@ func (f watchFixture) seedActive(t *testing.T, id string) store.UnitRecord {
 	writeFile(t, path, watchChain)
 	rec := store.UnitRecord{
 		UnitID: id, PlanRevision: f.compile(t, id, watchChain).PlanRevision, SourcePath: path,
-		Status: store.UnitStatusActive, AuthzEpoch: 7, CreatedAt: watchTime(), UpdatedAt: watchTime(),
+		Status: store.UnitStatusActive, AuthzEpoch: 7, CreatedAt: watchTime(), UpdatedAt: watchTime(), DirPath: "/",
 	}
 	must(t, f.units.UpsertUnit(t.Context(), rec))
 	return rec
@@ -360,7 +360,7 @@ func testLoaderOwnedRow(t *testing.T) {
 	must(t, err)
 	path := f.path("active", id)
 	want := store.UnitRecord{UnitID: id, SourcePath: path, PlanRevision: plan.PlanRevision,
-		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: loaderTime, UpdatedAt: loaderTime}
+		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: loaderTime, UpdatedAt: loaderTime, DirPath: "/"}
 	assertBytes(t, path, watchChain)
 	assertUnitRecord(t, f, want)
 	assertEntry(t, entry, want)
@@ -1307,7 +1307,7 @@ func assertActiveAdd(t *testing.T, f watchFixture, id string, got watch.WatchEnt
 	t.Helper()
 	path := f.path("active", id)
 	want := store.UnitRecord{UnitID: id, PlanRevision: revision, Status: store.UnitStatusActive, SourcePath: path,
-		CreatedAt: watchTime(), UpdatedAt: watchTime(), AuthzEpoch: 1}
+		CreatedAt: watchTime(), UpdatedAt: watchTime(), AuthzEpoch: 1, DirPath: "/"}
 	assertBytes(t, path, watchChain)
 	assertAbsent(t, f.path("archived", id))
 	if rec := getUnit(t, f, id); !reflect.DeepEqual(rec, want) {
@@ -1322,6 +1322,8 @@ func assertEntry(t *testing.T, got watch.WatchEntry, rec store.UnitRecord) {
 		UnitID: rec.UnitID, PlanRevision: rec.PlanRevision, Status: rec.Status, SourcePath: rec.SourcePath,
 		RetireReason: rec.RetireReason, AuthzEpoch: rec.AuthzEpoch, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt, ArchivedAt: rec.ArchivedAt,
 	}
+	// Legacy cases check the original entry fields; mirrored cases assert directory metadata separately.
+	got.DirPath, got.Visibility = "", ""
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("watch entry = %+v, want %+v", got, want)
 	}
@@ -2239,4 +2241,194 @@ func writeArchiveMeta(t *testing.T, path, reason string, at time.Time) string {
 	raw = append(raw, '\n')
 	writeFile(t, path, string(raw))
 	return string(raw)
+}
+
+func TestWatchManager_MirroredDirectoryAdversarial(t *testing.T) {
+	// Probe 1: move a loaded watch, sync again, then archive it without reloading it during the move.
+	// Probe 2: reject duplicate IDs across paths in both a fresh and an already loaded manager.
+	// Probe 3: inspect files and store rows independently of the manager's returned entries.
+	// Probe 4: replay archive after a simulated crash and check rejection leaves moved state intact.
+	// Probe 5: feed real HCL files to the offline and online manager constructors.
+	t.Parallel()
+	t.Run("offline_add", func(t *testing.T) { testMirroredAdd(t, false) })
+	t.Run("online_add_preserves_loader_row", func(t *testing.T) { testMirroredAdd(t, true) })
+	t.Run("fresh_conflict", func(t *testing.T) { testMirroredConflict(t, false) })
+	t.Run("already_loaded_conflict", func(t *testing.T) { testMirroredConflict(t, true) })
+	t.Run("archive", func(t *testing.T) { testMirroredArchive(t, false) })
+	t.Run("crash_archive", func(t *testing.T) { testMirroredArchive(t, true) })
+	t.Run("move", testMirroredMove)
+}
+
+func testMirroredAdd(t *testing.T, online bool) {
+	t.Helper()
+	f := newFixture(t)
+	const id = "mirrored"
+	const dir = "/ops/ci"
+	wantPath := f.path(filepath.Join("active", "ops", "ci"), id)
+	source := f.source(t, id+hclSuffix, watchChain)
+	plan := f.compile(t, id, watchChain)
+	var loader watch.UnitLoader
+	want := store.UnitRecord{UnitID: id, PlanRevision: plan.PlanRevision, SourcePath: wantPath, Status: store.UnitStatusActive,
+		DirPath: dir, Visibility: store.VisibilityInternal, AuthzEpoch: 1, CreatedAt: watchTime(), UpdatedAt: watchTime()}
+	if online {
+		want.CreatedAt = watchTime().Add(-time.Hour)
+		want.AuthzEpoch = 17
+		loader = &loaderSpy{onLoad: func(ctx context.Context, call loadCall) error {
+			row := want
+			row.DirPath, row.Visibility = "/", store.VisibilityPrivate
+			row.UnitID, row.SourcePath, row.PlanRevision = call.id, call.path, call.plan.PlanRevision
+			return f.units.UpsertUnit(ctx, row)
+		}}
+	}
+	m := newManager(t, watch.ManagerOptions{RootDir: f.root, Units: f.units, Dirs: f.units, Registry: f.registry, Loader: loader, Now: watchTime})
+	assertAbsent(t, wantPath)
+	assertNoUnit(t, f, id)
+	entry, err := m.AddWithOptions(t.Context(), watch.AddOptions{SourcePath: source, UnitID: id, DirPath: dir + "/", Visibility: want.Visibility})
+	must(t, err)
+	assertBytes(t, wantPath, watchChain)
+	assertAbsent(t, f.path("active", id))
+	assertUnitRecord(t, f, want)
+	assertMirroredEntry(t, entry, want)
+	entries, err := f.manager(t, nil).List(t.Context())
+	must(t, err)
+	assertIDs(t, entries, id)
+	assertMirroredEntry(t, entries[0], want)
+}
+
+func testMirroredConflict(t *testing.T, alreadyLoaded bool) {
+	t.Helper()
+	f := newFixture(t)
+	loader := mirroredLoader(f)
+	m := f.manager(t, loader)
+	const id = "dupe"
+	first := f.path(filepath.Join("active", "a"), id)
+	duplicate := f.path(filepath.Join("active", "b"), id)
+	valid := f.path(filepath.Join("active", "c"), "valid")
+	writeFile(t, first, watchChain)
+	if alreadyLoaded {
+		_, err := m.SyncActive(t.Context())
+		must(t, err)
+	}
+	writeFile(t, duplicate, watchChain+"\n# different source\n")
+	writeFile(t, valid, watchChain)
+	_, err := m.SyncActive(t.Context())
+	if !errors.Is(err, watch.ErrWatchAlreadyExists) {
+		t.Fatalf("cross-directory duplicate: got %v, want %v", err, watch.ErrWatchAlreadyExists)
+	}
+	for id, path := range map[string]string{id: first, "valid": valid} {
+		rec := getUnit(t, f, id)
+		wantDir := "/" + filepath.Base(filepath.Dir(path))
+		if rec.SourcePath != path || rec.DirPath != wantDir || rec.Visibility != store.VisibilityPrivate || rec.AuthzEpoch != 17 || !rec.CreatedAt.Equal(watchTime().Add(-time.Hour)) {
+			t.Fatalf("existing/valid unit %q metadata not preserved: %+v", id, rec)
+		}
+	}
+	assertLoadPaths(t, loader, first, valid)
+	assertBytes(t, first, watchChain)
+	assertBytes(t, duplicate, watchChain+"\n# different source\n")
+}
+
+func mirroredLoader(f watchFixture) *loaderSpy {
+	return &loaderSpy{onLoad: func(ctx context.Context, call loadCall) error {
+		return f.units.UpsertUnit(ctx, store.UnitRecord{UnitID: call.id, PlanRevision: call.plan.PlanRevision,
+			SourcePath: call.path, Status: store.UnitStatusActive, AuthzEpoch: 17, Visibility: store.VisibilityPrivate,
+			CreatedAt: watchTime().Add(-time.Hour), UpdatedAt: watchTime()})
+	}}
+}
+
+func seedMirroredWatch(t *testing.T, f watchFixture, id string) store.UnitRecord {
+	t.Helper()
+	path := f.path(filepath.Join("active", "ops", "ci"), id)
+	writeFile(t, path, watchChain)
+	row := store.UnitRecord{UnitID: id, DirPath: "/ops/ci", SourcePath: path, PlanRevision: f.compile(t, id, watchChain).PlanRevision,
+		Status: store.UnitStatusActive, AuthzEpoch: 17, Visibility: store.VisibilityPrivate,
+		CreatedAt: watchTime().Add(-time.Hour), UpdatedAt: watchTime().Add(-time.Minute)}
+	must(t, f.units.UpsertUnit(t.Context(), row))
+	return row
+}
+
+func testMirroredArchive(t *testing.T, crash bool) {
+	t.Helper()
+	f := newFixture(t)
+	before := seedMirroredWatch(t, f, "finish")
+	loader := &loaderSpy{}
+	m := f.manager(t, loader)
+	const reason = "completed"
+	if crash {
+		must(t, f.units.ArchiveUnit(t.Context(), before.UnitID, reason, watchTime()))
+		_, err := m.SyncActive(t.Context())
+		must(t, err)
+	} else {
+		must(t, m.Archive(t.Context(), before.UnitID, reason))
+	}
+	assertLoads(t, loader)
+	assertAbsent(t, filepath.Join(f.root, "active", "ops"))
+	info, err := os.Stat(filepath.Join(f.root, "active"))
+	must(t, err)
+	if !info.IsDir() {
+		t.Fatalf("active root was not preserved: %v", info)
+	}
+	assertArchived(t, f, m, before, reason, watchTime())
+	_, err = f.manager(t, loader).SyncActive(t.Context())
+	must(t, err)
+	assertLoads(t, loader)
+	assertArchived(t, f, m, before, reason, watchTime())
+}
+
+func testMirroredMove(t *testing.T) {
+	t.Helper()
+	f := newFixture(t)
+	loader := mirroredLoader(f)
+	m := f.manager(t, loader)
+	before := seedMirroredWatch(t, f, "move")
+	// Keep the seeded metadata intact when the loader loads this watch from disk.
+	loader.onLoad = func(context.Context, loadCall) error { return nil }
+	_, err := m.SyncActive(t.Context())
+	must(t, err)
+	assertUnitRecord(t, f, before)
+	entry, err := m.MoveUnit(t.Context(), before.UnitID, "/ops/sofa")
+	must(t, err)
+	want := before
+	want.DirPath, want.SourcePath, want.UpdatedAt = "/ops/sofa", f.path(filepath.Join("active", "ops", "sofa"), before.UnitID), watchTime()
+	assertMirroredEntry(t, entry, want)
+	assertUnitRecord(t, f, want)
+	assertBytes(t, want.SourcePath, watchChain)
+	assertAbsent(t, filepath.Dir(before.SourcePath))
+	_, err = m.SyncActive(t.Context())
+	must(t, err)
+	assertLoadPaths(t, loader, before.SourcePath)
+	_, err = m.MoveUnit(t.Context(), before.UnitID, "../bad")
+	if err == nil {
+		t.Fatal("accepted a directory outside active root")
+	}
+	assertUnitRecord(t, f, want)
+	assertBytes(t, want.SourcePath, watchChain)
+	must(t, m.Archive(t.Context(), before.UnitID, "finished"))
+	archived := getUnit(t, f, before.UnitID)
+	_, err = m.MoveUnit(t.Context(), before.UnitID, "/new")
+	if err == nil {
+		t.Fatal("moved an archived watch")
+	}
+	assertUnitRecord(t, f, archived)
+	assertBytes(t, f.path("archived", before.UnitID), watchChain)
+	assertAbsent(t, filepath.Join(f.root, "active", "new"))
+}
+
+func assertMirroredEntry(t *testing.T, entry watch.WatchEntry, row store.UnitRecord) {
+	t.Helper()
+	if entry.DirPath != row.DirPath || entry.Visibility != row.Visibility {
+		t.Fatalf("entry directory/visibility = %q/%q; want %q/%q", entry.DirPath, entry.Visibility, row.DirPath, row.Visibility)
+	}
+	assertEntry(t, entry, row)
+}
+
+func assertLoadPaths(t *testing.T, loader *loaderSpy, want ...string) {
+	t.Helper()
+	calls := loader.calls()
+	got := make([]string, 0, len(calls))
+	for _, call := range calls {
+		got = append(got, call.path)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("load paths = %q, want %q", got, want)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,11 +18,14 @@ import (
 
 	reflexgen "github.com/lonegunmanb/nerv/internal/actor/gen/reflex"
 	"github.com/lonegunmanb/nerv/internal/actorrt"
+	"github.com/lonegunmanb/nerv/internal/authz"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/runtime/engine"
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/runtime/watch"
+	"github.com/lonegunmanb/nerv/internal/server"
 	"github.com/lonegunmanb/nerv/internal/store"
+	"github.com/lonegunmanb/nerv/internal/webui"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
 	"github.com/spf13/cobra"
 )
@@ -51,6 +55,9 @@ func newServerCmd(opts Options) *cobra.Command {
 	cmd.Flags().Bool("nib", false, "Allow rules requiring the nib adapter")
 	cmd.Flags().String("origin-id", "nerv", "Origin ID used for echo-guard markers")
 	cmd.Flags().StringSlice("trusted-bot-id", nil, "Trusted bot sender IDs for echo filtering")
+	cmd.Flags().String("listen", "", "HTTP/WS listen address (empty keeps headless mode)")
+	cmd.Flags().StringSlice("api-token", nil, "Static API tokens in token:type:id form")
+	cmd.Flags().Bool("allow-remote-dev", false, "Allow non-loopback --dev listeners")
 	return cmd
 }
 
@@ -64,6 +71,10 @@ type serverConfig struct {
 	nib               bool
 	originID          string
 	trustedBots       []string
+	listen            string
+	allowRemoteDev    bool
+	apiTokens         []server.TokenEntry
+	devMode           bool
 }
 
 type serverRuntime struct {
@@ -72,6 +83,23 @@ type serverRuntime struct {
 	collectors *local.LocalCollectorHost
 	loader     *planAwareUnitLoader
 	schemas    *lang.SchemaRegistry
+	retireMu   sync.RWMutex
+	retireHook func(context.Context, string, string)
+}
+
+func (r *serverRuntime) setRetireHook(hook func(context.Context, string, string)) {
+	r.retireMu.Lock()
+	r.retireHook = hook
+	r.retireMu.Unlock()
+}
+
+func (r *serverRuntime) publishRetired(ctx context.Context, unitID, reason string) {
+	r.retireMu.RLock()
+	hook := r.retireHook
+	r.retireMu.RUnlock()
+	if hook != nil {
+		hook(ctx, unitID, reason)
+	}
 }
 
 type serverComponents struct {
@@ -108,25 +136,9 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 	if err != nil {
 		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	watchSyncInterval, err := cmd.Flags().GetDuration("watch-sync-interval")
+	intervals, err := parseServerIntervals(cmd)
 	if err != nil {
-		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
-	}
-	if watchSyncInterval <= 0 {
-		return serverConfig{}, &ExitError{
-			Code: ExitUsageOrValidationError,
-			Err:  fmt.Errorf("nerv: --watch-sync-interval must be positive, got %s", watchSyncInterval),
-		}
-	}
-	reminderInterval, err := cmd.Flags().GetDuration("reminder-interval")
-	if err != nil {
-		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
-	}
-	if reminderInterval <= 0 {
-		return serverConfig{}, &ExitError{
-			Code: ExitUsageOrValidationError,
-			Err:  fmt.Errorf("nerv: --reminder-interval must be positive, got %s", reminderInterval),
-		}
+		return serverConfig{}, err
 	}
 	nib, err := cmd.Flags().GetBool("nib")
 	if err != nil {
@@ -146,6 +158,10 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 	if err != nil {
 		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
+	listenCfg, err := parseServerListenConfig(cmd, dev)
+	if err != nil {
+		return serverConfig{}, err
+	}
 	if driver == "sqlite" && dsn == "" {
 		dsn = filepath.Join(stateDir, "nerv.db")
 	}
@@ -154,12 +170,127 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 		stateDir:          stateDir,
 		driver:            driver,
 		dsn:               dsn,
-		watchSyncInterval: watchSyncInterval,
-		reminderInterval:  reminderInterval,
+		watchSyncInterval: intervals.watchSync,
+		reminderInterval:  intervals.reminder,
 		nib:               nib,
 		originID:          originID,
 		trustedBots:       trustedBots,
+		listen:            listenCfg.listen,
+		allowRemoteDev:    listenCfg.allowRemoteDev,
+		apiTokens:         listenCfg.apiTokens,
+		devMode:           dev,
 	}, nil
+}
+
+type serverIntervals struct {
+	watchSync time.Duration
+	reminder  time.Duration
+}
+
+func parseServerIntervals(cmd *cobra.Command) (serverIntervals, error) {
+	watchSync, err := cmd.Flags().GetDuration("watch-sync-interval")
+	if err != nil {
+		return serverIntervals{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if watchSync <= 0 {
+		return serverIntervals{}, &ExitError{
+			Code: ExitUsageOrValidationError,
+			Err:  fmt.Errorf("nerv: --watch-sync-interval must be positive, got %s", watchSync),
+		}
+	}
+	reminder, err := cmd.Flags().GetDuration("reminder-interval")
+	if err != nil {
+		return serverIntervals{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if reminder <= 0 {
+		return serverIntervals{}, &ExitError{
+			Code: ExitUsageOrValidationError,
+			Err:  fmt.Errorf("nerv: --reminder-interval must be positive, got %s", reminder),
+		}
+	}
+	return serverIntervals{watchSync: watchSync, reminder: reminder}, nil
+}
+
+type serverListenConfig struct {
+	listen         string
+	allowRemoteDev bool
+	apiTokens      []server.TokenEntry
+}
+
+func parseServerListenConfig(cmd *cobra.Command, dev bool) (serverListenConfig, error) {
+	listen, err := cmd.Flags().GetString("listen")
+	if err != nil {
+		return serverListenConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	allowRemoteDev, err := cmd.Flags().GetBool("allow-remote-dev")
+	if err != nil {
+		return serverListenConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	rawTokens, err := cmd.Flags().GetStringSlice("api-token")
+	if err != nil {
+		return serverListenConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	apiTokens, err := parseAPITokens(rawTokens)
+	if err != nil {
+		return serverListenConfig{}, &ExitError{Code: ExitUsageOrValidationError, Err: err}
+	}
+	if listen != "" {
+		if err := validateListenAddress(listen, dev, allowRemoteDev); err != nil {
+			return serverListenConfig{}, &ExitError{Code: ExitUsageOrValidationError, Err: err}
+		}
+	}
+	return serverListenConfig{
+		listen:         listen,
+		allowRemoteDev: allowRemoteDev,
+		apiTokens:      apiTokens,
+	}, nil
+}
+
+func parseAPITokens(rawTokens []string) ([]server.TokenEntry, error) {
+	tokens := make([]server.TokenEntry, 0, len(rawTokens))
+	for _, raw := range rawTokens {
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) != 3 || strings.TrimSpace(parts[0]) == "" {
+			return nil, fmt.Errorf("nerv: invalid --api-token %q: expected token:type:id", raw)
+		}
+		typ := store.PrincipalType(parts[1])
+		if typ != store.PrincipalUser && typ != store.PrincipalAgent {
+			return nil, fmt.Errorf("nerv: invalid --api-token %q: type must be user or agent", raw)
+		}
+		if strings.TrimSpace(parts[2]) == "" {
+			return nil, fmt.Errorf("nerv: invalid --api-token %q: id must not be blank", raw)
+		}
+		tokens = append(tokens, server.TokenEntry{
+			Token: parts[0],
+			Principal: authz.Principal{
+				Type: typ,
+				ID:   parts[2],
+			},
+		})
+	}
+	return tokens, nil
+}
+
+func validateListenAddress(listen string, dev, allowRemoteDev bool) error {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("nerv: invalid --listen address %q: %w", listen, err)
+	}
+	if port == "" {
+		return fmt.Errorf("nerv: invalid --listen address %q: port must not be empty", listen)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 0 || portNumber > 65535 {
+		return fmt.Errorf("nerv: invalid --listen address %q: invalid port %q", listen, port)
+	}
+	if dev && !allowRemoteDev && !isLoopbackListenHost(host) {
+		return fmt.Errorf("nerv: refusing non-loopback --dev listen address %q; use 127.0.0.1, localhost, or ::1, or explicitly pass --allow-remote-dev", listen)
+	}
+	return nil
+}
+
+func isLoopbackListenHost(host string) bool {
+	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
 }
 
 func runServer(cmd *cobra.Command, opts Options) error {
@@ -183,9 +314,23 @@ func runServer(cmd *cobra.Command, opts Options) error {
 	if err != nil {
 		return err
 	}
+	var srv *server.Server
+	if cfg.listen != "" {
+		srv = newHTTPServer(cfg, opts, st, runtime)
+	}
 	if err := startServer(ctx, cfg, runtime); err != nil {
 		stClosed = true
-		return abortServerStartup(ctx, runtime, st, err)
+		return abortServerStartup(ctx, runtime, st, srv, err)
+	}
+	if srv != nil {
+		if err := srv.Start(ctx); err != nil {
+			stClosed = true
+			return abortServerStartup(ctx, runtime, st, srv, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: start HTTP server: %w", err)})
+		}
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "listening on http://%s\n", srv.Addr()); err != nil {
+			stClosed = true
+			return abortServerStartup(ctx, runtime, st, srv, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: write readiness line: %w", err)})
+		}
 	}
 
 	ticker := time.NewTicker(cfg.watchSyncInterval)
@@ -194,7 +339,7 @@ func runServer(cmd *cobra.Command, opts Options) error {
 		select {
 		case <-ctx.Done():
 			stClosed = true
-			return shutdownServer(runtime, st)
+			return shutdownServer(runtime, st, srv)
 		case <-ticker.C:
 			_, syncErr := runtime.watchMgr.SyncActive(ctx)
 			if err := syncErr; err != nil && !errors.Is(err, context.Canceled) {
@@ -202,6 +347,60 @@ func runServer(cmd *cobra.Command, opts Options) error {
 			}
 		}
 	}
+}
+
+func newHTTPServer(cfg serverConfig, opts Options, st store.Store, runtime *serverRuntime) *server.Server {
+	staticFS, err := webui.DistFS()
+	if err != nil {
+		staticFS = nil
+	}
+	srv := server.New(server.ServerConfig{
+		ListenAddr: cfg.listen,
+		Store:      st,
+		Observer:   runtime.engine,
+		Mover:      runtime.watchMgr,
+		DBDriver:   cfg.driver,
+		StaticFS:   staticFS,
+		Auth: server.AuthConfig{
+			DevMode:              cfg.devMode,
+			AllowViewpointSwitch: cfg.devMode,
+			Tokens:               cfg.apiTokens,
+		},
+		Now: opts.Now,
+	})
+	runtime.setRetireHook(func(retireCtx context.Context, unitID, reason string) {
+		publishRetiredPulse(retireCtx, st, srv.Hub(), opts.Now, unitID, reason)
+	})
+	return srv
+}
+
+func publishRetiredPulse(ctx context.Context, st store.Store, hub *server.WSHub, now func() time.Time, unitID, reason string) {
+	if hub == nil || st == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dirPath := "/"
+	var visibility store.Visibility
+	if rec, found, err := st.GetUnit(ctx, unitID); err == nil && found {
+		if normalized, normErr := store.NormalizeDirPath(rec.DirPath); normErr == nil {
+			dirPath = normalized
+		}
+		visibility = rec.Visibility
+	}
+	timestamp := time.Now().UTC()
+	if now != nil {
+		timestamp = now().UTC()
+	}
+	hub.Publish(ctx, server.PulseEvent{
+		Kind:      "unit_retired",
+		UnitID:    unitID,
+		DirPath:   dirPath,
+		UnitVis:   visibility,
+		Summary:   reason,
+		Timestamp: timestamp,
+	})
 }
 
 func startServer(ctx context.Context, cfg serverConfig, runtime *serverRuntime) error {
@@ -218,8 +417,8 @@ func startServer(ctx context.Context, cfg serverConfig, runtime *serverRuntime) 
 // context cancellation during startup is a graceful shutdown request, so it
 // returns cleanly after cleanup instead of surfacing the cancellation as an
 // error.
-func abortServerStartup(ctx context.Context, runtime *serverRuntime, st store.Store, startErr error) error {
-	shutdownErr := shutdownServer(runtime, st)
+func abortServerStartup(ctx context.Context, runtime *serverRuntime, st store.Store, srv *server.Server, startErr error) error {
+	shutdownErr := shutdownServer(runtime, st, srv)
 	if ctx.Err() != nil && (errors.Is(startErr, context.Canceled) || errors.Is(startErr, context.DeadlineExceeded)) {
 		return shutdownErr
 	}
@@ -232,6 +431,7 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		return nil, err
 	}
 
+	rt := &serverRuntime{}
 	var watchMgr *watch.Manager
 	eng, err := engine.NewEngine(engine.EngineConfig{
 		Store:                st,
@@ -241,6 +441,7 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		ReminderPollInterval: cfg.reminderInterval,
 		Now:                  components.deps.Now,
 		OnUnitRetired: func(retireCtx context.Context, unitID, reason string) error {
+			rt.publishRetired(retireCtx, unitID, reason)
 			if unitID == staticUnitID || watchMgr == nil {
 				return nil
 			}
@@ -269,13 +470,12 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 	if err != nil {
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	return &serverRuntime{
-		engine:     eng,
-		watchMgr:   watchMgr,
-		collectors: components.collectors,
-		loader:     loader,
-		schemas:    components.schemas,
-	}, nil
+	rt.engine = eng
+	rt.watchMgr = watchMgr
+	rt.collectors = components.collectors
+	rt.loader = loader
+	rt.schemas = components.schemas
+	return rt, nil
 }
 
 func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serverComponents, error) {
@@ -372,10 +572,16 @@ func loadInitialUnits(ctx context.Context, cfg serverConfig, runtime *serverRunt
 	return nil
 }
 
-func shutdownServer(runtime *serverRuntime, st store.Store) error {
+func shutdownServer(runtime *serverRuntime, st store.Store, srv *server.Server) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownBudget)
 	defer cancel()
 	var errs []error
+	if srv != nil {
+		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+		srv.Hub().Close()
+	}
 	if err := runtime.engine.Stop(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 		errs = append(errs, err)
 	}

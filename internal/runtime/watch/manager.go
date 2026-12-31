@@ -63,6 +63,8 @@ type UnitLoader interface {
 }
 
 type WatchEntry struct {
+	DirPath      string           `json:"dir_path"`
+	Visibility   store.Visibility `json:"visibility,omitempty"`
 	UnitID       string           `json:"unit_id"`
 	PlanRevision string           `json:"plan_revision"`
 	Status       store.UnitStatus `json:"status"`
@@ -75,6 +77,7 @@ type WatchEntry struct {
 }
 
 type ManagerOptions struct {
+	Dirs       store.DirectoryStore
 	RootDir    string
 	Units      store.UnitStore
 	Registry   *lang.SchemaRegistry
@@ -155,11 +158,23 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}, nil
 }
 
+// AddOptions specifies the source and placement of a watch.
+type AddOptions struct {
+	SourcePath string
+	UnitID     string
+	DirPath    string
+	Visibility store.Visibility
+}
+
 func (m *Manager) Add(ctx context.Context, srcPath, unitID string) (WatchEntry, error) {
+	return m.AddWithOptions(ctx, AddOptions{SourcePath: srcPath, UnitID: unitID, DirPath: "/"})
+}
+
+func (m *Manager) AddWithOptions(ctx context.Context, opts AddOptions) (WatchEntry, error) {
 	if err := m.acquireOp(ctx); err != nil {
 		return WatchEntry{}, err
 	}
-	entry, unloadID, err := m.addLocked(ctx, srcPath, unitID)
+	entry, unloadID, err := m.addWithOptionsLocked(ctx, opts)
 	m.releaseOp()
 	if unloadID != "" {
 		err = errors.Join(err, m.compensateUnload(ctx, unloadID, addRollbackWhy))
@@ -167,14 +182,92 @@ func (m *Manager) Add(ctx context.Context, srcPath, unitID string) (WatchEntry, 
 	return entry, err
 }
 
-func (m *Manager) addLocked(ctx context.Context, srcPath, unitID string) (WatchEntry, string, error) {
-	id, err := resolveAddUnitID(srcPath, unitID)
+func (m *Manager) MoveUnit(ctx context.Context, unitID, targetDirPath string) (WatchEntry, error) {
+	if err := m.acquireOp(ctx); err != nil {
+		return WatchEntry{}, err
+	}
+	defer m.releaseOp()
+	if err := ValidateUnitID(unitID); err != nil {
+		return WatchEntry{}, err
+	}
+	targetDir, err := store.NormalizeDirPath(targetDirPath)
+	if err != nil {
+		return WatchEntry{}, fmt.Errorf("watch: invalid target directory %q: %w", targetDirPath, err)
+	}
+	rec, found, err := m.units.GetUnit(ctx, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	if !found {
+		return WatchEntry{}, fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
+	}
+	if rec.Status != store.UnitStatusActive {
+		return WatchEntry{}, fmt.Errorf("watch: cannot move unit %q with status %s", unitID, rec.Status)
+	}
+	root, err := m.openRoot()
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	defer func() { _ = root.Close() }()
+	srcRel, srcExists, err := m.resolveActiveRel(root, rec, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	if !srcExists {
+		return WatchEntry{}, fmt.Errorf("%w: active source for %q", ErrWatchNotFound, unitID)
+	}
+	targetRel, err := activeRelPath(targetDir, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	if targetRel == srcRel {
+		return entryFromRecord(rec), nil
+	}
+	targetExists, err := rootExists(root, targetRel)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	if targetExists {
+		return WatchEntry{}, fmt.Errorf("%w: %q (move destination exists)", ErrWatchAlreadyExists, unitID)
+	}
+	if err := root.MkdirAll(filepath.Dir(targetRel), 0o700); err != nil {
+		return WatchEntry{}, fmt.Errorf("watch: create move destination %q: %w", filepath.Dir(targetRel), err)
+	}
+	if err := root.Rename(srcRel, targetRel); err != nil {
+		return WatchEntry{}, fmt.Errorf("watch: move unit %q to %q: %w", unitID, targetDir, err)
+	}
+	pruneEmptyActiveParents(root, srcRel)
+	activePath, err := activeFilePath(m.rootDir, targetDir, unitID)
+	if err != nil {
+		_ = root.Rename(targetRel, srcRel)
+		return WatchEntry{}, err
+	}
+	rec.DirPath = targetDir
+	rec.SourcePath = activePath
+	rec.UpdatedAt = m.nowUTC()
+	if err := m.units.UpsertUnit(ctx, rec); err != nil {
+		_ = root.Rename(targetRel, srcRel)
+		pruneEmptyActiveParents(root, targetRel)
+		return WatchEntry{}, fmt.Errorf("watch: persist moved unit %q: %w", unitID, err)
+	}
+	return entryFromRecord(rec), nil
+}
+
+func (m *Manager) addWithOptionsLocked(ctx context.Context, opts AddOptions) (WatchEntry, string, error) {
+	id, err := resolveAddUnitID(opts.SourcePath, opts.UnitID)
 	if err != nil {
 		return WatchEntry{}, "", err
 	}
-	src, err := os.ReadFile(srcPath) //nolint:gosec // G304: srcPath is the explicit CLI/user source path being imported into the watch store.
+	dirPath, err := store.NormalizeDirPath(opts.DirPath)
 	if err != nil {
-		return WatchEntry{}, "", fmt.Errorf("watch: read source %q: %w", srcPath, err)
+		return WatchEntry{}, "", fmt.Errorf("watch: invalid directory %q: %w", opts.DirPath, err)
+	}
+	if opts.Visibility != "" && !validVisibility(opts.Visibility) {
+		return WatchEntry{}, "", fmt.Errorf("%w: unknown visibility %q", store.ErrInvalidArgument, opts.Visibility)
+	}
+	src, err := os.ReadFile(opts.SourcePath)
+	if err != nil {
+		return WatchEntry{}, "", fmt.Errorf("watch: read source %q: %w", opts.SourcePath, err)
 	}
 	plan, err := m.compileWatchBytes(id+lang.ConfigSuffix, src)
 	if err != nil {
@@ -185,7 +278,7 @@ func (m *Manager) addLocked(ctx context.Context, srcPath, unitID string) (WatchE
 		return WatchEntry{}, "", err
 	}
 	defer func() { _ = root.Close() }()
-	if err := m.checkAddCollision(ctx, root, id); err != nil {
+	if err := m.checkAddCollision(ctx, root, id, dirPath); err != nil {
 		return WatchEntry{}, "", err
 	}
 	releaseClaim, err := m.acquireClaim(ctx, root, id)
@@ -193,62 +286,82 @@ func (m *Manager) addLocked(ctx context.Context, srcPath, unitID string) (WatchE
 		return WatchEntry{}, "", err
 	}
 	defer releaseClaim()
-	if err := m.checkAddCollision(ctx, root, id); err != nil {
+	if err := m.checkAddCollision(ctx, root, id, dirPath); err != nil {
 		return WatchEntry{}, "", err
 	}
 	if m.loader == nil {
-		entry, err := m.addOffline(ctx, root, id, src, plan)
+		entry, err := m.addOffline(ctx, root, id, dirPath, opts.Visibility, src, plan)
 		return entry, "", err
 	}
-	return m.addOnline(ctx, root, id, src, plan)
+	return m.addOnline(ctx, root, id, dirPath, opts.Visibility, src, plan)
 }
 
-func (m *Manager) addOffline(ctx context.Context, root *os.Root, id string, src []byte, plan *lang.CompiledPlan) (WatchEntry, error) {
+func (m *Manager) addOffline(ctx context.Context, root *os.Root, id, dirPath string, visibility store.Visibility, src []byte, plan *lang.CompiledPlan) (WatchEntry, error) {
 	if err := m.writeRootFileAtomic(root, stagingDirName, ".stage-", stagingRel(id), src); err != nil {
 		return WatchEntry{}, err
 	}
-	if err := root.MkdirAll(activeDirName, 0o700); err != nil {
+	targetRel, err := activeRelPath(dirPath, id)
+	if err != nil {
 		_ = removeIfExists(root, stagingRel(id))
-		return WatchEntry{}, fmt.Errorf("watch: create active directory %q: %w", m.activeDir(), err)
+		return WatchEntry{}, err
+	}
+	if err := root.MkdirAll(filepath.Dir(targetRel), 0o700); err != nil {
+		_ = removeIfExists(root, stagingRel(id))
+		return WatchEntry{}, fmt.Errorf("watch: create active directory %q: %w", filepath.Dir(targetRel), err)
+	}
+	activePath, err := activeFilePath(m.rootDir, dirPath, id)
+	if err != nil {
+		_ = removeIfExists(root, stagingRel(id))
+		return WatchEntry{}, err
 	}
 	now := m.nowUTC()
 	rec := store.UnitRecord{
-		UnitID: id, PlanRevision: plan.PlanRevision, SourcePath: m.activePath(id),
+		UnitID: id, PlanRevision: plan.PlanRevision, SourcePath: activePath,
 		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: now, UpdatedAt: now,
+		DirPath: dirPath, Visibility: visibility,
 	}
 	if err := m.units.UpsertUnit(ctx, rec); err != nil {
 		_ = removeIfExists(root, stagingRel(id))
 		return WatchEntry{}, fmt.Errorf("watch: persist unit %q: %w", id, err)
 	}
-	if err := m.publishStaged(root, id); err != nil {
+	if err := m.publishStaged(root, id, dirPath); err != nil {
 		return WatchEntry{}, err
 	}
 	return entryFromRecord(rec), nil
 }
 
-func (m *Manager) addOnline(ctx context.Context, root *os.Root, id string, src []byte, plan *lang.CompiledPlan) (WatchEntry, string, error) {
-	activePath := m.activePath(id)
-	if err := m.writeRootFileAtomic(root, activeDirName, ".watch-", activeRel(id), src); err != nil {
+func (m *Manager) addOnline(ctx context.Context, root *os.Root, id, dirPath string, visibility store.Visibility, src []byte, plan *lang.CompiledPlan) (WatchEntry, string, error) {
+	targetRel, err := activeRelPath(dirPath, id)
+	if err != nil {
 		return WatchEntry{}, "", err
 	}
-	outcome := m.activateUnit(ctx, id, activePath, plan)
+	activePath, err := activeFilePath(m.rootDir, dirPath, id)
+	if err != nil {
+		return WatchEntry{}, "", err
+	}
+	if err := m.writeRootFileAtomic(root, activeDirName, ".watch-", targetRel, src); err != nil {
+		return WatchEntry{}, "", err
+	}
+	outcome := m.activateUnit(ctx, id, activePath, dirPath, visibility, plan)
 	if outcome.err == nil {
 		return entryFromRecord(outcome.rec), "", nil
 	}
 	if !outcome.loaded {
 		m.setLoaded(id, false)
-		rollbackErr := removeIfExists(root, activeRel(id))
+		rollbackErr := removeIfExists(root, targetRel)
+		pruneEmptyActiveParents(root, targetRel)
 		return WatchEntry{}, "", errors.Join(outcome.err, rollbackErr)
 	}
 	if outcome.unload {
 		m.setLoaded(id, false)
-		rollbackErr := removeIfExists(root, activeRel(id))
+		rollbackErr := removeIfExists(root, targetRel)
+		pruneEmptyActiveParents(root, targetRel)
 		return WatchEntry{}, id, errors.Join(outcome.err, rollbackErr)
 	}
 	return entryFromRecord(outcome.rec), "", outcome.err
 }
 
-func (m *Manager) activateUnit(ctx context.Context, unitID, activePath string, plan *lang.CompiledPlan) activationOutcome {
+func (m *Manager) activateUnit(ctx context.Context, unitID, activePath, dirPath string, visibility store.Visibility, plan *lang.CompiledPlan) activationOutcome {
 	if err := m.loader.LoadUnit(ctx, unitID, activePath, plan); err != nil {
 		return activationOutcome{err: fmt.Errorf("watch: load unit %q: %w", unitID, err)}
 	}
@@ -258,14 +371,24 @@ func (m *Manager) activateUnit(ctx context.Context, unitID, activePath string, p
 	rec, found, err := m.units.GetUnit(readCtx, unitID)
 	if err != nil {
 		return activationOutcome{
-			rec: m.bestEffortRecord(unitID, activePath, plan), loaded: true,
+			rec: m.bestEffortRecord(unitID, activePath, dirPath, visibility, plan), loaded: true,
 			err: fmt.Errorf("watch: lookup loaded unit %q: %w", unitID, err),
 		}
 	}
 	if found {
+		if normalizeWatchDir(rec.DirPath) != dirPath || rec.Visibility != visibility {
+			rec.DirPath = dirPath
+			rec.Visibility = visibility
+			if err := m.units.UpsertUnit(readCtx, rec); err != nil {
+				return activationOutcome{
+					rec: rec, loaded: true, unload: true,
+					err: fmt.Errorf("watch: persist loaded unit %q placement: %w", unitID, err),
+				}
+			}
+		}
 		return activationOutcome{rec: rec, loaded: true}
 	}
-	rec = m.bestEffortRecord(unitID, activePath, plan)
+	rec = m.bestEffortRecord(unitID, activePath, dirPath, visibility, plan)
 	if err := m.units.UpsertUnit(readCtx, rec); err != nil {
 		return activationOutcome{
 			rec: rec, loaded: true, unload: true,
@@ -319,21 +442,51 @@ func (m *Manager) SyncActive(ctx context.Context) ([]WatchEntry, error) {
 }
 
 func (m *Manager) syncActiveDir(ctx context.Context, root *os.Root) ([]WatchEntry, []error) {
-	dirEntries, err := fs.ReadDir(root.FS(), activeDirName)
+	exists, err := rootExists(root, activeDirName)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return []WatchEntry{}, nil
-		}
-		return nil, []error{fmt.Errorf("watch: read active directory %q: %w", m.activeDir(), err)}
+		return nil, []error{err}
 	}
-	entries := make([]WatchEntry, 0)
+	if !exists {
+		return []WatchEntry{}, nil
+	}
+	relPaths := make([]string, 0)
 	var errs []error
-	for _, dirEntry := range dirEntries {
-		name := dirEntry.Name()
-		if !strings.HasSuffix(name, lang.ConfigSuffix) {
-			continue
+	walkErr := fs.WalkDir(root.FS(), activeDirName, func(relPath string, d fs.DirEntry, entryErr error) error {
+		if entryErr != nil {
+			errs = append(errs, fmt.Errorf("watch: walk active path %s: %w", relPath, entryErr))
+			return nil
 		}
-		entry, loaded, syncErr := m.syncActiveFile(ctx, root, name)
+		name := d.Name()
+		if d.IsDir() {
+			if relPath != activeDirName && strings.HasSuffix(name, lang.ConfigSuffix) {
+				errs = append(errs, fmt.Errorf("watch: active file %s is not a regular file", name))
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, lang.ConfigSuffix) {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			errs = append(errs, fmt.Errorf("watch: stat active file %s: %w", name, infoErr))
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			errs = append(errs, fmt.Errorf("watch: active file %s is not a regular file", name))
+			return nil
+		}
+		relPaths = append(relPaths, relPath)
+		return nil
+	})
+	if walkErr != nil {
+		errs = append(errs, fmt.Errorf("watch: walk active directory %q: %w", m.activeDir(), walkErr))
+	}
+	slices.Sort(relPaths)
+	seen := make(map[string]string, len(relPaths))
+	entries := make([]WatchEntry, 0, len(relPaths))
+	for _, relPath := range relPaths {
+		entry, loaded, syncErr := m.syncActivePath(ctx, root, relPath, seen)
 		if syncErr != nil {
 			errs = append(errs, syncErr)
 		}
@@ -344,24 +497,29 @@ func (m *Manager) syncActiveDir(ctx context.Context, root *os.Root) ([]WatchEntr
 	return entries, errs
 }
 
-func (m *Manager) syncActiveFile(ctx context.Context, root *os.Root, filename string) (WatchEntry, bool, error) {
+func (m *Manager) syncActivePath(ctx context.Context, root *os.Root, relPath string, seen map[string]string) (WatchEntry, bool, error) {
+	filename := filepath.Base(relPath)
 	unitID := strings.TrimSuffix(filename, lang.ConfigSuffix)
 	if err := ValidateUnitID(unitID); err != nil {
 		return WatchEntry{}, false, fmt.Errorf("watch: active file %s: %w", filename, err)
 	}
-	info, err := root.Lstat(activeRel(unitID))
+	dirPath, err := activeDirPathFromRel(relPath)
 	if err != nil {
-		return WatchEntry{}, false, fmt.Errorf("watch: stat active file %s: %w", filename, err)
+		return WatchEntry{}, false, fmt.Errorf("watch: active file %s: %w", filename, err)
 	}
-	if !info.Mode().IsRegular() {
-		return WatchEntry{}, false, fmt.Errorf("watch: active file %s is not a regular file", filename)
+	if previous, duplicate := seen[unitID]; duplicate {
+		return WatchEntry{}, false, fmt.Errorf("%w: %q at %s conflicts with %s", ErrWatchAlreadyExists, unitID, filepath.ToSlash(relPath), filepath.ToSlash(previous))
 	}
+	seen[unitID] = relPath
 	rec, found, err := m.units.GetUnit(ctx, unitID)
 	if err != nil {
 		return WatchEntry{}, false, fmt.Errorf("watch: lookup active file %s: %w", filename, err)
 	}
+	if found && rec.Status == store.UnitStatusActive && normalizeWatchDir(rec.DirPath) != dirPath {
+		return WatchEntry{}, false, fmt.Errorf("%w: %q is already active in %q, duplicate found in %q", ErrWatchAlreadyExists, unitID, normalizeWatchDir(rec.DirPath), dirPath)
+	}
 	if found && rec.Status == store.UnitStatusArchived {
-		if err := m.archiveLocked(ctx, root, unitID, rec.RetireReason); err != nil {
+		if err := m.archivePathLocked(ctx, root, unitID, relPath, rec.RetireReason); err != nil {
 			return WatchEntry{}, false, fmt.Errorf("watch: reconcile archived file %s: %w", filename, err)
 		}
 		return WatchEntry{}, false, nil
@@ -376,12 +534,16 @@ func (m *Manager) syncActiveFile(ctx context.Context, root *os.Root, filename st
 	if m.isLoaded(unitID) {
 		return WatchEntry{}, false, nil
 	}
-	activePath := m.activePath(unitID)
-	src, err := root.ReadFile(activeRel(unitID))
+	relNative := filepath.FromSlash(relPath)
+	src, err := root.ReadFile(relNative)
 	if err != nil {
 		return WatchEntry{}, false, fmt.Errorf("watch: read active file %s: %w", filename, err)
 	}
 	plan, err := m.compileWatchBytes(filename, src)
+	if err != nil {
+		return WatchEntry{}, false, err
+	}
+	activePath, err := activeFilePath(m.rootDir, dirPath, unitID)
 	if err != nil {
 		return WatchEntry{}, false, err
 	}
@@ -393,13 +555,19 @@ func (m *Manager) syncActiveFile(ctx context.Context, root *os.Root, filename st
 	defer cancel()
 	latest, ok, getErr := m.units.GetUnit(readCtx, unitID)
 	if getErr != nil {
-		best := m.bestEffortRecord(unitID, activePath, plan)
+		best := m.bestEffortRecord(unitID, activePath, dirPath, "", plan)
 		return entryFromRecord(best), true, fmt.Errorf("watch: lookup loaded unit %q: %w", unitID, getErr)
 	}
 	if ok {
+		if normalizeWatchDir(latest.DirPath) != dirPath {
+			latest.DirPath = dirPath
+			if err := m.units.UpsertUnit(readCtx, latest); err != nil {
+				return entryFromRecord(latest), true, fmt.Errorf("watch: sync loaded unit %q directory: %w", unitID, err)
+			}
+		}
 		return entryFromRecord(latest), true, nil
 	}
-	return entryFromRecord(m.bestEffortRecord(unitID, activePath, plan)), true, nil
+	return entryFromRecord(m.bestEffortRecord(unitID, activePath, dirPath, "", plan)), true, nil
 }
 
 func (m *Manager) Archive(ctx context.Context, unitID, reason string) error {
@@ -448,13 +616,34 @@ func (m *Manager) archiveLocked(ctx context.Context, root *os.Root, unitID, reas
 	if !found {
 		return fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
 	}
+	activePath, activeExists, err := m.resolveActiveRel(root, rec, unitID)
+	if err != nil {
+		return err
+	}
+	return m.archiveRecordLocked(ctx, root, unitID, rec, activePath, activeExists, reason)
+}
+
+func (m *Manager) archivePathLocked(ctx context.Context, root *os.Root, unitID, activePath, reason string) error {
+	rec, found, err := m.units.GetUnit(ctx, unitID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
+	}
+	return m.archiveRecordLocked(ctx, root, unitID, rec, activePath, true, reason)
+}
+
+func (m *Manager) archiveRecordLocked(ctx context.Context, root *os.Root, unitID string, rec store.UnitRecord, activePath string, activeExists bool, reason string) error {
 	meta, metaExists, err := readArchiveMetadata(root, unitID)
 	if err != nil {
 		return err
 	}
 	effectiveReason, effectiveAt := m.archiveMetadataFor(rec, meta, metaExists, reason)
-	if err := m.moveActiveToArchive(root, unitID); err != nil {
-		return err
+	if activeExists {
+		if err := m.moveActivePathToArchive(root, unitID, activePath); err != nil {
+			return err
+		}
 	}
 	if err := m.ensureArchiveMetadata(root, unitID, effectiveReason, effectiveAt); err != nil {
 		return err
@@ -477,6 +666,50 @@ func (m *Manager) archiveLocked(ctx context.Context, root *os.Root, unitID, reas
 	return nil
 }
 
+func (m *Manager) resolveActiveRel(root *os.Root, rec store.UnitRecord, unitID string) (string, bool, error) {
+	candidates := make([]string, 0, 3)
+	if recDir, err := store.NormalizeDirPath(rec.DirPath); err == nil {
+		if rel, relErr := activeRelPath(recDir, unitID); relErr == nil {
+			candidates = append(candidates, rel)
+		}
+	}
+	if sourceRel, ok := m.relativeActivePath(rec.SourcePath); ok {
+		candidates = append(candidates, sourceRel)
+	}
+	candidates = append(candidates, activeRel(unitID))
+	seen := make(map[string]struct{}, len(candidates))
+	for _, candidate := range candidates {
+		candidate = filepath.Clean(filepath.FromSlash(candidate))
+		if _, duplicate := seen[candidate]; duplicate {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		exists, err := rootExists(root, candidate)
+		if err != nil {
+			return "", false, err
+		}
+		if exists {
+			return candidate, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+func (m *Manager) relativeActivePath(sourcePath string) (string, bool) {
+	if strings.TrimSpace(sourcePath) == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(m.activeDir(), filepath.Clean(sourcePath))
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	candidate := filepath.Join(activeDirName, rel)
+	if candidate == activeDirName || !strings.HasPrefix(candidate, activeDirName+string(filepath.Separator)) {
+		return "", false
+	}
+	return candidate, true
+}
+
 func (m *Manager) archiveMetadataFor(rec store.UnitRecord, meta archiveMetadata, metaExists bool, reason string) (string, time.Time) {
 	if rec.Status == store.UnitStatusArchived {
 		at := m.nowUTC()
@@ -493,8 +726,9 @@ func (m *Manager) archiveMetadataFor(rec store.UnitRecord, meta archiveMetadata,
 	return reason, m.nowUTC()
 }
 
-func (m *Manager) moveActiveToArchive(root *os.Root, unitID string) error {
-	info, err := root.Lstat(activeRel(unitID))
+func (m *Manager) moveActivePathToArchive(root *os.Root, unitID, activePath string) error {
+	activePath = filepath.Clean(filepath.FromSlash(activePath))
+	info, err := root.Lstat(activePath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -507,9 +741,10 @@ func (m *Manager) moveActiveToArchive(root *os.Root, unitID string) error {
 	if err := root.MkdirAll(archivedDirName, 0o700); err != nil {
 		return fmt.Errorf("watch: create archive directory %q: %w", m.archivedDir(), err)
 	}
-	if err := root.Rename(activeRel(unitID), archivedRel(unitID)); err != nil {
-		return fmt.Errorf("watch: archive %q: %w", m.activePath(unitID), err)
+	if err := root.Rename(activePath, archivedRel(unitID)); err != nil {
+		return fmt.Errorf("watch: archive %q: %w", filepath.Join(m.rootDir, activePath), err)
 	}
+	pruneEmptyActiveParents(root, activePath)
 	return nil
 }
 
@@ -589,7 +824,7 @@ func (m *Manager) reconcileArchivedFile(ctx context.Context, root *os.Root, unit
 		return nil
 	}
 	if rec.Status == store.UnitStatusActive {
-		activeExists, err := rootExists(root, activeRel(unitID))
+		_, activeExists, err := m.resolveActiveRel(root, rec, unitID)
 		if err != nil {
 			return err
 		}
@@ -660,7 +895,7 @@ func resolveAddUnitID(srcPath, unitID string) (string, error) {
 	return unitID, nil
 }
 
-func (m *Manager) checkAddCollision(ctx context.Context, root *os.Root, unitID string) error {
+func (m *Manager) checkAddCollision(ctx context.Context, root *os.Root, unitID, dirPath string) error {
 	_, found, err := m.units.GetUnit(ctx, unitID)
 	if err != nil {
 		return err
@@ -668,7 +903,11 @@ func (m *Manager) checkAddCollision(ctx context.Context, root *os.Root, unitID s
 	if found {
 		return fmt.Errorf("%w: %q", ErrWatchAlreadyExists, unitID)
 	}
-	for _, rel := range []string{activeRel(unitID), archivedRel(unitID)} {
+	targetRel, err := activeRelPath(dirPath, unitID)
+	if err != nil {
+		return err
+	}
+	for _, rel := range []string{targetRel, archivedRel(unitID)} {
 		exists, statErr := rootExists(root, rel)
 		if statErr != nil {
 			return statErr
@@ -891,59 +1130,76 @@ func (m *Manager) reconcileClaim(ctx context.Context, root *os.Root, unitID stri
 
 func (m *Manager) finishClaimedPublication(root *os.Root, unitID string, rec store.UnitRecord) error {
 	if rec.Status == store.UnitStatusActive {
-		activeExists, err := rootExists(root, activeRel(unitID))
-		if err != nil {
-			return err
-		}
-		if activeExists {
-			return removeIfExists(root, stagingRel(unitID))
-		}
-		stagingExists, err := rootExists(root, stagingRel(unitID))
-		if err != nil {
-			return err
-		}
-		if !stagingExists {
-			return nil
-		}
-		return m.publishStaged(root, unitID)
+		return m.finishActiveClaimedPublication(root, unitID, rec)
 	}
 	if rec.Status == store.UnitStatusArchived {
-		stagingExists, err := rootExists(root, stagingRel(unitID))
-		if err != nil {
-			return err
-		}
-		if !stagingExists {
-			return nil
-		}
-		archivedExists, err := rootExists(root, archivedRel(unitID))
-		if err != nil {
-			return err
-		}
-		if archivedExists {
-			return removeIfExists(root, stagingRel(unitID))
-		}
-		if err := root.MkdirAll(archivedDirName, 0o700); err != nil {
-			return fmt.Errorf("watch: create archive directory %q: %w", m.archivedDir(), err)
-		}
-		if err := root.Rename(stagingRel(unitID), archivedRel(unitID)); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				archivedExists, statErr := rootExists(root, archivedRel(unitID))
-				if statErr == nil && archivedExists {
-					return nil
-				}
-			}
-			return err
-		}
-		return nil
+		return m.finishArchivedClaimedPublication(root, unitID)
 	}
 	return nil
 }
 
-func (m *Manager) publishStaged(root *os.Root, unitID string) error {
-	if err := root.MkdirAll(activeDirName, 0o700); err != nil {
-		return fmt.Errorf("watch: create active directory %q: %w", m.activeDir(), err)
+func (m *Manager) finishActiveClaimedPublication(root *os.Root, unitID string, rec store.UnitRecord) error {
+	targetRel, err := activeRelPath(rec.DirPath, unitID)
+	if err != nil {
+		return err
 	}
-	activeExists, err := rootExists(root, activeRel(unitID))
+	activeExists, err := rootExists(root, targetRel)
+	if err != nil {
+		return err
+	}
+	if activeExists {
+		return removeIfExists(root, stagingRel(unitID))
+	}
+	stagingExists, err := rootExists(root, stagingRel(unitID))
+	if err != nil {
+		return err
+	}
+	if !stagingExists {
+		return nil
+	}
+	return m.publishStaged(root, unitID, rec.DirPath)
+}
+
+func (m *Manager) finishArchivedClaimedPublication(root *os.Root, unitID string) error {
+	stagingExists, err := rootExists(root, stagingRel(unitID))
+	if err != nil {
+		return err
+	}
+	if !stagingExists {
+		return nil
+	}
+	archivedExists, err := rootExists(root, archivedRel(unitID))
+	if err != nil {
+		return err
+	}
+	if archivedExists {
+		return removeIfExists(root, stagingRel(unitID))
+	}
+	if err := root.MkdirAll(archivedDirName, 0o700); err != nil {
+		return fmt.Errorf("watch: create archive directory %q: %w", m.archivedDir(), err)
+	}
+	if err := root.Rename(stagingRel(unitID), archivedRel(unitID)); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			archivedExists, statErr := rootExists(root, archivedRel(unitID))
+			if statErr == nil && archivedExists {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) publishStaged(root *os.Root, unitID, dirPath string) error {
+	targetRel, err := activeRelPath(dirPath, unitID)
+	if err != nil {
+		return err
+	}
+	activeDir := filepath.Dir(targetRel)
+	if err := root.MkdirAll(activeDir, 0o700); err != nil {
+		return fmt.Errorf("watch: create active directory %q: %w", filepath.Join(m.rootDir, activeDir), err)
+	}
+	activeExists, err := rootExists(root, targetRel)
 	if err != nil {
 		return err
 	}
@@ -957,9 +1213,9 @@ func (m *Manager) publishStaged(root *os.Root, unitID string) error {
 	if !stagingExists {
 		return fmt.Errorf("watch: staged source for %q is missing", unitID)
 	}
-	if err := root.Rename(stagingRel(unitID), activeRel(unitID)); err != nil {
+	if err := root.Rename(stagingRel(unitID), targetRel); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			activeExists, statErr := rootExists(root, activeRel(unitID))
+			activeExists, statErr := rootExists(root, targetRel)
 			if statErr == nil && activeExists {
 				return nil
 			}
@@ -1088,11 +1344,12 @@ func (m *Manager) nowUTC() time.Time {
 	return m.now().UTC().Truncate(time.Microsecond)
 }
 
-func (m *Manager) bestEffortRecord(unitID, activePath string, plan *lang.CompiledPlan) store.UnitRecord {
+func (m *Manager) bestEffortRecord(unitID, activePath, dirPath string, visibility store.Visibility, plan *lang.CompiledPlan) store.UnitRecord {
 	now := m.nowUTC()
 	return store.UnitRecord{
 		UnitID: unitID, PlanRevision: plan.PlanRevision, SourcePath: activePath,
 		Status: store.UnitStatusActive, AuthzEpoch: 1, CreatedAt: now, UpdatedAt: now,
+		DirPath: dirPath, Visibility: visibility,
 	}
 }
 
@@ -1110,6 +1367,11 @@ func (m *Manager) openRoot() (*os.Root, error) {
 func (m *Manager) writeRootFileAtomic(root *os.Root, dir, prefix, targetRel string, data []byte) error {
 	if err := root.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("watch: create directory %q: %w", dir, err)
+	}
+	if parent := filepath.Dir(targetRel); parent != "." {
+		if err := root.MkdirAll(parent, 0o700); err != nil {
+			return fmt.Errorf("watch: create directory %q: %w", parent, err)
+		}
 	}
 	tmpRel := filepath.Join(dir, m.tempName(prefix))
 	file, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -1151,16 +1413,74 @@ func (m *Manager) tempName(prefix string) string {
 func (m *Manager) activeDir() string   { return filepath.Join(m.rootDir, activeDirName) }
 func (m *Manager) archivedDir() string { return filepath.Join(m.rootDir, archivedDirName) }
 
-func (m *Manager) activePath(unitID string) string {
-	return filepath.Join(m.activeDir(), unitID+lang.ConfigSuffix)
-}
-
 func (m *Manager) archivedPath(unitID string) string {
 	return filepath.Join(m.archivedDir(), unitID+lang.ConfigSuffix)
 }
 
 func activeRel(unitID string) string {
 	return filepath.Join(activeDirName, unitID+lang.ConfigSuffix)
+}
+
+func activeFilePath(rootDir, dirPath, unitID string) (string, error) {
+	rel, err := activeRelPath(dirPath, unitID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(rootDir, rel), nil
+}
+
+func activeRelPath(dirPath, unitID string) (string, error) {
+	normDir, err := store.NormalizeDirPath(dirPath)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateUnitID(unitID); err != nil {
+		return "", err
+	}
+	if normDir == "/" {
+		return filepath.Join(activeDirName, unitID+lang.ConfigSuffix), nil
+	}
+	return filepath.Join(activeDirName, filepath.FromSlash(strings.TrimPrefix(normDir, "/")), unitID+lang.ConfigSuffix), nil
+}
+
+func activeDirPathFromRel(relPath string) (string, error) {
+	slashed := filepath.ToSlash(relPath)
+	prefix := activeDirName + "/"
+	if !strings.HasPrefix(slashed, prefix) {
+		return "", fmt.Errorf("path %q is outside %s", relPath, activeDirName)
+	}
+	trimmed := strings.TrimPrefix(slashed, prefix)
+	dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(trimmed)))
+	if dir == "." || dir == "" {
+		return "/", nil
+	}
+	return store.NormalizeDirPath("/" + dir)
+}
+
+func normalizeWatchDir(path string) string {
+	if normalized, err := store.NormalizeDirPath(path); err == nil {
+		return normalized
+	}
+	return path
+}
+
+func validVisibility(v store.Visibility) bool {
+	switch v {
+	case store.VisibilityPublic, store.VisibilityInternal, store.VisibilityPrivate:
+		return true
+	default:
+		return false
+	}
+}
+
+func pruneEmptyActiveParents(root *os.Root, activePath string) {
+	activePath = filepath.Clean(filepath.FromSlash(activePath))
+	prefix := activeDirName + string(filepath.Separator)
+	for dir := filepath.Dir(activePath); dir != activeDirName && dir != "." && dir != string(filepath.Separator) && strings.HasPrefix(dir, prefix); dir = filepath.Dir(dir) {
+		if err := root.Remove(dir); err != nil {
+			return
+		}
+	}
 }
 
 func archivedRel(unitID string) string {
@@ -1181,6 +1501,7 @@ func claimRel(unitID string) string {
 
 func entryFromRecord(rec store.UnitRecord) WatchEntry {
 	entry := WatchEntry{
+		DirPath: rec.DirPath, Visibility: rec.Visibility,
 		UnitID:       rec.UnitID,
 		PlanRevision: rec.PlanRevision,
 		Status:       rec.Status,

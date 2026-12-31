@@ -21,12 +21,15 @@ func TestHookspurity(t *testing.T) {
 	t.Parallel()
 	dir := analysistest.TestData()
 	t.Run("pure value state and service", func(t *testing.T) {
+		t.Parallel()
 		analysistest.Run(t, dir, hookspurity.Analyzer, "nerv/internal/domain")
 	})
 	t.Run("non-domain is ignored", func(t *testing.T) {
+		t.Parallel()
 		analysistest.Run(t, dir, hookspurity.Analyzer, "nerv/internal/other")
 	})
 	t.Run("HP001-HP005 diagnostics", func(t *testing.T) {
+		t.Parallel()
 		var checks analysisChecks
 		const target = "nerv/internal/actor/sample/domain"
 		results := analysistest.Run(&checks, dir, hookspurity.Analyzer, target)
