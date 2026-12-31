@@ -2,7 +2,15 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import App from '../App.vue'
 import PrimitiveGlyph from '../components/PrimitiveGlyph.vue'
-import { apiFetch, authState, NotFoundError, readStoredBearerToken } from '../api/client'
+import {
+  apiFetch,
+  authState,
+  NotFoundError,
+  readStoredBearerToken,
+  sessionState,
+  switchToDevOwner,
+  switchViewpoint,
+} from '../api/client'
 import { router } from '../router'
 import tokens from '../styles/tokens.css?raw'
 
@@ -394,7 +402,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     }
   })
 
-  it.skip('PENDING_IMPL: renders all seven distinct hard edge glyphs and instance badges', () => {
+  it('renders all seven distinct hard edge glyphs and instance badges', () => {
     const kinds = ['signal', 'gate', 'timeout', 'neuron', 'judge', 'task', 'reflex'] as const
     const rendered = kinds.map(kind => {
       const glyph = mount(PrimitiveGlyph, { props: { kind, badgeCount: 3 } })
@@ -432,7 +440,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
       || (hourglass.some(points => matchesOutline(points, upper)) && hourglass.some(points => matchesOutline(points, lower)))).toBe(true)
   })
 
-  it.skip('PENDING_IMPL: cooldown decoration and nib lock appear only in their respective states', async () => {
+  it('cooldown decoration and nib lock appear only in their respective states', async () => {
     const reflex = mount(PrimitiveGlyph, { props: { kind: 'reflex', state: 'SUCCEEDED', cooldownRemainingMs: 252_000 } })
     const amberDash = '[stroke="#DFB564" i][stroke-dasharray]'
     expect(reflex.find(amberDash).exists()).toBe(true)
@@ -446,7 +454,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(task.text()).not.toContain('[⊘ 需 nib]')
   })
 
-  it.skip('PENDING_IMPL: HUD uses approved palette, hard edges, readable weights and reduced motion', async () => {
+  it('HUD uses approved palette, hard edges, readable weights and reduced motion', async () => {
     mockBrowser()
     const app = await openWithTokens()
     const expected = { 'bg-void': '0F1722', 'bg-surface': '151E2C', 'bg-elevated': '1B2638', 'bg-inset': '121A26',
@@ -486,7 +494,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     for (const element of [header.element, inspector.element, drawer.element]) expectNoRadiusOrGlow(element)
   })
 
-  it.skip('PENDING_IMPL: waits for whoami, prompts on 401 and reconnects with the Bearer query only after success', async () => {
+  it('waits for whoami, prompts on 401 and reconnects with the Bearer query only after success', async () => {
     const token = 'fixture+token&value'
     const identity = deferred<Response>()
     const wire = mockBrowser(r => {
@@ -514,7 +522,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(app.find(testID('token-dialog')).exists()).toBe(false)
   })
 
-  it.skip('PENDING_IMPL: distinguishes a 404 from a 403 and omits act-as headers unless allowed', async () => {
+  it('distinguishes a 404 from a 403 and omits act-as headers unless allowed', async () => {
     const wire = mockBrowser(r => {
       if (r.url.pathname === routes.overview) return notFound()
       if (r.url.pathname === routes.grants) return json({ error: { code: 'forbidden', message: 'owner required' } }, 403)
@@ -528,7 +536,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     await expect(apiFetch(`${routes.grants}?path=${source}`)).rejects.toThrow('owner required')
   })
 
-  it.skip('PENDING_IMPL: switching to agent replaces REST/WS credentials, clears private search and recovers root', async () => {
+  it('switching to agent replaces REST/WS credentials, clears private search and recovers root', async () => {
     const newScope = deferred<Response>()
     const wire = mockBrowser(r => {
       const agent = r.headers.get('X-Nerv-Act-As-Type') === 'agent' && r.headers.get('X-Nerv-Act-As-ID') === 'bot-1'
@@ -580,7 +588,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(wire.requests.every(r => [routes.who, routes.dirs, routes.overview].includes(r.url.pathname))).toBe(true)
   })
 
-  it.skip('PENDING_IMPL: indexes all four workspace names and opens a route locally with no readable results', async () => {
+  it('indexes all four workspace names and opens a route locally with no readable results', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const wire = mockBrowser(r => {
       if (r.url.pathname === routes.dirs) return json({ directories: [], archived_unit_count: 0 })
@@ -614,7 +622,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     }
   })
 
-  it.skip('PENDING_IMPL: a delayed response and socket frame from the old identity cannot refill the new HUD', async () => {
+  it('a delayed response and socket frame from the old identity cannot refill the new HUD', async () => {
     const stale = deferred<Response>()
     let ownerListRequests = 0
     const wire = mockBrowser(r => {
@@ -636,7 +644,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(app.find(dir(source)).exists()).toBe(true)
   })
 
-  it.skip('PENDING_IMPL: overview recovers from a 404 for the selected directory without an identity switch', async () => {
+  it('overview recovers from a 404 for the selected directory without an identity switch', async () => {
     const wire = mockBrowser(r => r.url.pathname === routes.overview && r.url.searchParams.get('dir') === vault
       ? notFound() : undefined)
     const app = await open()
@@ -649,7 +657,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(row(app, 'await-checks', resourceKey).isVisible()).toBe(true)
   })
 
-  it.skip('PENDING_IMPL: debounces pulse refreshes and displays only the most recent 100 frames', async () => {
+  it('debounces pulse refreshes and displays only the most recent 100 frames', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const wire = mockBrowser()
     const app = await open()
@@ -673,7 +681,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     )
   })
 
-  it.skip('PENDING_IMPL: reconnects with exponential backoff capped at eight seconds', async () => {
+  it('reconnects with exponential backoff capped at eight seconds', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     mockBrowser()
     await open()
@@ -687,7 +695,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     }
   })
 
-  it.skip('PENDING_IMPL: cancels a queued reconnect on act-as and opens only the authorized replacement', async () => {
+  it('cancels a queued reconnect on act-as and opens only the authorized replacement', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const identity = deferred<Response>()
     const wire = mockBrowser(r => r.url.pathname === routes.who && r.headers.get('X-Nerv-Act-As-ID') === 'bot-1'
@@ -713,7 +721,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(replacement.close).not.toHaveBeenCalled()
   })
 
-  it.skip('PENDING_IMPL: unmount cancels a queued reconnect without opening another socket', async () => {
+  it('unmount cancels a queued reconnect without opening another socket', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     mockBrowser()
     const app = await open()
@@ -728,7 +736,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(BrowserSocket.connections).toEqual([old])
   })
 
-  it.skip('PENDING_IMPL: renders all KPI values, prioritizes radar rows and inspects slot, timeout and cooldown data', async () => {
+  it('renders all KPI values, prioritizes radar rows and inspects slot, timeout and cooldown data', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(fixedTime))
     mockBrowser()
@@ -767,7 +775,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     }
   })
 
-  it.skip('PENDING_IMPL: selecting a readable directory scopes the radar and all five KPIs', async () => {
+  it('selecting a readable directory scopes the radar and all five KPIs', async () => {
     const wire = mockBrowser()
     const app = await open()
     const rootRows = radarKeys(app)
@@ -783,13 +791,13 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expectKPIs(app, kpis)
   })
 
-  it.skip.each([
+  it.each([
     ['item false overrides directory true', false, true, false],
     ['directory true is used when the item omits permission', undefined, true, true],
     ['directory false keeps a Viewer read only', undefined, false, false],
     ['missing directory permission fails closed', undefined, undefined, false],
     ['item true overrides directory false', true, false, true],
-  ] as const)('PENDING_IMPL: revoke visibility: %s', async (_, itemPermission, directoryPermission, visible) => {
+  ] as const)('revoke visibility: %s', async (_, itemPermission, directoryPermission, visible) => {
     const wire = mockBrowser(r => {
       if (r.url.pathname === routes.dirs) return json({ directories: directoryPermission === undefined
         ? [directory('/')]
@@ -804,7 +812,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(wire.writes()).toEqual([])
   })
 
-  it.skip('PENDING_IMPL: revoke submits only with exact unit ID and a four character trimmed audit reason', async () => {
+  it('revoke submits only with exact unit ID and a four character trimmed audit reason', async () => {
     let revoked = false
     const wire = mockBrowser(r => {
       if (r.method === 'POST' && r.url.pathname === revoke) {
@@ -845,7 +853,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(app.findAll(`${testID('radar-row')}${unit(unitID)}`)).toHaveLength(0)
   })
 
-  it.skip('PENDING_IMPL: opens four workspace tabs and keeps Viewer grants and settings read only', async () => {
+  it('opens four workspace tabs and keeps Viewer grants and settings read only', async () => {
     const wire = mockBrowser(r => {
       if (r.url.pathname === routes.dirs) return json({ directories: [directory(source, false)], archived_unit_count: 0 })
       if (r.url.pathname === routes.detail && r.url.searchParams.get('path') === source) {
@@ -877,7 +885,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(wire.writes()).toEqual([])
   })
 
-  it.skip('PENDING_IMPL: Owner can add a typed Agent grant without changing the same-ID human or inherited grant', async () => {
+  it('Owner can add a typed Agent grant without changing the same-ID human or inherited grant', async () => {
     const human = { principal_type: 'user', principal_id: 'ci-owner', role: 'owner', dir_path: source, created_at: fixedTime }
     const agent = { principal_type: 'agent', principal_id: 'ci-owner', role: 'viewer' }
     const direct = [human]
@@ -952,7 +960,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expectHuman()
   })
 
-  it.skip('PENDING_IMPL: a late Owner grants response cannot populate a readable directory after switching to Viewer', async () => {
+  it('a late Owner grants response cannot populate a readable directory after switching to Viewer', async () => {
     const pending = deferred<Response>()
     const isViewer = (r: WireRequest) => r.headers.get('X-Nerv-Act-As-Type') === 'agent'
       && r.headers.get('X-Nerv-Act-As-ID') === 'bot-1'
@@ -992,7 +1000,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expectViewerPanel()
   })
 
-  it.skip('PENDING_IMPL: applies Owner visibility and VaultFence settings through the encoded directory path', async () => {
+  it('applies Owner visibility and VaultFence settings through the encoded directory path', async () => {
     let settings = { visibility: 'public', vault_fence: false }
     const targetDirectory = () => directory(target, true, true, settings.visibility, settings.vault_fence)
     const wire = mockBrowser(r => {
@@ -1033,7 +1041,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(saved.get<HTMLInputElement>('input[type="checkbox"][name="vault_fence"]').element.checked).toBe(true)
   })
 
-  it.skip('PENDING_IMPL: stale directory detail 404 realigns to the first readable directory or the empty state', async () => {
+  it('stale directory detail 404 realigns to the first readable directory or the empty state', async () => {
     let phase = 0
     const wire = mockBrowser(r => {
       if (!phase) return
@@ -1055,7 +1063,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(app.findAll(testID('unit-row'))).toHaveLength(0)
   })
 
-  it.skip('PENDING_IMPL: marks a private directory and an independently fenced directory with locks', async () => {
+  it('marks a private directory and an independently fenced directory with locks', async () => {
     mockBrowser(r => r.url.pathname === routes.dirs ? json({ directories: [directory(source),
       directory(vault, true, true, 'private'), directory(target, true, true, 'internal', true)],
     archived_unit_count: 0 }) : undefined)
@@ -1069,7 +1077,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(app.get(dir(source)).find(testID('directory-lock')).exists()).toBe(false)
   })
 
-  it.skip('PENDING_IMPL: uses a read only archive count and rejects drops on the archive and Viewer destinations', async () => {
+  it('uses a read only archive count and rejects drops on the archive and Viewer destinations', async () => {
     const wire = mockBrowser()
     const app = await open('/directories')
     await click(app, dir(source))
@@ -1089,11 +1097,11 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(wire.requests.slice(before)).toEqual([])
   })
 
-  it.skip.each([
+  it.each([
     ['single', undefined, [unitID], [unitID]],
     ['Ctrl', { ctrlKey: true }, ['first', 'third'], ['first', 'third']],
     ['Shift', { shiftKey: true }, ['first', 'second', 'third', 'fourth'], ['first', 'second', 'third']],
-  ] as const)('PENDING_IMPL: %s drag moves only selected units and projects each result', async (_, modifier, initial, selected) => {
+  ] as const)('%s drag moves only selected units and projects each result', async (_, modifier, initial, selected) => {
     const conflict = modifier ? 'third' : undefined
     const wire = mockMoves(initial, conflict)
     const app = await open('/directories')
@@ -1122,5 +1130,860 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(unitIDs(app).sort()).toEqual([...moved].sort())
     await click(app, dir(source))
     expect(unitIDs(app).sort()).toEqual([...retained].sort())
+  })
+
+  it('AUTH-EPOCH-401: a delayed 401 from a superseded Bearer session cannot open the token dialog', async () => {
+    const expiredWhoami = deferred<Response>()
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.who) return
+      const authorization = r.headers.get('Authorization')
+      if (authorization === 'Bearer expired-token') return expiredWhoami.promise
+      if (authorization === 'Bearer valid-token') return json(whoami(false, false, 'agent', 'token-agent'))
+      return unauthorized()
+    })
+    const app = await open()
+    const dialog = app.get(`${testID('token-dialog')}[role="dialog"]`)
+    await dialog.get('input[type="password"]').setValue('expired-token')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(wire.calls(routes.who).at(-1)?.headers.get('Authorization')).toBe('Bearer expired-token')
+    expect(app.find(testID('token-dialog')).exists()).toBe(true)
+
+    await dialog.get('input[type="password"]').setValue('valid-token')
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(app.find(testID('token-dialog')).exists()).toBe(false)
+    expect(BrowserSocket.connections).toHaveLength(1)
+    const replacement = BrowserSocket.connections[0]!
+    expect([...replacement.url.searchParams]).toEqual([['token', 'valid-token']])
+    replacement.open()
+
+    expiredWhoami.resolve(unauthorized())
+    await flushPromises()
+
+    expect(app.find(testID('token-dialog')).exists()).toBe(false)
+    expect(sessionState.authRequired).toBe(false)
+    expect(replacement.close).not.toHaveBeenCalled()
+    expect(replacement.readyState).toBe(BrowserSocket.OPEN)
+    replacement.receive(1, 'valid-session-pulse')
+    await click(app, testID('pulse-toggle'))
+    expect(app.get(testID('pulse-drawer')).text()).toContain('valid-session-pulse')
+    await click(app, dir(target))
+    expect(wire.calls(routes.overview).at(-1)?.headers.get('Authorization')).toBe('Bearer valid-token')
+    expect(radarKeys(app)).toEqual([['check-receipt', 'run/check-receipt']])
+  })
+
+  it('AUTH-OWNER-RECOVERY: a stored rejected token can recover local Owner on a dev backend', async () => {
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.who) return
+      return r.headers.get('Authorization') ? unauthorized() : json(whoami())
+    })
+    window.localStorage.setItem('nerv.bearerToken', 'stale-token')
+    const app = await open()
+    expect(app.find(testID('token-dialog')).exists()).toBe(true)
+    expect(wire.calls(routes.who)[0]?.headers.get('Authorization')).toBe('Bearer stale-token')
+    expect(BrowserSocket.connections).toHaveLength(0)
+
+    await click(app, '[data-testid="token-dev-owner"]')
+    expect(window.localStorage.getItem('nerv.bearerToken')).toBeNull()
+    expect(authState.mode).toBe('dev_owner')
+    expect(wire.calls(routes.who).at(-1)?.headers.has('Authorization')).toBe(false)
+    expect(app.find(testID('token-dialog')).exists()).toBe(false)
+    expect(BrowserSocket.connections).toHaveLength(1)
+    expect(BrowserSocket.connections[0]!.url.search).toBe('')
+    expect(app.find(dir(source)).exists()).toBe(true)
+  })
+
+  it('AUTH-OWNER-RECOVERY: a non-dev backend leaves the token prompt open and opens no socket', async () => {
+    const wire = mockBrowser(r => r.url.pathname === routes.who ? unauthorized() : undefined)
+    window.localStorage.setItem('nerv.bearerToken', 'stale-token')
+    const app = await open()
+    expect(app.find(testID('token-dialog')).exists()).toBe(true)
+    await click(app, '[data-testid="token-dev-owner"]')
+    expect(window.localStorage.getItem('nerv.bearerToken')).toBeNull()
+    expect(wire.calls(routes.who).at(-1)?.headers.has('Authorization')).toBe(false)
+    expect(app.find(testID('token-dialog')).exists()).toBe(true)
+    expect(BrowserSocket.connections).toHaveLength(0)
+  })
+
+  it('SEARCH-GLOBAL: Cmd+K works from idle focus and keeps the root instance index across scopes', async () => {
+    const wire = mockBrowser()
+    const app = await open('/actions')
+    ;(document.activeElement as HTMLElement | null)?.blur?.()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(app.find(testID('search-overlay')).exists()).toBe(true)
+    const input = app.get(testID('search-input'))
+    expect(document.activeElement).toBe(input.element)
+
+    const beforeTyping = wire.requests.length
+    await input.setValue('ci')
+    expect(app.get(testID('search-results')).text()).toContain('/ops/ci')
+    expect(app.get(testID('search-results')).text()).toContain('await-checks')
+    expect(wire.requests).toHaveLength(beforeTyping)
+
+    await input.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(app.find(testID('search-overlay')).exists()).toBe(false)
+
+    await router.push('/')
+    await flushPromises()
+    await click(app, dir(target))
+    expect(radarKeys(app)).toEqual([['check-receipt', 'run/check-receipt']])
+
+    const beforeGlobal = wire.requests.length
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }))
+    await flushPromises()
+    await app.get(testID('search-input')).setValue('await-checks')
+    expect(app.get(testID('search-results')).text()).toContain('await-checks')
+    expect(wire.requests).toHaveLength(beforeGlobal)
+  })
+
+  it('OVERVIEW-SCOPE-RACE: a delayed 200 from an obsolete directory cannot overwrite the newer scope', async () => {
+    const stale = deferred<Response>()
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.overview) return
+      const scope = r.url.searchParams.get('dir') ?? '/'
+      if (scope === source) return stale.promise
+      if (scope === target) return json({ kpis: targetKPIs, in_flight: [radar('check-receipt', 4, { dir_path: target })] })
+    })
+    const app = await open()
+    await click(app, dir(source))
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe(source)
+    expect(app.findAll(testID('radar-row'))).toHaveLength(0)
+    await click(app, dir(target))
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    expectKPIs(app, targetKPIs)
+    expect(radarKeys(app)).toEqual([['check-receipt', 'run/check-receipt']])
+
+    stale.resolve(json({ kpis: { ...kpis, active_units: 99 }, in_flight: [radar('stale-row', 9)] }))
+    await flushPromises()
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    expectKPIs(app, targetKPIs)
+    expect(radarKeys(app)).toEqual([['check-receipt', 'run/check-receipt']])
+  })
+
+  it('OVERVIEW-SCOPE-RACE: an obsolete 404 cannot reset the newer scope to root', async () => {
+    const stale = deferred<Response>()
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.overview) return
+      const scope = r.url.searchParams.get('dir') ?? '/'
+      if (scope === source) return stale.promise
+      if (scope === target) return json({ kpis: targetKPIs, in_flight: [radar('check-receipt', 4, { dir_path: target })] })
+    })
+    const app = await open()
+    await click(app, dir(source))
+    await click(app, dir(target))
+    const rootReads = wire.calls(routes.overview).filter(r => (r.url.searchParams.get('dir') ?? '/') === '/').length
+
+    stale.resolve(notFound())
+    await flushPromises()
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe(target)
+    expectKPIs(app, targetKPIs)
+    expect(radarKeys(app)).toEqual([['check-receipt', 'run/check-receipt']])
+    expect(wire.calls(routes.overview).filter(r => (r.url.searchParams.get('dir') ?? '/') === '/')).toHaveLength(rootReads)
+  })
+
+  it('OVERVIEW-LIVE-INSPECTOR: countdowns tick and pulse snapshots reconcile selection and revoke eligibility', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date(fixedTime))
+    let snapshot = {
+      kpis: { ...emptyKPIs, active_units: 1, in_flight_instances: 1 },
+      in_flight: [radar('live-row', 2, { can_operate: true, timeout_state: { phase: 'ARMED', remaining_ms: 5000 } })],
+    }
+    const wire = mockBrowser(r => r.url.pathname === routes.overview ? json(snapshot) : undefined)
+    const app = await open()
+    const socket = BrowserSocket.connections[0]!
+    socket.open()
+    await click(app, `${testID('radar-row')}${unit('live-row')}`)
+    expect(row(app, 'live-row').get(testID('radar-status')).text()).toMatch(/ARMED\s+00:05/)
+    expect(app.get(testID('inspector')).text()).toContain('00:05')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(row(app, 'live-row').get(testID('radar-status')).text()).toMatch(/ARMED\s+00:04/)
+    expect(app.get(testID('inspector')).text()).toContain('00:04')
+
+    await click(app, testID('revoke-open'))
+    expect(app.find(testID('revoke-dialog')).exists()).toBe(true)
+    snapshot = {
+      kpis: { ...emptyKPIs, active_units: 1, in_flight_instances: 1, expired_timeouts: 1 },
+      in_flight: [radar('live-row', 2, { can_operate: false, timeout_state: { phase: 'EXPIRED' },
+        gate_slots: { filled: 1, total: 3, missing_slots: ['live-slot'] } })],
+    }
+    socket.receive(1)
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    const inspector = app.get(testID('inspector'))
+    expect(inspector.text()).toContain('EXPIRED')
+    expect(inspector.text()).toContain('live-slot')
+    expect(inspector.text()).toMatch(/1\s*\/\s*3/)
+    expect(app.find(testID('revoke-open')).exists()).toBe(false)
+    expect(app.find(testID('revoke-dialog')).exists()).toBe(false)
+    expect(wire.writes()).toEqual([])
+
+    snapshot = { kpis: emptyKPIs, in_flight: [] }
+    socket.receive(2)
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(app.find(testID('radar-row')).exists()).toBe(false)
+    expect(app.find(testID('inspector-empty')).exists()).toBe(true)
+  })
+
+  it('REVOKE-CONFIRMATION: cancel by button and Escape, reject two emoji, reset draft and enable four characters', async () => {
+    const wire = mockBrowser()
+    const app = await open()
+    await row(app, unitID, resourceKey).trigger('click')
+    await click(app, testID('revoke-open'))
+    const dialog = () => app.get(testID('revoke-dialog'))
+    const confirm = () => dialog().get<HTMLInputElement>('input[name="confirm_unit_id"]')
+    const reason = () => dialog().get<HTMLTextAreaElement>('textarea[name="reason"]')
+    const submit = () => dialog().get<HTMLButtonElement>('button[type="submit"]')
+    await confirm().setValue(unitID)
+    await reason().setValue('🔒🔒')
+    expect(submit().element.disabled).toBe(true)
+    await dialog().get('form').trigger('submit')
+    await flushPromises()
+    expect(wire.writes()).toEqual([])
+
+    await click(app, testID('revoke-cancel'))
+    expect(app.find(testID('revoke-dialog')).exists()).toBe(false)
+    expect(wire.writes()).toEqual([])
+    expect(document.activeElement).toBe(app.get(testID('revoke-open')).element)
+
+    await click(app, testID('revoke-open'))
+    expect(confirm().element.value).toBe('')
+    expect(reason().element.value).toBe('')
+    await confirm().setValue(unitID)
+    await reason().setValue('ab')
+    expect(submit().element.disabled).toBe(true)
+    await reason().setValue('abcd')
+    expect(submit().element.disabled).toBe(false)
+    await dialog().trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(app.find(testID('revoke-dialog')).exists()).toBe(false)
+    expect(wire.writes()).toEqual([])
+    expect(document.activeElement).toBe(app.get(testID('revoke-open')).element)
+    await row(app, 'await-checks', resourceKey).trigger('click')
+    expect(app.get(testID('inspector')).text()).toContain('independent-review')
+  })
+
+  it('DIRECTORY-TREE: virtual all-directories scope restores root and readable trees nest without unreadable parents', async () => {
+    const treeDirs = [
+      directory('/ops', true, true, 'public'),
+      directory('/ops/ci', true, true, 'public'),
+      directory('/ops/view-only', false, false, 'internal'),
+      directory('/sec/isolated', true, true, 'private', true),
+    ]
+    const wire = mockBrowser(r => {
+      if (r.url.pathname === routes.dirs) return json({ directories: treeDirs, archived_unit_count: 5 })
+      if (r.url.pathname === routes.detail) {
+        const path = r.url.searchParams.get('path')
+        const found = treeDirs.find(entry => entry.path === path)
+        if (!found) return notFound()
+        return json({ ...found, can_read: true, effective_role: found.can_govern ? 'owner' : 'viewer',
+          units: path === '/ops/ci' ? [activeUnit('tree-unit')] : [] })
+      }
+    })
+    const app = await openWithTokens('/')
+    const overviewTreeitem = (path: string) => {
+      const node = app.get(dir(path)).element.closest('[role="treeitem"]')
+      expect(node).not.toBeNull()
+      return node!
+    }
+    expect(app.get(testID('all-directories')).attributes('data-directory-path')).toBe('/')
+    expect(overviewTreeitem('/ops').getAttribute('aria-level')).toBe('2')
+    expect(overviewTreeitem('/ops/ci').getAttribute('aria-level')).toBe('3')
+    expect(overviewTreeitem('/sec/isolated').getAttribute('aria-level')).toBe('2')
+    expect(app.find(dir('/sec')).exists()).toBe(false)
+    expect(app.findAll(testID('tree-branch-toggle'))).toHaveLength(1)
+    await click(app, dir('/ops/ci'))
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe('/ops/ci')
+    await click(app, testID('all-directories'))
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe('/')
+    await click(app, testID('tree-branch-toggle'))
+    expect(app.find(dir('/ops/ci')).exists()).toBe(false)
+    await click(app, testID('tree-branch-toggle'))
+    expect(app.find(dir('/ops/ci')).exists()).toBe(true)
+
+    await router.push('/directories')
+    await flushPromises()
+    expect(overviewTreeitem('/ops').getAttribute('aria-level')).toBe('1')
+    expect(overviewTreeitem('/ops/ci').getAttribute('aria-level')).toBe('2')
+    expect(app.get(dir('/ops/ci')).attributes('data-visibility')).toBe('public')
+    expect(app.get(dir('/ops/view-only')).attributes('data-visibility')).toBe('internal')
+    expect(app.get(dir('/sec/isolated')).attributes('data-visibility')).toBe('private')
+    expect(app.get(dir('/ops')).classes()).toContain('vis-public')
+    expect(app.get(dir('/ops/view-only')).classes()).toContain('vis-internal')
+    expect(app.get(dir('/sec/isolated')).classes()).toContain('vis-private')
+    expect(app.find(dir('/sec')).exists()).toBe(false)
+    const tree = app.get('.directory-tree')
+    const list = app.get('.directory-tree-list')
+    const archive = app.get(testID('archive-library'))
+    expect(list.element.nextElementSibling).toBe(archive.element)
+    expect(tree.element.contains(archive.element)).toBe(true)
+    expect(getComputedStyle(list.element).overflow).toBe('auto')
+    expect(getComputedStyle(archive.element).flexShrink).toBe('0')
+
+    await click(app, dir('/ops/ci'))
+    await click(app, unitRow('tree-unit'))
+    await drag(app, 'tree-unit', dir('/ops/view-only'))
+    expect(wire.calls(routes.move, 'POST')).toHaveLength(0)
+    await drag(app, 'tree-unit', dir('/ops'))
+    expect(wire.calls(routes.move, 'POST').map(r => (r.body as { target_dir: string }).target_dir)).toEqual(['/ops'])
+  })
+
+  it('DIR-OBSOLETE-404: a stale detail 404 cannot override a newer sibling selection', async () => {
+    const staleDetail = deferred<Response>()
+    const sibling = { ...activeUnit('sibling-unit'), dir_path: target }
+    const wire = mockBrowser(r => {
+      if (r.url.pathname === routes.dirs) return json({ directories: [directory(source), directory(target)], archived_unit_count: 0 })
+      if (r.url.pathname === routes.detail) {
+        const path = r.url.searchParams.get('path')
+        if (path === source) return staleDetail.promise
+        if (path === target) return json({ ...directory(target), can_read: true, effective_role: 'owner', units: [sibling] })
+        return notFound()
+      }
+    })
+    const app = await open('/directories')
+    await click(app, dir(target))
+    expect(unitIDs(app)).toEqual(['sibling-unit'])
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    const listReads = wire.calls(routes.dirs).length
+    staleDetail.resolve(notFound())
+    await flushPromises()
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    expect(unitIDs(app)).toEqual(['sibling-unit'])
+    expect(wire.calls(routes.dirs)).toHaveLength(listReads)
+  })
+
+  it('DIR-OBSOLETE-404: a recovery list cannot replace a selection made while it is in flight', async () => {
+    const recoveryList = deferred<Response>()
+    let listCalls = 0
+    mockBrowser(r => {
+      if (r.url.pathname === routes.dirs) {
+        listCalls += 1
+        return listCalls <= 2
+          ? json({ directories: [directory(vault), directory(target)], archived_unit_count: 0 })
+          : recoveryList.promise
+      }
+      if (r.url.pathname === routes.detail) {
+        const path = r.url.searchParams.get('path')
+        if (path === vault) return notFound()
+        if (path === target) return json({ ...directory(target), can_read: true, effective_role: 'owner',
+          units: [{ ...activeUnit('sibling-after-recovery'), dir_path: target }] })
+        return notFound()
+      }
+    })
+    const app = await open('/directories')
+    expect(listCalls).toBeGreaterThanOrEqual(3)
+    await click(app, dir(target))
+    expect(unitIDs(app)).toEqual(['sibling-after-recovery'])
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    recoveryList.resolve(json({ directories: [directory(source)], archived_unit_count: 9 }))
+    await flushPromises()
+    expect(app.get(dir(target)).attributes('aria-current')).toBe('true')
+    expect(unitIDs(app)).toEqual(['sibling-after-recovery'])
+    expect(app.find(dir(source)).exists()).toBe(false)
+    expect(app.find(dir(target)).exists()).toBe(true)
+  })
+
+  it('DIR-UNBOUND-SETTINGS: settings draft stays bound to the loaded directory detail', async () => {
+    const detailB = deferred<Response>()
+    let bLoaded = false
+    const bSettings = { visibility: 'private', vault_fence: true }
+    const wire = mockBrowser(r => {
+      const path = r.url.searchParams.get('path')
+      if (r.url.pathname === routes.dirs) return json({
+        directories: [directory('/a', true, true, 'public', false),
+          directory('/b', true, true, bSettings.visibility, bSettings.vault_fence)], archived_unit_count: 0,
+      })
+      if (r.url.pathname === routes.detail) {
+        if (path === '/a') return json({ ...directory('/a', true, true, 'public', false), can_read: true, effective_role: 'owner', units: [] })
+        if (path === '/b') return bLoaded
+          ? json({ ...directory('/b', true, true, bSettings.visibility, bSettings.vault_fence), can_read: true, effective_role: 'owner', units: [] })
+          : detailB.promise
+        return notFound()
+      }
+      if (r.url.pathname === routes.settings && r.method === 'PATCH') {
+        const body = r.body as { visibility: string; vault_fence: boolean }
+        bSettings.visibility = body.visibility
+        bSettings.vault_fence = body.vault_fence
+        return json({ path, ...body })
+      }
+    })
+    const app = await open('/directories')
+    await click(app, tab('settings'))
+    expect(app.get('[role="tabpanel"]').get<HTMLSelectElement>('select[name="visibility"]').element.value).toBe('public')
+    await click(app, dir('/b'))
+    await click(app, tab('settings'))
+    const pending = app.get('[role="tabpanel"]')
+    expect(pending.findAll<HTMLInputElement | HTMLSelectElement>('input, select').every(el => el.element.disabled)).toBe(true)
+    expect(pending.element.querySelector('button[type="submit"]:enabled')).toBeNull()
+    await pending.get('form').trigger('submit')
+    await flushPromises()
+    expect(wire.calls(routes.settings, 'PATCH')).toHaveLength(0)
+
+    bLoaded = true
+    detailB.resolve(json({ ...directory('/b', true, true, 'private', true), can_read: true, effective_role: 'owner', units: [] }))
+    await flushPromises()
+    const loaded = app.get('[role="tabpanel"]')
+    expect(loaded.get<HTMLSelectElement>('select[name="visibility"]').element.value).toBe('private')
+    expect(loaded.get<HTMLInputElement>('input[name="vault_fence"]').element.checked).toBe(true)
+    expect(loaded.get('button[type="submit"]').element.matches(':disabled')).toBe(false)
+
+    await loaded.get('select[name="visibility"]').setValue('internal')
+    await loaded.get('input[name="vault_fence"]').setValue(false)
+    await loaded.get('form').trigger('submit')
+    await flushPromises()
+    expect(wire.calls(routes.settings, 'PATCH').map(r => [r.url.searchParams.get('path'), r.body])).toEqual([
+      ['/b', { visibility: 'internal', vault_fence: false }],
+    ])
+  })
+
+  it('DIR-MUTATION-AUTHZ: a settings write that revokes governance drops cached grants and disables writes', async () => {
+    let govern = true
+    let fenced = false
+    let grantsReads = 0
+    const wire = mockBrowser(r => {
+      const path = r.url.searchParams.get('path')
+      if (r.url.pathname === routes.dirs) return json({
+        directories: [directory(source, govern, govern, 'public', fenced)], archived_unit_count: 0,
+      })
+      if (r.url.pathname === routes.detail && path === source) return json({
+        ...directory(source, govern, govern, 'public', fenced), can_read: true,
+        effective_role: govern ? 'owner' : 'viewer', units,
+      })
+      if (r.url.pathname === routes.grants && r.method === 'GET') {
+        grantsReads += 1
+        if (!govern) return forbidden()
+        return json({ path: source, vault_fence: fenced, fenced_at: '/ops', direct: [],
+          inherited: [{ principal_type: 'user', principal_id: 'ops-parent-owner', role: 'owner', source_dir: '/ops', dir_path: '/ops' }] })
+      }
+      if (r.url.pathname === routes.settings && r.method === 'PATCH') {
+        const body = r.body as { visibility: string; vault_fence: boolean }
+        fenced = body.vault_fence
+        govern = false
+        return json({ path, ...body })
+      }
+    })
+    const app = await open('/directories')
+    await click(app, tab('humans'))
+    expect(app.get('[role="tabpanel"]').find(grantRow('user', 'ops-parent-owner', 'inherited')).exists()).toBe(true)
+    expect(grantsReads).toBe(1)
+    await click(app, tab('settings'))
+    await app.get('[role="tabpanel"]').get('input[name="vault_fence"]').setValue(true)
+    await app.get('[role="tabpanel"]').get('form').trigger('submit')
+    await flushPromises()
+    expect(wire.calls(routes.settings, 'PATCH')).toHaveLength(1)
+    expect(grantsReads).toBe(1)
+    await click(app, tab('humans'))
+    const humans = app.get('[role="tabpanel"]')
+    expect(humans.text()).toContain('需要目录 Owner 治理权限')
+    expect(humans.element.querySelector(testID('grant-row'))).toBeNull()
+    expect(humans.text()).not.toContain('ops-parent-owner')
+    expectNonEditable(humans)
+    for (const form of humans.findAll('form')) await form.trigger('submit')
+    await flushPromises()
+    await click(app, tab('settings'))
+    const settings = app.get('[role="tabpanel"]')
+    expect(settings.findAll<HTMLInputElement | HTMLSelectElement>('input, select').every(el => el.element.disabled)).toBe(true)
+    expect(settings.element.querySelector('[type="submit"]:enabled')).toBeNull()
+    expect(wire.writes()).toHaveLength(1)
+    expect(wire.calls(routes.grants)).toHaveLength(1)
+  })
+
+  it('DIR-MUTATION-AUTHZ: settings save keeps authoritative effective visibility under a private parent', async () => {
+    const privateChild = (vaultFence: boolean) => ({
+      ...directory('/ops/ci', true, true, 'public', vaultFence), effective_visibility: 'private' as const,
+    })
+    let fenced = false
+    const wire = mockBrowser(r => {
+      const path = r.url.searchParams.get('path')
+      if (r.url.pathname === routes.dirs) return json({
+        directories: [directory('/ops', false, false, 'private'), privateChild(fenced)], archived_unit_count: 0,
+      })
+      if (r.url.pathname === routes.detail && path === '/ops/ci') return json({
+        ...privateChild(fenced), can_read: true, effective_role: 'owner', units: [],
+      })
+      if (r.url.pathname === routes.settings && r.method === 'PATCH') {
+        const body = r.body as { visibility: string; vault_fence: boolean }
+        fenced = body.vault_fence
+        return json({ path, visibility: body.visibility, vault_fence: body.vault_fence })
+      }
+    })
+    const app = await openWithTokens('/directories')
+    await click(app, dir('/ops/ci'))
+    await click(app, tab('settings'))
+    await app.get('[role="tabpanel"]').get('input[name="vault_fence"]').setValue(true)
+    await app.get('[role="tabpanel"]').get('form').trigger('submit')
+    await flushPromises()
+    expect(wire.calls(routes.settings, 'PATCH').map(r => r.body)).toEqual([
+      { visibility: 'public', vault_fence: true },
+    ])
+    const child = app.get(dir('/ops/ci'))
+    expect(child.attributes('data-visibility')).toBe('private')
+    expect(child.classes()).toContain('vis-private')
+    expect(child.text()).toContain('私有')
+    expect(child.element.querySelector(testID('directory-lock'))).not.toBeNull()
+  })
+
+  it('DIR-STALE-DRAG: canceled and archive drops cannot replay old units while a valid multi-select drag moves current IDs', async () => {
+    const wire = mockBrowser(r => {
+      if (r.method === 'POST' && r.url.pathname === routes.move) {
+        const body = r.body as { unit_id: string; target_dir: string }
+        return json({ unit_id: body.unit_id, dir_path: body.target_dir, moved: true })
+      }
+    })
+    const app = await open('/directories')
+    await click(app, dir(source))
+    await click(app, unitRow('first'))
+    const stale = new DataTransfer()
+    await app.get(unitRow('first')).trigger('dragstart', { dataTransfer: stale })
+    await app.get(unitRow('first')).trigger('dragend', { dataTransfer: stale })
+    const unrelated = new DataTransfer()
+    unrelated.setData('text/plain', 'selected browser text')
+    await app.get(dir(target)).trigger('dragover', { dataTransfer: unrelated })
+    await app.get(dir(target)).trigger('drop', { dataTransfer: unrelated })
+    await flushPromises()
+    expect(wire.calls(routes.move, 'POST')).toHaveLength(0)
+
+    const archivedDrag = new DataTransfer()
+    await app.get(unitRow('first')).trigger('dragstart', { dataTransfer: archivedDrag })
+    await app.get(testID('archive-library')).trigger('dragover', { dataTransfer: archivedDrag })
+    await app.get(testID('archive-library')).trigger('drop', { dataTransfer: archivedDrag })
+    await flushPromises()
+    expect(wire.calls(routes.move, 'POST')).toHaveLength(0)
+    await app.get(unitRow('first')).trigger('dragend', { dataTransfer: archivedDrag })
+    await app.get(dir(target)).trigger('drop', { dataTransfer: unrelated })
+    await flushPromises()
+    expect(wire.calls(routes.move, 'POST')).toHaveLength(0)
+
+    await click(app, unitRow('second'), { ctrlKey: true })
+    await drag(app, 'first', dir(target))
+    const moves = wire.calls(routes.move, 'POST')
+    expect(moves.map(r => (r.body as { unit_id: string }).unit_id)).toEqual(['first', 'second'])
+    expect(moves.every(r => (r.body as { target_dir: string }).target_dir === target)).toBe(true)
+  })
+
+  it('DIR-MOVE-PROJECTION: moved, unchanged and conflicted results stay distinct and directory summaries refresh', async () => {
+    const records = ['project-1', 'project-2', 'project-3'].map(id => ({ ...activeUnit(id), dir_path: source }))
+    const counts = () => ({
+      source: records.filter(record => record.dir_path === source).length,
+      target: records.filter(record => record.dir_path === target).length,
+    })
+    const wire = mockBrowser(r => {
+      if (r.url.pathname === routes.dirs) {
+        const { source: sourceCount, target: targetCount } = counts()
+        return json({ directories: [
+          { ...directory(source), active_unit_count: sourceCount },
+          { ...directory(target), active_unit_count: targetCount },
+        ], archived_unit_count: 0 })
+      }
+      if (r.url.pathname === routes.detail) {
+        const path = r.url.searchParams.get('path')
+        if (path !== source && path !== target) return notFound()
+        return json({ ...directory(path), can_read: true, effective_role: 'owner',
+          units: records.filter(record => record.dir_path === path) })
+      }
+      if (r.method === 'POST' && r.url.pathname === routes.move) {
+        const body = r.body as { unit_id: string; target_dir: string }
+        const record = records.find(entry => entry.unit_id === body.unit_id)
+        if (!record || body.target_dir !== target) return notFound()
+        if (record.unit_id === 'project-3') {
+          return json({ error: { code: 'conflict', message: 'target revision conflict' } }, 409)
+        }
+        record.dir_path = target
+        return json({ unit_id: record.unit_id, dir_path: target, moved: record.unit_id === 'project-1' })
+      }
+    })
+    const app = await open('/directories')
+    await click(app, unitRow('project-1'))
+    await click(app, unitRow('project-2'), { ctrlKey: true })
+    await click(app, unitRow('project-3'), { ctrlKey: true })
+    await drag(app, 'project-1', dir(target))
+    expect(wire.calls(routes.move, 'POST')).toHaveLength(3)
+    expect(app.get('[role="status"]').text()).toMatch(/成功\s*1[\s\S]*未变更\s*1[\s\S]*失败\s*1/)
+    expect(app.get(dir(source)).attributes('aria-current')).toBe('true')
+    expect(app.get(dir(source)).text()).toMatch(/×\s*1/)
+    expect(app.get(dir(target)).text()).toMatch(/×\s*2/)
+    expect(unitIDs(app)).toEqual(['project-3'])
+  })
+
+  it('PULSE-RECONNECT-SNAPSHOT: authenticated reconnect resyncs fresh Overview data without a pulse', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let currentItems = [...radarItems]
+    let currentKPIs = { ...kpis }
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.overview) return
+      const scope = r.url.searchParams.get('dir') ?? '/'
+      const scoped = currentItems.filter(item => scope === '/' || item.dir_path === scope || item.dir_path.startsWith(`${scope}/`))
+      return json({ kpis: currentKPIs, in_flight: scoped })
+    })
+    const app = await open()
+    const initial = BrowserSocket.connections[0]!
+    initial.open()
+    await row(app, 'armed-sla').trigger('click')
+    expect(app.get(testID('inspector')).text()).toContain('ARMED')
+    initial.networkClose()
+    currentItems = currentItems.filter(item => item.unit_id !== 'armed-sla')
+    currentKPIs = { ...kpis, in_flight_instances: 10 }
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(BrowserSocket.connections).toHaveLength(2)
+    const replacement = BrowserSocket.connections[1]!
+    const beforeReopen = wire.calls(routes.overview).length
+    replacement.open()
+    await flushPromises()
+    expect(wire.calls(routes.overview).length).toBeGreaterThan(beforeReopen)
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe('/')
+    expect(app.findAll(`${testID('radar-row')}${unit('armed-sla')}`)).toHaveLength(0)
+    expect(app.get(testID('inspector')).text()).not.toContain('armed-sla')
+    expect(app.find(testID('inspector-empty')).exists()).toBe(true)
+    expect(app.get('[data-kpi="in_flight_instances"]').text()).toContain('10')
+  })
+
+  it('HUD-INSPECTOR-SLOT: 30 radar rows stay viewport-bound with a 360px inspector and visible pulse drawer', async () => {
+    const manyRows = Array.from({ length: 30 }, (_, index) =>
+      radar(`bulk-${index + 1}`, 30 - index, { gate_slots: { filled: 1, total: 2 } }))
+    mockBrowser(r => {
+      if (r.url.pathname !== routes.overview) return
+      const scope = r.url.searchParams.get('dir') ?? '/'
+      return json({ kpis: { ...kpis, in_flight_instances: 30 }, in_flight: scope === '/' ? manyRows : [] })
+    })
+    const app = await openWithTokens('/')
+    expect(app.findAll(testID('radar-row'))).toHaveLength(30)
+    const shell = app.get('.hud-shell')
+    const header = app.get('.hud-header')
+    const workspace = app.get('.hud-workspace')
+    const content = app.get('.hud-content')
+    const layout = app.get('.overview-layout')
+    const main = app.get('.overview-main')
+    const inspector = app.get(testID('inspector'))
+    const drawer = app.get(testID('pulse-drawer'))
+    const shellCSS = getComputedStyle(shell.element)
+    expect(shellCSS.display).toBe('flex')
+    expect(shellCSS.flexDirection).toBe('column')
+    expect(shellCSS.overflow).toBe('hidden')
+    expect(shellCSS.height === '100vh' || shellCSS.height === `${window.innerHeight}px`).toBe(true)
+    expect(getComputedStyle(header.element).height).toBe('44px')
+    const workspaceCSS = getComputedStyle(workspace.element)
+    expect(workspaceCSS.display).toBe('flex')
+    expect(workspaceCSS.overflow).toBe('hidden')
+    expect(parseFloat(workspaceCSS.minHeight) || 0).toBe(0)
+    const contentCSS = getComputedStyle(content.element)
+    expect(contentCSS.display).toBe('flex')
+    expect(contentCSS.overflow).toBe('hidden')
+    expect(parseFloat(contentCSS.minHeight) || 0).toBe(0)
+    expect(parseFloat(getComputedStyle(layout.element).minHeight) || 0).toBe(0)
+    expect(getComputedStyle(layout.element).overflow).toBe('hidden')
+    expect(parseFloat(getComputedStyle(main.element).minHeight) || 0).toBe(0)
+    expect(getComputedStyle(main.element).overflow).toBe('auto')
+    const inspectorCSS = getComputedStyle(inspector.element)
+    expect(inspectorCSS.width).toBe('360px')
+    expect(inspectorCSS.position).toBe('static')
+    expect(inspectorCSS.overflow).toBe('auto')
+    expect(inspector.element.parentElement).toBe(workspace.element)
+    expect(inspector.element.previousElementSibling).toBe(content.element)
+    const drawerCSS = getComputedStyle(drawer.element)
+    expect(drawerCSS.height).toBe('34px')
+    expect(drawerCSS.flexShrink).toBe('0')
+    expect(drawer.element.parentElement).toBe(shell.element)
+    expect(workspace.element.nextElementSibling).toBe(drawer.element)
+
+    const last = app.findAll(testID('radar-row')).at(-1)!
+    await last.trigger('click')
+    const selectedUnit = last.attributes('data-unit-id')!
+    expect(selectedUnit).toBe('bulk-30')
+    expect(app.get(testID('inspector')).text()).toContain('bulk-30')
+    expect(app.get(testID('inspector')).text()).toContain('run/bulk-30')
+    expect(app.get(testID('pulse-toggle')).isVisible()).toBe(true)
+    await click(app, testID('pulse-toggle'))
+    expect(getComputedStyle(drawer.element).height).toBe('176px')
+    expect(app.get(testID('pulse-toggle')).isVisible()).toBe(true)
+  })
+
+  it('RADAR-DISPATCHED: a dispatched reflex is in flight with ice styling and not labeled IDLE', async () => {
+    mockBrowser(r => {
+      if (r.url.pathname !== routes.overview) return
+      return json({ kpis: { ...kpis, in_flight_instances: 2 }, in_flight: [
+        radar('dispatched-row', 2, { reflex_state: { phase: 'DISPATCHED' } }),
+        radar('armed-row', 2, { timeout_state: { phase: 'ARMED', remaining_ms: 5000 } }),
+      ] })
+    })
+    const app = await openWithTokens('/')
+    const dispatchedRow = row(app, 'dispatched-row')
+    const dispatchedBadge = dispatchedRow.get(testID('radar-status'))
+    expect(dispatchedBadge.text()).toContain('DISPATCHED')
+    expect(dispatchedBadge.text()).not.toContain('IDLE')
+    expect(dispatchedRow.find('svg').attributes('data-glyph-kind')).toBe('reflex')
+    const accent = getComputedStyle(dispatchedBadge.element)
+    expect([accent.color, accent.borderLeftColor, accent.backgroundColor].some(color =>
+      /^(?:rgb\(141, 180, 214\)|rgb\(77, 115, 150\)|#8db4d6|#4d7396)$/i.test(color))).toBe(true)
+    const armedRow = row(app, 'armed-row')
+    const armedBadge = armedRow.get(testID('radar-status'))
+    expect(armedBadge.text()).toContain('ARMED')
+    expect(armedBadge.text()).not.toContain('IDLE')
+    expect(armedRow.find('svg').attributes('data-glyph-kind')).toBe('timeout')
+  })
+
+  it('GLYPH-SHAPE-CONTRACT: faceted dish, inward neuron arrowheads, ice ARMED and gray dashed nib lock', async () => {
+    const signal = mount(PrimitiveGlyph, { props: { kind: 'signal' } })
+    const signalSvg = signal.get<SVGElement>('svg')
+    const dish = signalSvg.element.querySelector('[data-glyph-part="dish"]')
+    expect(dish?.localName).toBe('polygon')
+    const dishPoints = dish!.getAttribute('points')!.match(numberToken) ?? []
+    expect(dishPoints.length / 2).toBeGreaterThanOrEqual(5)
+    expect(signalSvg.findAll('[data-glyph-part="facet"]').length).toBeGreaterThanOrEqual(2)
+    expect(signalSvg.findAll('[data-glyph-part="feed"]').length).toBeGreaterThanOrEqual(2)
+    const arcs = Array.from(signalSvg.element.querySelectorAll('path')).flatMap(path =>
+      path.getAttribute('d')?.match(/[Aa]/g) ?? [])
+    expect(arcs).toHaveLength(2)
+
+    const neuron = mount(PrimitiveGlyph, { props: { kind: 'neuron' } })
+    const arrows = Array.from(neuron.get<SVGElement>('svg').element.querySelectorAll('[data-arrowhead]'))
+    expect(arrows).toHaveLength(4)
+    for (const arrow of arrows) {
+      const nums = (arrow.getAttribute('points')!.match(numberToken) ?? []).map(Number)
+      const points = [0, 2, 4].map(index => [nums[index]!, nums[index + 1]!] as Point)
+      const distance = ([x, y]: Point) => Math.hypot(x - 26, y - 20)
+      const tip = points.reduce((closest, candidate) => distance(candidate) < distance(closest) ? candidate : closest)
+      const base = points.filter(point => point !== tip)
+      const baseMid: Point = [(base[0]![0] + base[1]![0]) / 2, (base[0]![1] + base[1]![1]) / 2]
+      const inward = (tip[0] - baseMid[0]) * (26 - baseMid[0]) + (tip[1] - baseMid[1]) * (20 - baseMid[1])
+      expect(inward).toBeGreaterThan(0)
+    }
+
+    const armed = mount(PrimitiveGlyph, { props: { kind: 'timeout', state: 'ARMED' } })
+    const armedStrokes = Array.from(armed.get<SVGElement>('svg').element.querySelectorAll('[stroke]'))
+      .map(el => el.getAttribute('stroke')!.toLowerCase())
+    expect(armedStrokes.length).toBeGreaterThan(0)
+    expect(armedStrokes.every(stroke => stroke === '#8db4d6')).toBe(true)
+
+    const task = mount(PrimitiveGlyph, { props: { kind: 'task', nibMissing: true } })
+    const taskSvg = task.get<SVGElement>('svg')
+    const lock = taskSvg.element.querySelector('[data-glyph-part="lock"]')
+    expect(lock).not.toBeNull()
+    expect(lock!.getAttribute('stroke')?.toLowerCase()).toBe('#5c697a')
+    expect(lock!.getAttribute('stroke-dasharray')).toBeTruthy()
+    expect(lock!.getAttribute('fill')).toBe('none')
+    expect(task.text()).toContain('[⊘ 需 nib]')
+    await task.setProps({ nibMissing: false })
+    expect(taskSvg.element.querySelector('[data-glyph-part="lock"]')).toBeNull()
+    expect(task.text()).not.toContain('[⊘ 需 nib]')
+  })
+
+  it('RADAR-PRIMITIVE-CUES: gate, ARMED timeout and cooldown reflex render their driving primitive glyphs', async () => {
+    mockBrowser(r => {
+      if (r.url.pathname !== routes.overview) return
+      return json({ kpis: { ...kpis, in_flight_instances: 3, active_cooldowns: 1 }, in_flight: [
+        radar('gate-3-4', 4, { gate_slots: { filled: 3, total: 4, missing_slots: ['final-slot'] } }),
+        radar('armed-timeout', 3, { timeout_state: { phase: 'ARMED', remaining_ms: 5000 } }),
+        radar('cooling-reflex', 2, { reflex_state: { phase: 'SUCCEEDED', cooldown_remaining_ms: 252_000, suppressed_cooldown_count: 2 } }),
+      ] })
+    })
+    const app = await openWithTokens('/')
+    expect(radarKeys(app)).toEqual([
+      ['gate-3-4', 'run/gate-3-4'], ['armed-timeout', 'run/armed-timeout'], ['cooling-reflex', 'run/cooling-reflex'],
+    ])
+    const gateSvg = row(app, 'gate-3-4').get<SVGElement>('svg')
+    expect(gateSvg.attributes('data-glyph-kind')).toBe('gate')
+    expect(closedOutlines(gateSvg.element).some(points => matchesOutline(points,
+      [[6, 6], [34, 6], [46, 20], [34, 34], [6, 34]]))).toBe(true)
+    expect(row(app, 'gate-3-4').get(testID('radar-status')).text()).toContain('GATE 3/4')
+
+    const armedSvg = row(app, 'armed-timeout').get<SVGElement>('svg')
+    expect(armedSvg.attributes('data-glyph-kind')).toBe('timeout')
+    expect(closedOutlines(armedSvg.element)).toHaveLength(2)
+    expect(row(app, 'armed-timeout').get(testID('radar-status')).text()).toContain('ARMED')
+
+    const cooldownRow = row(app, 'cooling-reflex')
+    const cooldownSvg = cooldownRow.get<SVGElement>('svg')
+    expect(cooldownSvg.attributes('data-glyph-kind')).toBe('reflex')
+    expect(cooldownSvg.element.querySelector('rect[stroke="#DFB564"][stroke-dasharray]')).not.toBeNull()
+    expect(cooldownSvg.text()).toMatch(/CD\s+04:12/)
+    expect(cooldownRow.classes()).toContain('cooldown-row')
+    const rowStyle = getComputedStyle(cooldownRow.element)
+    expect(rowStyle.borderTopStyle).toBe('dashed')
+    expect(rowStyle.borderTopColor).toMatch(/^(?:rgb\(223, 181, 100\)|#dfb564)$/i)
+    expect(cooldownRow.get(testID('radar-status')).text()).toMatch(/COOLDOWN|CD/)
+  })
+
+  it('VIEWPOINT-UNAVAILABLE: a non-dev Bearer session hides act-as and local Owner and keeps Bearer replacement working', async () => {
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.who) return
+      const authorization = r.headers.get('Authorization')
+      if (authorization === 'Bearer bearer-a') return json(whoami(false, false, 'user', 'bearer-a-id'))
+      if (authorization === 'Bearer bearer-b') return json(whoami(false, false, 'user', 'bearer-b-id'))
+      return unauthorized()
+    })
+    window.localStorage.setItem('nerv.bearerToken', 'bearer-a')
+    const app = await open()
+    expect(authState.mode).toBe('bearer')
+    expect(authState.whoami?.dev_mode).toBe(false)
+    expect(BrowserSocket.connections).toHaveLength(1)
+    const initialSocket = BrowserSocket.connections[0]!
+    expect(initialSocket.url.searchParams.get('token')).toBe('bearer-a')
+
+    await click(app, testID('viewpoint-toggle'))
+    expect(app.find(testID('viewpoint-form')).exists()).toBe(false)
+    expect(app.find(testID('dev-owner-reset')).exists()).toBe(false)
+    expect(app.find(testID('bearer-form')).exists()).toBe(true)
+
+    const epoch = sessionState.epoch
+    const requestCount = wire.requests.length
+    await switchViewpoint('agent', 'bot-1')
+    await switchToDevOwner()
+    await flushPromises()
+    expect(sessionState.epoch).toBe(epoch)
+    expect(wire.requests).toHaveLength(requestCount)
+    expect(BrowserSocket.connections).toEqual([initialSocket])
+    expect(initialSocket.close).not.toHaveBeenCalled()
+    expect(authState.mode).toBe('bearer')
+    expect(authState.bearerToken).toBe('bearer-a')
+    expect(window.localStorage.getItem('nerv.bearerToken')).toBe('bearer-a')
+
+    await app.get('input[name="bearer_token"]').setValue('bearer-b')
+    await app.get(testID('bearer-form')).trigger('submit')
+    await flushPromises()
+    expect(wire.calls(routes.who).at(-1)?.headers.get('Authorization')).toBe('Bearer bearer-b')
+    expect(initialSocket.close).toHaveBeenCalledTimes(1)
+    expect(BrowserSocket.connections).toHaveLength(2)
+    const replacement = BrowserSocket.connections[1]!
+    expect(replacement.url.searchParams.get('token')).toBe('bearer-b')
+    expect(authState.bearerToken).toBe('bearer-b')
+    expect(authState.whoami?.principal.id).toBe('bearer-b-id')
+    expect(window.localStorage.getItem('nerv.bearerToken')).toBe('bearer-b')
+    expect(wire.calls(routes.dirs).at(-1)?.headers.get('Authorization')).toBe('Bearer bearer-b')
+    await click(app, testID('viewpoint-toggle'))
+    expect(app.find(testID('viewpoint-form')).exists()).toBe(false)
+    expect(app.find(testID('dev-owner-reset')).exists()).toBe(false)
+  })
+
+  it('VIEWPOINT-UNAVAILABLE: dev mode without allow_viewpoint_switch hides act-as and blocks switching', async () => {
+    const wire = mockBrowser(r => {
+      if (r.url.pathname !== routes.who) return
+      return r.headers.get('Authorization') === 'Bearer bearer-c'
+        ? json(whoami(true, false, 'agent', 'readonly-bot'))
+        : unauthorized()
+    })
+    window.localStorage.setItem('nerv.bearerToken', 'bearer-c')
+    const app = await open()
+    expect(authState.whoami?.dev_mode).toBe(true)
+    expect(authState.whoami?.allow_viewpoint_switch).toBe(false)
+    await click(app, testID('viewpoint-toggle'))
+    expect(app.find(testID('viewpoint-form')).exists()).toBe(false)
+    expect(app.find(testID('dev-owner-reset')).exists()).toBe(true)
+    const epoch = sessionState.epoch
+    const requestCount = wire.requests.length
+    const socket = BrowserSocket.connections[0]!
+    await switchViewpoint('user', 'someone')
+    await flushPromises()
+    expect(sessionState.epoch).toBe(epoch)
+    expect(wire.requests).toHaveLength(requestCount)
+    expect(BrowserSocket.connections).toEqual([socket])
+    expect(socket.close).not.toHaveBeenCalled()
+    expect(authState.mode).toBe('bearer')
+    expect(authState.bearerToken).toBe('bearer-c')
   })
 })

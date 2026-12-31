@@ -183,11 +183,6 @@ func TestCLIListenServesEmbeddedWebUI(t *testing.T) {
 	assertWhoAmI(t, getCLIResponse(t, ctx, base, "/api/v1/whoami"))
 	root := getCLIResponse(t, ctx, base, "/")
 	directories := getCLIResponse(t, ctx, base, "/directories")
-	// Slice 042's unmounted listener returns the same plain 404 for both paths.
-	if root.status == http.StatusNotFound && directories.status == http.StatusNotFound &&
-		bytes.Equal(root.body, []byte("404 page not found\n")) && bytes.Equal(directories.body, root.body) {
-		t.Skip("PENDING_IMPL: CLI must inject webui.DistFS into server.ServerConfig.StaticFS")
-	}
 	assertIndex(t, "/", root, index)
 	assertIndex(t, "/directories", directories, index)
 }

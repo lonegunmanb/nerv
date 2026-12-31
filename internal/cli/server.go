@@ -25,6 +25,7 @@ import (
 	"github.com/lonegunmanb/nerv/internal/runtime/watch"
 	"github.com/lonegunmanb/nerv/internal/server"
 	"github.com/lonegunmanb/nerv/internal/store"
+	"github.com/lonegunmanb/nerv/internal/webui"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
 	"github.com/spf13/cobra"
 )
@@ -349,12 +350,17 @@ func runServer(cmd *cobra.Command, opts Options) error {
 }
 
 func newHTTPServer(cfg serverConfig, opts Options, st store.Store, runtime *serverRuntime) *server.Server {
+	staticFS, err := webui.DistFS()
+	if err != nil {
+		staticFS = nil
+	}
 	srv := server.New(server.ServerConfig{
 		ListenAddr: cfg.listen,
 		Store:      st,
 		Observer:   runtime.engine,
 		Mover:      runtime.watchMgr,
 		DBDriver:   cfg.driver,
+		StaticFS:   staticFS,
 		Auth: server.AuthConfig{
 			DevMode:              cfg.devMode,
 			AllowViewpointSwitch: cfg.devMode,
