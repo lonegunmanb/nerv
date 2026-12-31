@@ -21,21 +21,24 @@ type RequireSpec struct {
 
 // ExternalBlock is a decoded signal, judge, task, or reflex.
 type ExternalBlock struct {
-	Kind         BlockKind
-	TypeName     string
-	Name         string
-	Provider     string
-	OnExpr       hcl.Expression
-	WhenExpr     hcl.Expression
-	Model        string
-	ModelRange   hcl.Range
-	Timeout      time.Duration
-	TimeoutSet   bool
-	TimeoutRange hcl.Range
-	Require      *RequireSpec
-	Attrs        map[string]hcl.Expression
-	Schema       BlockSchema
-	Range        hcl.Range
+	Kind              BlockKind
+	TypeName          string
+	Name              string
+	Provider          string
+	OnExpr            hcl.Expression
+	WhenExpr          hcl.Expression
+	Model             string
+	ModelRange        hcl.Range
+	Timeout           time.Duration
+	TimeoutSet        bool
+	TimeoutRange      hcl.Range
+	PollInterval      time.Duration
+	PollIntervalSet   bool
+	PollIntervalRange hcl.Range
+	Require           *RequireSpec
+	Attrs             map[string]hcl.Expression
+	Schema            BlockSchema
+	Range             hcl.Range
 }
 
 // Address returns the canonical kind.type.name address.
@@ -275,6 +278,10 @@ func decodeExternalKernelAttr(kind BlockKind, name string, attr *golden.HclAttri
 		if kind == KindTask {
 			return decodeTimeoutAttr(attr, out)
 		}
+	case "poll_interval":
+		if kind == KindSignal {
+			return decodePollIntervalAttr(attr, out)
+		}
 	}
 	return nil
 }
@@ -321,6 +328,29 @@ func decodeTimeoutAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagno
 	out.Timeout = duration
 	out.TimeoutSet = true
 	out.TimeoutRange = attr.SrcRange
+	return nil
+}
+
+func decodePollIntervalAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagnostics {
+	value, ok := staticStringLiteral(attr.Expr)
+	if !ok || strings.TrimSpace(value) == "" {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid signal poll interval",
+			fmt.Sprintf("signal %q attribute \"poll_interval\" must be a non-blank static duration string literal", out.Address()),
+			rangePtr(attr.SrcRange),
+		)}
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid signal poll interval",
+			fmt.Sprintf("signal %q attribute \"poll_interval\" must be a positive duration, got %q", out.Address(), value),
+			rangePtr(attr.SrcRange),
+		)}
+	}
+	out.PollInterval = duration
+	out.PollIntervalSet = true
+	out.PollIntervalRange = attr.SrcRange
 	return nil
 }
 
@@ -447,6 +477,8 @@ func isExternalNonBusinessAttr(kind BlockKind, name string) bool {
 		return kind == KindJudge
 	case "timeout":
 		return kind == KindTask
+	case "poll_interval":
+		return kind == KindSignal
 	default:
 		return false
 	}

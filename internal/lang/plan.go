@@ -44,19 +44,20 @@ type PlanRequireSpec struct {
 }
 
 type PlanExternalNode struct {
-	Address     string               `json:"address"`
-	Kind        BlockKind            `json:"kind"`
-	TypeName    string               `json:"type_name"`
-	Name        string               `json:"name"`
-	Provider    string               `json:"provider"`
-	Execution   spi.ExecutionClass   `json:"execution"`
-	Idempotency spi.IdempotencyClass `json:"idempotency,omitempty"`
-	OnExpr      string               `json:"on_expr,omitempty"`
-	WhenExpr    string               `json:"when_expr,omitempty"`
-	Model       string               `json:"model,omitempty"`
-	TimeoutNS   int64                `json:"timeout_ns,omitempty"`
-	Require     *PlanRequireSpec     `json:"require,omitempty"`
-	Attrs       map[string]string    `json:"attrs"`
+	Address        string               `json:"address"`
+	Kind           BlockKind            `json:"kind"`
+	TypeName       string               `json:"type_name"`
+	Name           string               `json:"name"`
+	Provider       string               `json:"provider"`
+	Execution      spi.ExecutionClass   `json:"execution"`
+	Idempotency    spi.IdempotencyClass `json:"idempotency,omitempty"`
+	OnExpr         string               `json:"on_expr,omitempty"`
+	WhenExpr       string               `json:"when_expr,omitempty"`
+	Model          string               `json:"model,omitempty"`
+	TimeoutNS      int64                `json:"timeout_ns,omitempty"`
+	PollIntervalNS int64                `json:"poll_interval_ns,omitempty"`
+	Require        *PlanRequireSpec     `json:"require,omitempty"`
+	Attrs          map[string]string    `json:"attrs"`
 }
 
 type PlanGateOnSlot struct {
@@ -430,20 +431,25 @@ func buildPlanExternalNode(block ExternalBlock, filesByPath map[string][]byte) (
 	if block.TimeoutSet {
 		timeoutNS = block.Timeout.Nanoseconds()
 	}
+	var pollIntervalNS int64
+	if block.PollIntervalSet {
+		pollIntervalNS = block.PollInterval.Nanoseconds()
+	}
 	return PlanExternalNode{
-		Address:     block.Address(),
-		Kind:        block.Kind,
-		TypeName:    block.TypeName,
-		Name:        block.Name,
-		Provider:    block.Provider,
-		Execution:   block.Schema.Execution,
-		Idempotency: block.Schema.Idempotency,
-		OnExpr:      onExpr,
-		WhenExpr:    whenExpr,
-		Model:       block.Model,
-		TimeoutNS:   timeoutNS,
-		Require:     require,
-		Attrs:       attrs,
+		Address:        block.Address(),
+		Kind:           block.Kind,
+		TypeName:       block.TypeName,
+		Name:           block.Name,
+		Provider:       block.Provider,
+		Execution:      block.Schema.Execution,
+		Idempotency:    block.Schema.Idempotency,
+		OnExpr:         onExpr,
+		WhenExpr:       whenExpr,
+		Model:          block.Model,
+		TimeoutNS:      timeoutNS,
+		PollIntervalNS: pollIntervalNS,
+		Require:        require,
+		Attrs:          attrs,
 	}, nil
 }
 

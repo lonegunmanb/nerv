@@ -1480,6 +1480,10 @@ func (c *gateChecker) traversalBoundary(ctx scopeContext, traversal hcl.Traversa
 		return rawSignalBoundary()
 	}
 	switch root {
+	case "secret":
+		// Secret references are credentials, not signal inputs; they do not
+		// widen a reflex/action signal boundary for NERV002.
+		return signalBoundary{}
 	case "gate":
 		return c.gateTraversalBoundary(traversal, seen)
 	case "self":
