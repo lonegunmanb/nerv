@@ -7,11 +7,12 @@ import { router } from '../router'
 import tokens from '../styles/tokens.css?raw'
 
 const source = '/ops/ci'
-const target = '/ops/发布'
+const target = '/ops/releases-2026'
 const vault = '/sec/vault'
 const viewOnly = '/ops/view-only'
-const unitID = 'release+42'
+const unitID = 'release-42'
 const resourceKey = 'repo/引擎#42 & retry'
+const secondResourceKey = 'repo/引擎#43 & review'
 const fixedTime = '2026-01-01T00:00:00Z'
 const routes = { who: '/api/v1/whoami', dirs: '/api/v1/directories', overview: '/api/v1/overview',
   detail: '/api/v1/directories/detail', grants: '/api/v1/directories/grants',
@@ -19,6 +20,9 @@ const routes = { who: '/api/v1/whoami', dirs: '/api/v1/directories', overview: '
 const revoke = `/api/v1/units/${encodeURIComponent(unitID)}/revoke`
 const kpis = { active_units: 17, in_flight_instances: 11, pending_triage_actions: 7,
   active_cooldowns: 3, expired_timeouts: 2 }
+const emptyKPIs = { active_units: 0, in_flight_instances: 0, pending_triage_actions: 0,
+  active_cooldowns: 0, expired_timeouts: 0 }
+const targetKPIs = { ...emptyKPIs, active_units: 2, in_flight_instances: 1 }
 
 function directory(path: string, can_govern = true, can_operate = can_govern,
   visibility = 'public', vault_fence = false) {
@@ -26,23 +30,32 @@ function directory(path: string, can_govern = true, can_operate = can_govern,
 }
 
 function radar(id: string, urgency_rank: number, extra = {}) {
-  return { unit_id: id, dir_path: source, resource_key: resourceKey, urgency_rank,
+  return { unit_id: id, dir_path: source, resource_key: `run/${id}`, urgency_rank,
     gate_slots: { filled: 0, total: 0 }, timeout_state: {}, reflex_state: {}, ...extra }
 }
 
+const releaseInstances = [
+  { key: resourceKey, missing: 'release-approval', filled: 3, total: 4 },
+  { key: secondResourceKey, missing: 'artifact-attestation', filled: 1, total: 2 },
+] as const
 const radarItems = [
-  radar('await-checks', 1, { gate_slots: { filled: 3, total: 4, missing_slots: ['independent-review'] } }),
+  radar('await-checks', 1, { resource_key: resourceKey,
+    gate_slots: { filled: 3, total: 4, missing_slots: ['independent-review'] } }),
   radar('cool-off', 3, { reflex_state: { phase: 'SUCCEEDED', cooldown_remaining_ms: 252_000, suppressed_cooldown_count: 13 } }),
-  radar(unitID, 6, { reflex_state: { phase: 'MANUAL_REVIEW' } }),
+  ...releaseInstances.map(({ key, missing, filled, total }, i) => radar(unitID, i === 0 ? 6 : 1, {
+    resource_key: key, gate_slots: { filled, total, missing_slots: [missing] },
+    ...(i === 0 ? { reflex_state: { phase: 'MANUAL_REVIEW' } } : {}),
+  })),
   radar('expired-sla', 5, { timeout_state: { phase: 'EXPIRED' } }),
-  radar('check-receipt', 4, { reflex_state: { phase: 'RECONCILING' } }),
+  radar('check-receipt', 4, { dir_path: target, reflex_state: { phase: 'RECONCILING' } }),
   radar('armed-sla', 2, { timeout_state: { phase: 'ARMED', remaining_ms: 1_122_000 } }),
 ]
 const privateItem = radar('vault-only-unit', 6, { dir_path: vault, can_operate: true,
   gate_slots: { filled: 3, total: 4, missing_slots: ['vault-only-slot'] } })
-const units = ['first', 'second', 'third', 'fourth'].map(unit_id => ({ unit_id, dir_path: source,
+const activeUnit = (unit_id: string) => ({ unit_id, dir_path: source,
   status: 'ACTIVE', plan_revision: 'abc123', source_path: `active/ops/ci/${unit_id}.nerv.hcl`, authz_epoch: 5,
-  created_at: fixedTime, updated_at: fixedTime }))
+  created_at: fixedTime, updated_at: fixedTime })
+const units = ['first', 'second', 'third', 'fourth'].map(activeUnit)
 
 function whoami(dev = true, switchAllowed = dev, type = 'user', id = 'local-dev-owner') {
   return { principal: { type, id, is_local_dev_owner: dev && id === 'local-dev-owner' },
@@ -55,6 +68,7 @@ function json(value: unknown, status = 200) {
 
 const notFound = () => json({ error: { code: 'not_found', message: 'resource not found' } }, 404)
 const unauthorized = () => json({ error: { code: 'unauthorized', message: 'unauthorized' } }, 401)
+const forbidden = () => json({ error: { code: 'forbidden', message: 'directory governance required' } }, 403)
 
 interface WireRequest {
   method: string
@@ -96,21 +110,32 @@ class BrowserSocket extends EventTarget {
     this.onmessage?.(event)
   }
 
-  close = vi.fn(() => {
+  networkClose() { this.finishClose(1006, false) }
+
+  close = vi.fn(() => { this.finishClose(1000, true) })
+
+  private finishClose(code: number, wasClean: boolean) {
     if (this.readyState === BrowserSocket.CLOSED) return
     this.readyState = BrowserSocket.CLOSED
-    const event = new CloseEvent('close')
+    const event = new CloseEvent('close', { code, wasClean })
     this.dispatchEvent(event)
     this.onclose?.(event)
-  })
+  }
 }
 
-function defaultResponse({ url }: WireRequest) {
+function defaultResponse({ method, url }: WireRequest) {
+  if (method !== 'GET') return notFound()
   switch (url.pathname) {
     case routes.who: return json(whoami())
     case routes.dirs: return json({ directories: [directory('/'), directory(source), directory(target),
       directory(viewOnly, false), directory(vault, true, true, 'private', true)], archived_unit_count: 28 })
-    case routes.overview: return json({ kpis, in_flight: radarItems })
+    case routes.overview: {
+      const scope = url.searchParams.get('dir') || '/'
+      const in_flight = radarItems.filter(item => scope === '/' || item.dir_path === scope || item.dir_path.startsWith(`${scope}/`))
+      const counts = scope === '/' || scope === '/ops' ? kpis : scope === target ? targetKPIs
+        : scope === source ? { ...kpis, active_units: 15, in_flight_instances: 10 } : emptyKPIs
+      return json({ kpis: counts, in_flight })
+    }
     case routes.detail: {
       const path = url.searchParams.get('path') ?? '/'
       return json({ ...directory(path), can_read: true, effective_role: 'owner', units: path === source ? units : [] })
@@ -136,6 +161,7 @@ function mockBrowser(intercept?: Intercept) {
   return {
     requests,
     calls: (path: string, method = 'GET') => requests.filter(r => r.url.pathname === path && r.method === method),
+    writes: () => requests.filter(r => r.method !== 'GET'),
   }
 }
 
@@ -171,8 +197,33 @@ async function openWithTokens(path = '/') {
 const testID = (id: string) => `[data-testid="${id}"]`
 const dir = (path: string) => `[data-directory-path="${path}"]`
 const unit = (id: string) => `[data-unit-id="${id}"]`
-const row = (app: VueWrapper, id: string) => app.get(`${testID('radar-row')}${unit(id)}`)
+const row = (app: VueWrapper, id: string, key = `run/${id}`) =>
+  app.get(`${testID('radar-row')}${unit(id)}[data-resource-key="${key}"]`)
+const radarKeys = (app: VueWrapper) => app.findAll(testID('radar-row')).map(r =>
+  [r.attributes('data-unit-id'), r.attributes('data-resource-key')])
+const unitRow = (id: string) => `${testID('unit-row')}${unit(id)}`
+const unitIDs = (app: VueWrapper) => app.findAll(testID('unit-row')).map(r => r.attributes('data-unit-id'))
 const tab = (id: string) => `[role="tab"][data-tab="${id}"]`
+const grantRow = (type: 'user' | 'agent', id: string, origin: 'direct' | 'inherited') =>
+  `${testID('grant-row')}[data-principal-type="${type}"][data-principal-id="${id}"][data-grant-origin="${origin}"]`
+const grantEditors = ['input', 'select', 'textarea', 'button[type="submit"]', testID('grant-delete'), testID('grant-edit')].join(',')
+
+function expectGrantRole(member: ReturnType<VueWrapper['get']>, role: 'owner' | 'operator' | 'viewer') {
+  const rendered = member.get(testID('grant-role'))
+  const value = rendered.element instanceof HTMLSelectElement ? rendered.element.value : rendered.text()
+  expect(value.trim().toLowerCase()).toBe(role)
+}
+
+function expectNonEditable(panel: ReturnType<VueWrapper['get']>) {
+  for (const field of panel.findAll(grantEditors)) expect(field.element.matches(':disabled')).toBe(true)
+}
+
+function expectKPIs(app: VueWrapper, values: typeof kpis) {
+  expect(app.findAll(testID('kpi-card'))).toHaveLength(5)
+  for (const [key, value] of Object.entries(values)) {
+    expect(app.get(`[data-kpi="${key}"]`).text()).toMatch(new RegExp(`\\b${value}\\b`))
+  }
+}
 
 async function click(app: VueWrapper, selector: string, options?: Record<string, unknown>) {
   await app.get(selector).trigger('click', options)
@@ -189,10 +240,127 @@ async function actAsAgent(app: VueWrapper) {
 
 async function drag(app: VueWrapper, id: string, targetSelector: string) {
   const dataTransfer = new DataTransfer()
-  await app.get(`${testID('unit-row')}${unit(id)}`).trigger('dragstart', { dataTransfer })
+  await app.get(unitRow(id)).trigger('dragstart', { dataTransfer })
   await app.get(targetSelector).trigger('dragover', { dataTransfer })
   await app.get(targetSelector).trigger('drop', { dataTransfer })
   await flushPromises()
+}
+
+function mockMoves(ids: readonly string[], conflictID?: string) {
+  const records = ids.map(activeUnit)
+  const countAt = (path: string) => records.filter(record => record.dir_path === path).length
+  return mockBrowser(r => {
+    const { url, method } = r
+    if (method === 'GET' && url.pathname === routes.dirs) return json({ directories: [source, target].map(path => ({
+      ...directory(path), active_unit_count: countAt(path),
+    })), archived_unit_count: 0 })
+    if (method === 'GET' && url.pathname === routes.detail) {
+      const path = url.searchParams.get('path')
+      if (path !== source && path !== target) return notFound()
+      return json({ ...directory(path), can_read: true, effective_role: 'owner',
+        units: records.filter(record => record.dir_path === path) })
+    }
+    if (method !== 'POST' || url.pathname !== routes.move) return
+    const request = r.body as { unit_id: string; target_dir: string }
+    const record = records.find(entry => entry.unit_id === request.unit_id)
+    if (!record || request.target_dir !== target) return notFound()
+    if (record.unit_id === conflictID) {
+      return json({ error: { code: 'conflict', message: 'unit already exists in target directory' } }, 409)
+    }
+    const moved = record.dir_path !== target
+    record.dir_path = target
+    record.source_path = `active${target}/${record.unit_id}.nerv.hcl`
+    return json({ unit_id: record.unit_id, dir_path: target, moved })
+  })
+}
+
+type Point = [number, number]
+const numberToken = /-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi
+
+// Read closed straight outlines; open and curved paths must not pass as polygons.
+function closedOutlines(svg: SVGElement): Point[][] {
+  const polygons = Array.from(svg.querySelectorAll('polygon[points]'), polygon => {
+    const xy = polygon.getAttribute('points')!.match(numberToken)?.map(Number) ?? []
+    return xy.flatMap((x, i): Point[] => i % 2 === 0 && i + 1 < xy.length ? [[x, xy[i + 1]!]] : [])
+  })
+  const paths = Array.from(svg.querySelectorAll('path[d]')).flatMap(path => {
+    const data = path.getAttribute('d')!
+    return (data.match(/[Mm][^Mm]*[Zz]/g) ?? []).flatMap(subpath => {
+      const parts = subpath.match(/[MLHVZ]|-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []
+      if (!/^[MLHVZ\d.,\s+-]+$/i.test(subpath.replace(numberToken, '0'))) return []
+      const points: Point[] = []
+      let command = ''
+      let x = 0
+      let y = 0
+      for (let i = 0; i < parts.length;) {
+        const part = parts[i]!
+        if (/^[a-z]$/i.test(part)) {
+          command = part
+          i++
+          if (command.toUpperCase() === 'Z') break
+        }
+        const relative = command === command.toLowerCase()
+        if (command.toUpperCase() !== 'V') x = (relative ? x : 0) + Number(parts[i++])
+        if (command.toUpperCase() !== 'H') y = (relative ? y : 0) + Number(parts[i++])
+        points.push([x, y])
+        if (command === 'M' || command === 'm') command = relative ? 'l' : 'L'
+      }
+      return points.length >= 3 && points.every(point => point.every(Number.isFinite)) ? [points] : []
+    })
+  })
+  return [...polygons, ...paths].map(points => points.length > 1 && String(points[0]) === String(points.at(-1))
+    ? points.slice(0, -1) : points)
+}
+
+function matchesOutline(points: Point[], expected: Point[]) {
+  return points.length === expected.length && [points, points.slice().reverse()].some(order =>
+    order.some((_, start) => expected.every((point, i) => String(point) === String(order[(start + i) % order.length]))))
+}
+
+function bounds(points: Point[]) {
+  const xs = points.map(([x]) => x), ys = points.map(([, y]) => y)
+  return [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)] as const
+}
+
+function expectNoRadiusOrGlow(element: Element) {
+  for (const el of [element, ...element.querySelectorAll('*')]) {
+    const css = getComputedStyle(el)
+    for (const radius of [css.borderRadius, css.borderTopLeftRadius, css.borderTopRightRadius,
+      css.borderBottomLeftRadius, css.borderBottomRightRadius]) {
+      expect(radius).toMatch(/^(?:0(?:px|%)?(?:[ /]+|$))*$/)
+    }
+    expect(css.boxShadow).toMatch(/^(?:none)?$/)
+    expect(css.textShadow).toMatch(/^(?:none)?$/)
+    expect(`${css.filter} ${el.getAttribute('filter') ?? ''}`).not.toMatch(/drop-shadow|url\(/)
+  }
+}
+
+function expectFourCorners(element: Element) {
+  for (const [y, x, oppositeY, oppositeX] of [
+    ['top', 'left', 'bottom', 'right'], ['top', 'right', 'bottom', 'left'],
+    ['bottom', 'left', 'top', 'right'], ['bottom', 'right', 'top', 'left'],
+  ]) {
+    // happy-dom does not expose pseudo-element styles; the reticle has four measurable decorative elements.
+    const corner = element.querySelectorAll(`[data-reticle-corner="${y}-${x}"]`)
+    expect(corner).toHaveLength(1)
+    const css = getComputedStyle(corner[0]!)
+    expect(css.position).toBe('absolute')
+    expect(parseFloat(css.width)).toBeGreaterThan(0)
+    expect(parseFloat(css.height)).toBeGreaterThan(0)
+    expect(css.display).not.toBe('none')
+    expect(css.visibility).not.toBe('hidden')
+    expect(Number(css.opacity || 1)).toBeGreaterThan(0)
+    for (const side of [y, x]) {
+      expect(Math.abs(parseFloat(css.getPropertyValue(side)))).toBeLessThanOrEqual(4)
+      expect(parseFloat(css.getPropertyValue(`border-${side}-width`))).toBeGreaterThan(0)
+      expect(css.getPropertyValue(`border-${side}-style`)).toBe('solid')
+      expect(css.getPropertyValue(`border-${side}-color`)).not.toMatch(/^(?:|transparent|rgba\(.*?,\s*0\))$/)
+    }
+    for (const side of [oppositeY, oppositeX]) {
+      const width = parseFloat(css.getPropertyValue(`border-${side}-width`)) || 0
+      if (width > 0) expect(css.getPropertyValue(`border-${side}-style`)).toMatch(/^(?:none|hidden)$/)
+    }
+  }
 }
 
 // Probe 1: Distinct 4 + 3 glyphs, hard edge geometry, cooldown, lock and HUD visual contracts.
@@ -228,27 +396,40 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
 
   it.skip('PENDING_IMPL: renders all seven distinct hard edge glyphs and instance badges', () => {
     const kinds = ['signal', 'gate', 'timeout', 'neuron', 'judge', 'task', 'reflex'] as const
-    const shapes = kinds.map(kind => {
+    const rendered = kinds.map(kind => {
       const glyph = mount(PrimitiveGlyph, { props: { kind, badgeCount: 3 } })
-      const svg = glyph.get('svg')
+      const svg = glyph.get<SVGElement>('svg')
       expect(svg.attributes('shape-rendering')).toBe('geometricPrecision')
       expect(svg.text()).toMatch(/×\s*3/)
-      const outline = svg.findAll('path,polygon,polyline,line,rect,circle').map(shape => shape.html())
-      expect(outline.length).toBeGreaterThan(0)
-      for (const polygon of svg.findAll('polygon')) {
-        expect((polygon.attributes('points')?.match(/-?\d+(?:\.\d+)?/g) ?? []).length / 2).toBeLessThanOrEqual(6)
-      }
-      return outline.join('')
+      return svg.element
     })
-    expect(new Set(shapes).size).toBe(7)
-    const signal = mount(PrimitiveGlyph, { props: { kind: 'signal' } })
-    const arcs = signal.findAll('path').flatMap(p => p.attributes('d')?.match(/[Aa]/g) ?? [])
+    const geometry = ['d', 'points', 'x', 'y', 'width', 'height', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r']
+    const shapes = rendered.map(svg => Array.from(svg.querySelectorAll('path,polygon,polyline,line,rect,circle'), el =>
+      [el.localName, ...geometry.map(attr => el.getAttribute(attr)?.match(/[a-z]|-?(?:\d+\.?\d*|\.\d+)/gi)?.join(' '))].join('|'),
+    ).sort().join(';'))
+    expect(shapes.every(Boolean)).toBe(true)
+    expect(new Set(shapes).size).toBe(kinds.length)
+    for (const svg of rendered) {
+      for (const outline of closedOutlines(svg)) expect(outline.length).toBeLessThanOrEqual(6)
+    }
+    const [signal, gate, timeout, , judge] = rendered
+    const arcs = Array.from(signal!.querySelectorAll('path')).flatMap(p => p.getAttribute('d')?.match(/[Aa]/g) ?? [])
     expect(arcs).toHaveLength(2)
-    const gate = mount(PrimitiveGlyph, { props: { kind: 'gate' } })
-    const vertices = [6, 6, 34, 6, 46, 20, 34, 34, 6, 34]
-    const paths = gate.findAll('path[d], polygon[points]').map(el =>
-      (el.attributes('d') ?? el.attributes('points') ?? '').match(/-?\d+(?:\.\d+)?/g)?.map(Number))
-    expect(paths).toContainEqual(vertices)
+    expect(closedOutlines(gate!).some(points => matchesOutline(points,
+      [[6, 6], [34, 6], [46, 20], [34, 34], [6, 34]]))).toBe(true)
+    expect(closedOutlines(judge!).some(points => {
+      const [left, right, top, bottom] = bounds(points)
+      const cx = (left + right) / 2, cy = (top + bottom) / 2
+      return left < right && top < bottom && matchesOutline(points, [[cx, top], [right, cy], [cx, bottom], [left, cy]])
+    })).toBe(true)
+    const hourglass = closedOutlines(timeout!)
+    const [left, right, top, bottom] = bounds(hourglass.flat())
+    const waist: Point = [(left + right) / 2, (top + bottom) / 2]
+    const upper: Point[] = [[left, top], [right, top], waist]
+    const lower: Point[] = [[right, bottom], [left, bottom], waist]
+    expect(left < right && top < bottom).toBe(true)
+    expect(hourglass.some(points => matchesOutline(points, [...upper, ...lower]))
+      || (hourglass.some(points => matchesOutline(points, upper)) && hourglass.some(points => matchesOutline(points, lower)))).toBe(true)
   })
 
   it.skip('PENDING_IMPL: cooldown decoration and nib lock appear only in their respective states', async () => {
@@ -282,7 +463,19 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(header.text()).toContain('DB: sqlite')
     expect(header.findAll('nav a').map(a => a.attributes('href'))).toEqual(['/', '/topology', '/actions', '/directories'])
     expect(getComputedStyle(header.element).height).toBe('44px')
-    await click(app, testID('radar-row'))
+    const activeKPI = app.get('[data-kpi="active_units"]')
+    const selected = row(app, 'expired-sla')
+    await selected.trigger('click')
+    expectFourCorners(selected.element)
+    for (const [radarRow, palette] of [[selected, /^(?:rgb\(223, 123, 126\)|rgb\(158, 62, 66\)|#df7b7e|#9e3e42)$/i],
+      [row(app, 'cool-off'), /^(?:rgb\(223, 181, 100\)|rgb\(154, 120, 56\)|#dfb564|#9a7838)$/i]] as const) {
+      const badge = radarRow.get(testID('radar-status'))
+      expect(badge.isVisible()).toBe(true)
+      const accent = getComputedStyle(badge.element)
+      expect([accent.color, accent.borderLeftColor, accent.backgroundColor].some(color => palette.test(color))).toBe(true)
+      expectNoRadiusOrGlow(radarRow.element)
+    }
+    expectNoRadiusOrGlow(activeKPI.element)
     const inspector = app.get(testID('inspector'))
     expect(getComputedStyle(inspector.element).width).toBe('360px')
     expect(['absolute', 'fixed']).not.toContain(getComputedStyle(inspector.element).position)
@@ -290,6 +483,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(getComputedStyle(drawer.element).height).toBe('34px')
     await click(app, testID('pulse-toggle'))
     expect(getComputedStyle(drawer.element).height).toBe('176px')
+    for (const element of [header.element, inspector.element, drawer.element]) expectNoRadiusOrGlow(element)
   })
 
   it.skip('PENDING_IMPL: waits for whoami, prompts on 401 and reconnects with the Bearer query only after success', async () => {
@@ -345,7 +539,8 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
         case routes.overview: {
           const scope = r.url.searchParams.get('dir') ?? '/'
           if (agent && scope === vault) return notFound()
-          return json({ kpis, in_flight: agent ? radarItems : scope === vault ? [privateItem] : [...radarItems, privateItem] })
+          const readable = agent ? radarItems.filter(item => item.dir_path === source) : [...radarItems, privateItem]
+          return json({ kpis, in_flight: readable.filter(item => scope === '/' || item.dir_path === scope) })
         }
       }
     })
@@ -385,6 +580,40 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(wire.requests.every(r => [routes.who, routes.dirs, routes.overview].includes(r.url.pathname))).toBe(true)
   })
 
+  it.skip('PENDING_IMPL: indexes all four workspace names and opens a route locally with no readable results', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const wire = mockBrowser(r => {
+      if (r.url.pathname === routes.dirs) return json({ directories: [], archived_unit_count: 0 })
+      if (r.url.pathname === routes.overview) return json({ kpis: emptyKPIs, in_flight: [] })
+    })
+    const app = await open()
+    expect(wire.calls(routes.dirs).length).toBeGreaterThan(0)
+    expect(wire.calls(routes.overview).length).toBeGreaterThan(0)
+    const before = wire.requests.length
+    await app.trigger('keydown', { key: 'k', metaKey: true })
+    const input = app.get(testID('search-input'))
+    const searchResult = (label: string) => app.get(testID('search-results')).findAll('a,button,[role="option"]')
+      .find(entry => entry.isVisible() && entry.text().includes(label))
+    for (const label of ['神经总览', '反射拓扑', '动作与裁决', '托管神经与目录']) {
+      await input.setValue(label)
+      await vi.advanceTimersByTimeAsync(1_000)
+      await flushPromises()
+      expect(searchResult(label)).toBeDefined()
+      expect(wire.requests.slice(before)).toEqual([])
+    }
+    await searchResult('托管神经与目录')!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/directories')
+    const routeReads = new Map<string, string[]>([[routes.who, []], [routes.dirs, []],
+      [routes.overview, ['dir', 'limit']], [routes.detail, ['path']]])
+    for (const { method, url } of wire.requests.slice(before)) {
+      const params = routeReads.get(url.pathname)
+      expect(method).toBe('GET')
+      expect(params).toBeDefined()
+      expect([...url.searchParams.keys()].every(key => params!.includes(key))).toBe(true)
+    }
+  })
+
   it.skip('PENDING_IMPL: a delayed response and socket frame from the old identity cannot refill the new HUD', async () => {
     const stale = deferred<Response>()
     let ownerListRequests = 0
@@ -397,6 +626,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     const app = await open()
     expect(wire.calls(routes.dirs)).not.toHaveLength(0)
     const old = BrowserSocket.connections[0]!
+    old.open()
     await actAsAgent(app)
     stale.resolve(json({ directories: [directory(vault, true, true, 'private', true)], archived_unit_count: 28 }))
     old.receive(1, 'old-identity-frame', vault)
@@ -410,13 +640,13 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     const wire = mockBrowser(r => r.url.pathname === routes.overview && r.url.searchParams.get('dir') === vault
       ? notFound() : undefined)
     const app = await open()
-    await row(app, 'await-checks').trigger('click')
+    await row(app, 'await-checks', resourceKey).trigger('click')
     expect(app.get(testID('inspector')).text()).toContain('independent-review')
     await click(app, dir(vault))
     const scopes = wire.calls(routes.overview).map(r => r.url.searchParams.get('dir'))
     expect(scopes.slice(-2)).toEqual([vault, '/'])
     expect(app.text()).not.toContain('independent-review')
-    expect(row(app, 'await-checks').isVisible()).toBe(true)
+    expect(row(app, 'await-checks', resourceKey).isVisible()).toBe(true)
   })
 
   it.skip('PENDING_IMPL: debounces pulse refreshes and displays only the most recent 100 frames', async () => {
@@ -427,7 +657,10 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(baseline).toBeGreaterThan(0)
     const socket = BrowserSocket.connections[0]!
     socket.open()
-    for (let seq = 1; seq <= 103; seq++) socket.receive(seq)
+    socket.receive(1) // t=0
+    await vi.advanceTimersByTimeAsync(200)
+    expect(wire.calls(routes.overview)).toHaveLength(baseline)
+    for (let seq = 2; seq <= 103; seq++) socket.receive(seq) // t=200
     await vi.advanceTimersByTimeAsync(299)
     expect(wire.calls(routes.overview)).toHaveLength(baseline)
     await vi.advanceTimersByTimeAsync(1)
@@ -446,7 +679,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     await open()
     expect(BrowserSocket.connections).toHaveLength(1)
     for (const [attempt, delay] of [1000, 2000, 4000, 8000, 8000].entries()) {
-      BrowserSocket.connections.at(-1)!.close()
+      BrowserSocket.connections.at(-1)!.networkClose()
       await vi.advanceTimersByTimeAsync(delay - 1)
       expect(BrowserSocket.connections).toHaveLength(attempt + 1)
       await vi.advanceTimersByTimeAsync(1)
@@ -454,19 +687,58 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     }
   })
 
+  it.skip('PENDING_IMPL: cancels a queued reconnect on act-as and opens only the authorized replacement', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const identity = deferred<Response>()
+    const wire = mockBrowser(r => r.url.pathname === routes.who && r.headers.get('X-Nerv-Act-As-ID') === 'bot-1'
+      ? identity.promise : undefined)
+    const app = await open()
+    expect(BrowserSocket.connections).toHaveLength(1)
+    const old = BrowserSocket.connections[0]!
+    old.open()
+    old.networkClose()
+    expect(old.close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(400)
+    await actAsAgent(app)
+    expect(wire.calls(routes.who).at(-1)?.headers.get('X-Nerv-Act-As-ID')).toBe('bot-1')
+    expect(BrowserSocket.connections).toEqual([old])
+    identity.resolve(json(whoami(true, true, 'agent', 'bot-1')))
+    await flushPromises()
+    expect(BrowserSocket.connections).toHaveLength(2)
+    const replacement = BrowserSocket.connections[1]!
+    expect(Object.fromEntries(replacement.url.searchParams)).toEqual({ act_as_type: 'agent', act_as_id: 'bot-1' })
+    replacement.open()
+    await vi.advanceTimersByTimeAsync(1_000) // cross the old connection's 1s deadline
+    expect(BrowserSocket.connections).toEqual([old, replacement])
+    expect(replacement.close).not.toHaveBeenCalled()
+  })
+
+  it.skip('PENDING_IMPL: unmount cancels a queued reconnect without opening another socket', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    mockBrowser()
+    const app = await open()
+    expect(BrowserSocket.connections).toHaveLength(1)
+    const old = BrowserSocket.connections[0]!
+    old.open()
+    old.networkClose()
+    await vi.advanceTimersByTimeAsync(999)
+    expect(BrowserSocket.connections).toEqual([old])
+    app.unmount()
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(BrowserSocket.connections).toEqual([old])
+  })
+
   it.skip('PENDING_IMPL: renders all KPI values, prioritizes radar rows and inspects slot, timeout and cooldown data', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(fixedTime))
     mockBrowser()
     const app = await open()
-    expect(app.findAll(testID('kpi-card'))).toHaveLength(5)
-    for (const [key, value] of Object.entries(kpis)) {
-      expect(app.get(`[data-kpi="${key}"]`).text()).toMatch(new RegExp(`\\b${value}\\b`))
-    }
-    expect(app.findAll(testID('radar-row')).map(r => r.attributes('data-unit-id'))).toEqual(
-      [unitID, 'expired-sla', 'check-receipt', 'cool-off', 'armed-sla', 'await-checks'],
-    )
-    expect(row(app, unitID).text()).toMatch(/MANUAL_REVIEW|待人工裁决/)
+    expectKPIs(app, kpis)
+    expect(radarKeys(app)).toEqual([
+      [unitID, resourceKey], ['expired-sla', 'run/expired-sla'], ['check-receipt', 'run/check-receipt'],
+      ['cool-off', 'run/cool-off'], ['armed-sla', 'run/armed-sla'], ['await-checks', resourceKey], [unitID, secondResourceKey],
+    ])
+    expect(row(app, unitID, resourceKey).text()).toMatch(/MANUAL_REVIEW|待人工裁决/)
     expect(row(app, 'expired-sla').text()).toMatch(/EXPIRED|超时/)
     expect(row(app, 'check-receipt').text()).toMatch(/RECONCILING|对账/)
     expect(row(app, 'cool-off').text()).toMatch(/抑制\s*13/)
@@ -477,12 +749,38 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     expect(inspect.text()).toMatch(/抑制\s*13/)
     await row(app, 'armed-sla').trigger('click')
     expect(inspect.text()).toMatch(/18:42|18m\s+42s/)
-    await row(app, 'await-checks').trigger('click')
+    await row(app, 'await-checks', resourceKey).trigger('click')
     expect(inspect.text()).toContain('independent-review')
     expect(inspect.text()).toMatch(/3\s*\/\s*4/)
-    await click(app, `${testID('inspector')} a[href^="/topology?"]`)
-    expect(router.currentRoute.value.path).toBe('/topology')
-    expect(router.currentRoute.value.query).toEqual({ unit: 'await-checks', instance: resourceKey })
+    for (const { key, missing, filled, total } of releaseInstances) {
+      await row(app, unitID, key).trigger('click')
+      const inspector = app.get(testID('inspector'))
+      expect(inspector.text()).toContain(missing)
+      expect(inspector.text()).not.toContain('independent-review')
+      expect(inspector.text()).not.toContain(releaseInstances.find(item => item.key !== key)!.missing)
+      expect(inspector.text()).toMatch(new RegExp(`${filled}\\s*\\/\\s*${total}`))
+      await click(app, `${testID('inspector')} a[href^="/topology?"]`)
+      expect(router.currentRoute.value.path).toBe('/topology')
+      expect(router.currentRoute.value.query).toEqual({ unit: unitID, instance: key })
+      await router.push('/')
+      await flushPromises()
+    }
+  })
+
+  it.skip('PENDING_IMPL: selecting a readable directory scopes the radar and all five KPIs', async () => {
+    const wire = mockBrowser()
+    const app = await open()
+    const rootRows = radarKeys(app)
+    expect(rootRows).toHaveLength(radarItems.length)
+    expectKPIs(app, kpis)
+    await click(app, dir(target))
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe(target)
+    expect(radarKeys(app)).toEqual([['check-receipt', 'run/check-receipt']])
+    expectKPIs(app, targetKPIs)
+    await click(app, dir('/'))
+    expect(wire.calls(routes.overview).at(-1)?.url.searchParams.get('dir')).toBe('/')
+    expect(radarKeys(app)).toEqual(rootRows)
+    expectKPIs(app, kpis)
   })
 
   it.skip.each([
@@ -503,34 +801,48 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
     await row(app, unitID).trigger('click')
     expect(app.get(testID('inspector')).text()).toContain(unitID)
     expect(app.find(testID('revoke-open')).exists()).toBe(visible)
-    expect(wire.calls(revoke, 'POST')).toHaveLength(0)
+    expect(wire.writes()).toEqual([])
   })
 
   it.skip('PENDING_IMPL: revoke submits only with exact unit ID and a four character trimmed audit reason', async () => {
-    const wire = mockBrowser(r => r.method === 'POST' && r.url.pathname === revoke
-      ? json({ unit_id: unitID, status: 'ARCHIVED', reason: 'stop' }) : undefined)
+    let revoked = false
+    const wire = mockBrowser(r => {
+      if (r.method === 'POST' && r.url.pathname === revoke) {
+        revoked = true
+        return json({ unit_id: unitID, status: 'ARCHIVED', reason: 'stop' })
+      }
+      if (revoked && r.url.pathname === routes.overview) return json({
+        kpis: { ...kpis, active_units: 16, in_flight_instances: 9 },
+        in_flight: radarItems.filter(item => item.unit_id !== unitID),
+      })
+    })
     const app = await open()
-    await row(app, unitID).trigger('click')
+    await row(app, unitID, resourceKey).trigger('click')
     await click(app, testID('revoke-open'))
     const dialog = app.get(`${testID('revoke-dialog')}[role="dialog"]`)
     const form = dialog.get('form')
     const submit = dialog.get<HTMLButtonElement>('button[type="submit"]')
     const confirm = dialog.get('[name="confirm_unit_id"]')
     const reason = dialog.get('[name="reason"]')
-    for (const [id, text] of [[unitID.toUpperCase(), 'stop'], [unitID, ' x  '], [unitID, '   ']]) {
+    for (const [id, text] of [[`${unitID} `, 'stop'], ['release-43', 'stop'], [unitID, 'abc'],
+      [unitID.toUpperCase(), 'stop'], [unitID, ' x  '], [unitID, '   ']]) {
       await confirm.setValue(id)
       await reason.setValue(text)
       expect(submit.element.disabled).toBe(true)
       await form.trigger('submit')
-      expect(wire.calls(revoke, 'POST')).toHaveLength(0)
+      await flushPromises()
+      expect(wire.writes()).toEqual([])
     }
+    await confirm.setValue(unitID)
     await reason.setValue('stop')
     expect(submit.element.disabled).toBe(false)
     await form.trigger('submit')
     await flushPromises()
-    expect(wire.requests.filter(r => r.method === 'POST').map(r => [r.url.pathname, r.body])).toEqual([
-      [revoke, { confirm_unit_id: unitID, reason: 'stop' }],
+    expect(wire.writes().map(r => [r.method, `${r.url.pathname}${r.url.search}`, r.body])).toEqual([
+      ['POST', revoke, { confirm_unit_id: unitID, reason: 'stop' }],
     ])
+    expect(app.find(testID('revoke-dialog')).exists()).toBe(false)
+    expect(app.findAll(`${testID('radar-row')}${unit(unitID)}`)).toHaveLength(0)
   })
 
   it.skip('PENDING_IMPL: opens four workspace tabs and keeps Viewer grants and settings read only', async () => {
@@ -539,6 +851,7 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
       if (r.url.pathname === routes.detail && r.url.searchParams.get('path') === source) {
         return json({ ...directory(source, false), can_read: true, effective_role: 'viewer', units })
       }
+      if (r.url.pathname === routes.grants || r.url.pathname === routes.settings) return forbidden()
     })
     const app = await open('/directories')
     await click(app, dir(source))
@@ -549,60 +862,175 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
       expect.stringContaining('目录设置')])
     for (const id of ['humans', 'agents']) {
       await click(app, tab(id))
-      expect(app.get('[role="tabpanel"]').text()).toContain('需要目录 Owner 治理权限')
+      const panel = app.get('[role="tabpanel"]')
+      expect(panel.text()).toContain('需要目录 Owner 治理权限')
+      expectNonEditable(panel)
+      for (const form of panel.findAll('form')) await form.trigger('submit')
+      await flushPromises()
+      expect(wire.writes()).toEqual([])
     }
     await click(app, tab('settings'))
     const form = app.get('[role="tabpanel"]')
     expect(form.findAll<HTMLInputElement | HTMLSelectElement>('input, select').every(el => el.element.disabled)).toBe(true)
     expect(form.find('[type="submit"]:enabled').exists()).toBe(false)
     expect(wire.calls(routes.grants)).toHaveLength(0)
-    expect(wire.calls(routes.settings, 'PATCH')).toHaveLength(0)
+    expect(wire.writes()).toEqual([])
   })
 
-  it.skip('PENDING_IMPL: Owner sees direct, inherited and fenced grants, but Agent role choices exclude owner', async () => {
+  it.skip('PENDING_IMPL: Owner can add a typed Agent grant without changing the same-ID human or inherited grant', async () => {
+    const human = { principal_type: 'user', principal_id: 'ci-owner', role: 'owner', dir_path: source, created_at: fixedTime }
+    const agent = { principal_type: 'agent', principal_id: 'ci-owner', role: 'viewer' }
+    const direct = [human]
+    const inherited = [{ principal_type: 'user', principal_id: 'ops-reader', role: 'viewer', source_dir: '/ops', dir_path: '/ops' },
+      { principal_type: 'agent', principal_id: 'ci-owner', role: 'operator', source_dir: '/ops', dir_path: '/ops' }]
     const wire = mockBrowser(r => {
       if (r.url.pathname !== routes.grants) return
-      return json({ path: source, fenced_at: '/ops', vault_fence: false,
-        direct: [{ principal_type: 'user', principal_id: 'ci-owner', role: 'owner', dir_path: source }],
-        inherited: [{ principal_type: 'user', principal_id: 'ops-reader', role: 'viewer', source_dir: '/ops', dir_path: '/ops' },
-          { principal_type: 'agent', principal_id: 'ci-owner', role: 'operator', source_dir: '/ops', dir_path: '/ops' }] })
+      if (r.url.searchParams.get('path') !== source) return notFound()
+      if (r.method === 'GET') return json({ path: source, fenced_at: '/ops', vault_fence: false, direct, inherited })
+      if (r.method === 'PUT') {
+        const payload = r.body as typeof agent
+        if (payload.principal_type !== 'agent' || payload.principal_id !== 'ci-owner' || payload.role !== 'viewer') {
+          return json({ error: { code: 'invalid_argument', message: 'invalid request' } }, 400)
+        }
+        const grant = { ...payload, dir_path: source, created_at: fixedTime }
+        direct.push(grant)
+        return json(grant)
+      }
     })
     const app = await open('/directories')
     await click(app, dir(source))
     await click(app, tab('humans'))
     const getPanel = () => app.get('[role="tabpanel"]')
-    expect(getPanel().text()).toMatch(/ci-owner/)
-    expect(getPanel().text()).toMatch(/ops-reader/)
-    expect(getPanel().text()).toMatch(/直授/)
-    expect(getPanel().text()).toMatch(/继承/)
+    const humanRow = grantRow('user', 'ci-owner', 'direct')
+    const inheritedAgent = grantRow('agent', 'ci-owner', 'inherited')
+    const directAgent = grantRow('agent', 'ci-owner', 'direct')
+    const expectHuman = () => {
+      const member = getPanel().get(humanRow)
+      expect(member.text()).toContain('ci-owner')
+      expectGrantRole(member, 'owner')
+      expect(member.text()).toContain('直授') // direct source is the selected directory
+      expect(getPanel().find(inheritedAgent).exists()).toBe(false)
+      expect(getPanel().find(directAgent).exists()).toBe(false)
+    }
+    expectHuman()
+    const reader = getPanel().get(grantRow('user', 'ops-reader', 'inherited'))
+    expectGrantRole(reader, 'viewer')
+    expect(reader.text()).toContain('继承')
+    expect(reader.text()).toContain('/ops')
     expect(getPanel().text()).toMatch(/截断/)
-    expect(getPanel().text()).toContain('/ops')
     expect(getPanel().get('select[name="role"]').findAll('option').map(o => o.element.value)).toContain('owner')
     expect(wire.calls(routes.grants).some(r => r.url.searchParams.get('path') === source)).toBe(true)
     await click(app, tab('agents'))
-    const select = getPanel().get('select[name="role"]')
-    expect(select.findAll('option').map(o => o.element.value).filter(Boolean).sort()).toEqual(['operator', 'viewer'])
-    expect(getPanel().text()).toContain('ci-owner')
+    const expectInheritedAgent = () => {
+      const member = getPanel().get(inheritedAgent)
+      expect(member.text()).toContain('ci-owner')
+      expectGrantRole(member, 'operator')
+      expect(member.text()).toContain('继承')
+      expect(member.text()).toMatch(/\/ops(?![\w/-])/)
+      expectNonEditable(member)
+    }
+    expectInheritedAgent()
+    expect(getPanel().find(humanRow).exists()).toBe(false)
+    expect(getPanel().find(directAgent).exists()).toBe(false)
     expect(getPanel().text()).not.toContain('ops-reader')
+    const form = getPanel().get(`form${testID('grant-form')}`)
+    const select = form.get('select[name="role"]')
+    expect(select.findAll('option').map(o => o.element.value).filter(Boolean).sort()).toEqual(['operator', 'viewer'])
+    await form.get('input[name="principal_id"]').setValue('ci-owner')
+    await select.setValue('viewer')
+    expect(form.get<HTMLButtonElement>('button[type="submit"]').element.disabled).toBe(false)
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wire.writes().map(r => [r.method, r.url.pathname, [...r.url.searchParams], r.body])).toEqual([
+      ['PUT', routes.grants, [['path', source]], agent],
+    ])
+    const added = getPanel().get(directAgent)
+    expect(added.text()).toContain('直授')
+    expectGrantRole(added, 'viewer')
+    expectInheritedAgent()
+    await click(app, tab('humans'))
+    expectHuman()
+  })
+
+  it.skip('PENDING_IMPL: a late Owner grants response cannot populate a readable directory after switching to Viewer', async () => {
+    const pending = deferred<Response>()
+    const isViewer = (r: WireRequest) => r.headers.get('X-Nerv-Act-As-Type') === 'agent'
+      && r.headers.get('X-Nerv-Act-As-ID') === 'bot-1'
+    const wire = mockBrowser(r => {
+      const viewer = isViewer(r)
+      if (r.url.pathname === routes.who && viewer) return json(whoami(true, true, 'agent', 'bot-1'))
+      if (r.url.pathname === routes.dirs) return json({ directories: [directory(source, !viewer)], archived_unit_count: 0 })
+      if (r.url.pathname === routes.detail && r.url.searchParams.get('path') === source) {
+        return json({ ...directory(source, !viewer), can_read: true, effective_role: viewer ? 'viewer' : 'owner', units })
+      }
+      if (r.url.pathname === routes.grants) return r.method === 'GET' && !viewer ? pending.promise : forbidden()
+    })
+    const app = await open('/directories')
+    await click(app, dir(source))
+    await click(app, tab('humans'))
+    expect(wire.calls(routes.grants).some(r => !isViewer(r) && r.url.searchParams.get('path') === source)).toBe(true)
+    const boundary = wire.requests.length
+    await actAsAgent(app)
+    await click(app, dir(source))
+    await click(app, tab('humans'))
+    expect(router.currentRoute.value.path).toBe('/directories')
+    expect(wire.calls(routes.dirs).some(isViewer)).toBe(true)
+    expect(wire.calls(routes.detail).some(r => isViewer(r) && r.url.searchParams.get('path') === source)).toBe(true)
+    const expectViewerPanel = () => {
+      const panel = app.get('[role="tabpanel"]')
+      expect(panel.text()).toContain('需要目录 Owner 治理权限')
+      expect(panel.text()).not.toContain('private-member')
+      expect(panel.find(grantRow('user', 'private-member', 'direct')).exists()).toBe(false)
+      expectNonEditable(panel)
+      expect(wire.requests.slice(boundary).filter(r => r.url.pathname === routes.grants)).toEqual([])
+      expect(wire.writes()).toEqual([])
+    }
+    expectViewerPanel()
+    pending.resolve(json({ path: source, vault_fence: false, inherited: [],
+      direct: [{ dir_path: source, principal_type: 'user', principal_id: 'private-member', role: 'owner' }] }))
+    await flushPromises()
+    expectViewerPanel()
   })
 
   it.skip('PENDING_IMPL: applies Owner visibility and VaultFence settings through the encoded directory path', async () => {
-    const wire = mockBrowser(r => r.url.pathname === routes.settings && r.method === 'PATCH'
-      ? json({ ...directory(target, true, true, 'private', true) }) : undefined)
+    let settings = { visibility: 'public', vault_fence: false }
+    const targetDirectory = () => directory(target, true, true, settings.visibility, settings.vault_fence)
+    const wire = mockBrowser(r => {
+      const path = r.url.searchParams.get('path')
+      if (r.url.pathname === routes.settings && r.method === 'PATCH') {
+        if (path !== target) return notFound()
+        settings = r.body as typeof settings
+        return json({ path, ...settings, created_at: fixedTime, updated_at: fixedTime })
+      }
+      if (r.url.pathname === routes.dirs) return json({
+        directories: [directory(source), targetDirectory()], archived_unit_count: 0,
+      })
+      if (r.url.pathname === routes.detail && path === target) return json({
+        ...targetDirectory(), can_read: true, effective_role: 'owner', units: [],
+      })
+    })
     const app = await open('/directories')
     await click(app, dir(target))
     await click(app, tab('settings'))
     const panel = app.get('[role="tabpanel"]')
-    const visibility = panel.get('select[name="visibility"]')
+    const visibility = panel.get<HTMLSelectElement>('select[name="visibility"]')
+    expect(visibility.element.value).toBe('public')
+    expect(app.get(dir(target)).find(testID('directory-lock')).exists()).toBe(false)
     expect(visibility.findAll('option').map(o => o.element.value).filter(Boolean).sort()).toEqual(['internal', 'private', 'public'])
     await visibility.setValue('private')
     await panel.get('input[type="checkbox"][name="vault_fence"]').setValue(true)
     await panel.get('form').trigger('submit')
     await flushPromises()
-    const writes = wire.calls(routes.settings, 'PATCH')
-    expect(writes.map(r => [r.url.searchParams.get('path'), r.body])).toEqual([
-      [target, { visibility: 'private', vault_fence: true }],
+    expect(wire.writes().map(r => [r.method, r.url.pathname, [...r.url.searchParams], r.body])).toEqual([
+      ['PATCH', routes.settings, [['path', target]], { visibility: 'private', vault_fence: true }],
     ])
+    expect(app.get(dir(target)).get(testID('directory-lock')).isVisible()).toBe(true)
+    await click(app, dir(source))
+    await click(app, dir(target))
+    await click(app, tab('settings'))
+    const saved = app.get('[role="tabpanel"]')
+    expect(saved.get<HTMLSelectElement>('select[name="visibility"]').element.value).toBe('private')
+    expect(saved.get<HTMLInputElement>('input[type="checkbox"][name="vault_fence"]').element.checked).toBe(true)
   })
 
   it.skip('PENDING_IMPL: stale directory detail 404 realigns to the first readable directory or the empty state', async () => {
@@ -662,29 +1090,37 @@ describe('Slice 043 HUD Overview and Directories / Adversarial', () => {
   })
 
   it.skip.each([
-    ['single', undefined, ['first']],
-    ['Ctrl', { ctrlKey: true }, ['first', 'third']],
-    ['Shift', { shiftKey: true }, ['first', 'second', 'third']],
-  ] as const)('PENDING_IMPL: %s drag moves only selected units and reports independent results', async (_, modifier, ids) => {
-    const wire = mockBrowser(r => {
-      if (r.method !== 'POST' || r.url.pathname !== routes.move) return
-      const request = r.body as { unit_id: string; target_dir: string }
-      if (request.unit_id === 'third') return json({ error: { code: 'conflict', message: 'unit already archived' } }, 409)
-      return json({ unit_id: request.unit_id, dir_path: request.target_dir, moved: true })
-    })
+    ['single', undefined, [unitID], [unitID]],
+    ['Ctrl', { ctrlKey: true }, ['first', 'third'], ['first', 'third']],
+    ['Shift', { shiftKey: true }, ['first', 'second', 'third', 'fourth'], ['first', 'second', 'third']],
+  ] as const)('PENDING_IMPL: %s drag moves only selected units and projects each result', async (_, modifier, initial, selected) => {
+    const conflict = modifier ? 'third' : undefined
+    const wire = mockMoves(initial, conflict)
     const app = await open('/directories')
-    const unitRow = (id: string) => `${testID('unit-row')}${unit(id)}`
+    await click(app, dir(target))
+    expect(unitIDs(app)).toEqual([])
     await click(app, dir(source))
-    await click(app, unitRow('first'))
+    expect(unitIDs(app)).toEqual([...initial])
+    const first = selected[0]
+    await click(app, unitRow(first))
     if (modifier) await click(app, unitRow('third'), modifier)
-    expect(wire.calls(routes.move, 'POST')).toHaveLength(0)
-    await drag(app, 'first', dir(target))
-    const writes = wire.calls(routes.move, 'POST')
-    expect(writes).toHaveLength(ids.length)
+    expect(wire.writes()).toEqual([])
+    await drag(app, first, dir(target))
+    const writes = wire.writes()
+    expect(writes).toHaveLength(selected.length)
     for (const request of writes) expect(request.headers.get('Content-Type')).toMatch(/^application\/json\b/)
-    expect(writes.map(r => r.body)).toEqual(expect.arrayContaining(ids.map(id => ({ unit_id: id, target_dir: target }))))
-    const failed = modifier ? 1 : 0
-    expect(app.get('[role="status"]').text()).toMatch(new RegExp(`成功\\s*${ids.length - failed}`))
-    if (failed) expect(app.get('[role="status"]').text()).toMatch(/失败\s*1/)
+    expect(writes.map(r => [r.method, r.url.pathname, r.url.search, r.body])).toEqual(expect.arrayContaining(
+      selected.map(id => ['POST', routes.move, '', { unit_id: id, target_dir: target }]),
+    ))
+    const moved: readonly string[] = selected.filter(id => id !== conflict)
+    const retained = initial.filter(id => !moved.includes(id))
+    expect(app.get('[role="status"]').text()).toMatch(new RegExp(`成功\\s*${moved.length}`))
+    if (conflict) expect(app.get('[role="status"]').text()).toMatch(/失败\s*1/)
+    await click(app, dir(source))
+    expect(unitIDs(app).sort()).toEqual([...retained].sort())
+    await click(app, dir(target))
+    expect(unitIDs(app).sort()).toEqual([...moved].sort())
+    await click(app, dir(source))
+    expect(unitIDs(app).sort()).toEqual([...retained].sort())
   })
 })
