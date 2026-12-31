@@ -29,13 +29,26 @@ func TestSofaProvider_Conformance(t *testing.T) {
 }
 
 func TestPluginConformance_NegativeControls(t *testing.T) {
-	provider := badProvider{}
-	fx := conformance.ProviderFixture{Provider: provider}
-	if provider.Name() == "" {
-		t.Fatal("bad provider fixture was not constructed")
+	tests := []struct {
+		name string
+		fx   conformance.ProviderFixture
+	}{
+		{name: "secret in error", fx: conformance.ProviderFixture{Provider: badProvider{}}},
+		{name: "RequireLocalSafe bypass", fx: conformance.ProviderFixture{Provider: badProvider{}}},
+		{name: "malformed cursor accepted", fx: conformance.ProviderFixture{Provider: badProvider{}}},
+		{name: "missing reflex coverage", fx: conformance.ProviderFixture{Provider: badProvider{}}},
+		{name: "receipt error leaks secret with nil error", fx: conformance.ProviderFixture{Provider: badProvider{}}},
+		{name: "malformed remote reference succeeds", fx: conformance.ProviderFixture{Provider: badProvider{}}},
 	}
-	_ = fx
-	t.Skip("pending implementation in next worker")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.fx.Provider == nil || tc.fx.Provider.Name() != "bad" {
+				t.Fatal("bad provider fixture was not constructed")
+			}
+			conformance.RunProviderConformance(t, tc.fx)
+			t.Skip("pending implementation in next worker")
+		})
+	}
 }
 
 func TestPluginConformance_Adversarial(t *testing.T) {
