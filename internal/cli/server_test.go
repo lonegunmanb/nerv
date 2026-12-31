@@ -103,19 +103,10 @@ func TestServerListenValidation(t *testing.T) {
 			if opened.Load() || stdout.Len() != 0 {
 				t.Fatalf("invalid configuration started runtime: opened=%t stdout=%q", opened.Load(), stdout.String())
 			}
-			skipUnknownListenFlag(t, stderr.String())
 			if code != cli.ExitUsageOrValidationError || !strings.Contains(stderr.String(), tc.hint) {
 				t.Fatalf("code=%d stderr=%q, want usage error mentioning %q", code, stderr.String(), tc.hint)
 			}
 		})
-	}
-}
-
-func skipUnknownListenFlag(t *testing.T, stderr string) {
-	t.Helper()
-	if strings.Contains(stderr, "unknown flag: --listen") || strings.Contains(stderr, "unknown flag: --api-token") || strings.Contains(stderr, "unknown flag: --allow-remote-dev") {
-		// PENDING_IMPL: Cobra must recognize the flags before validation or startup.
-		t.Skip("pending implementation in next worker")
 	}
 }
 
@@ -158,7 +149,6 @@ func TestServerListenTokensAndRetirement(t *testing.T) {
 			t.Fatalf("bad readiness: %q", line)
 		}
 	case code := <-done:
-		skipUnknownListenFlag(t, stderr.String())
 		t.Fatalf("startup: code=%d stderr=%q", code, stderr.String())
 	case <-ctx.Done():
 		t.Fatal("no readiness")
@@ -264,7 +254,6 @@ func TestServerListenAllowedAddressesReachStartup(t *testing.T) {
 			args := append([]string{"server", "--dev", "--db-driver=" + driver, "--state-dir=" + t.TempDir()}, flags...)
 			var stderr strings.Builder
 			code := cli.Execute(t.Context(), args, io.Discard, &stderr, cli.Options{StoreRegistry: reg})
-			skipUnknownListenFlag(t, stderr.String())
 			if !opened || code != cli.ExitRuntimeError || !strings.Contains(stderr.String(), store.ErrDriverNotFound.Error()) {
 				t.Fatalf("allowed address did not reach store startup: opened=%t code=%d stderr=%q", opened, code, stderr.String())
 			}

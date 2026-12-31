@@ -87,14 +87,6 @@ func dialPulse(t *testing.T, base, query string, headers http.Header) (*websocke
 	return c, resp, err
 }
 
-func skipStubHTTP(t *testing.T, status int, body string) {
-	t.Helper()
-	if status == http.StatusNotImplemented && strings.TrimSpace(body) == "server not implemented" {
-		// PENDING_IMPL: the real handler must dispatch requests to the Slice 042 routes.
-		t.Skip("pending implementation in next worker")
-	}
-}
-
 func assertPulseUpgrade(t *testing.T, base, query string, headers http.Header, want int, code string) *websocket.Conn {
 	t.Helper()
 	c, resp, err := dialPulse(t, base, query, headers)
@@ -108,7 +100,6 @@ func assertPulseUpgrade(t *testing.T, base, query string, headers http.Header, w
 	if readErr != nil {
 		t.Fatal(readErr)
 	}
-	skipStubHTTP(t, resp.StatusCode, string(body))
 	if err == nil || c != nil || resp.StatusCode != want {
 		t.Fatalf("upgrade %s: status=%d err=%v body=%q, want %d", query, resp.StatusCode, err, body, want)
 	}
@@ -536,7 +527,6 @@ func probePulseRoutes(t *testing.T) {
 	} {
 		t.Run(tc.path+"/"+tc.code, func(t *testing.T) {
 			r := pulseRequest(t, client, ts.URL, http.MethodGet, tc.path, "", tc.token)
-			skipStubHTTP(t, r.status, string(r.body))
 			if r.status != tc.status || (tc.body != "" && string(r.body) != tc.body) || (tc.status != 200 && strings.Contains(string(r.body), index)) {
 				t.Fatalf("GET %s: status=%d body=%q; want status=%d body=%q", tc.path, r.status, r.body, tc.status, tc.body)
 			}
@@ -558,11 +548,10 @@ func probePulseRoutes(t *testing.T) {
 	} {
 		t.Run("hostile static path "+target, func(t *testing.T) {
 			r := rawPulseRequest(t, ts, target)
-			skipStubHTTP(t, r.status, string(r.body))
 			if strings.Contains(string(r.body), "OUTSIDE_SENTINEL_DO_NOT_SERVE") {
 				t.Fatalf("hostile path %q exposed outside sentinel: status=%d body=%q", target, r.status, r.body)
 			}
-			if r.status != http.StatusNotFound && !(r.status == http.StatusOK && string(r.body) == index) {
+			if r.status != http.StatusNotFound && (r.status != http.StatusOK || string(r.body) != index) {
 				t.Fatalf("hostile path %q: status=%d body=%q; want 404 or safe SPA fallback", target, r.status, r.body)
 			}
 		})
@@ -600,10 +589,6 @@ func probePulseCLI(t *testing.T) {
 	t.Run("remote dev rejected", func(t *testing.T) {
 		var stderr strings.Builder
 		code := cli.Execute(t.Context(), append(args, "--listen=0.0.0.0:18080"), io.Discard, &stderr, cli.Options{})
-		if strings.Contains(stderr.String(), "unknown flag: --listen") {
-			// PENDING_IMPL: rejecting an unknown flag does not prove the remote guard.
-			t.Skip("pending implementation in next worker")
-		}
 		if code != cli.ExitUsageOrValidationError || !strings.Contains(stderr.String(), "--allow-remote-dev") {
 			t.Fatalf("remote guard: code=%d stderr=%q", code, stderr.String())
 		}
@@ -624,10 +609,6 @@ func probePulseCLI(t *testing.T) {
 			}
 			base = strings.TrimSpace(strings.TrimPrefix(line, "listening on "))
 		case code := <-done:
-			if strings.Contains(stderr.String(), "unknown flag: --listen") {
-				// PENDING_IMPL: the real command must start a loopback listener.
-				t.Skip("pending implementation in next worker")
-			}
 			t.Fatalf("command exited before readiness: code=%d stderr=%q", code, stderr.String())
 		case <-time.After(3 * time.Second):
 			t.Fatal("listener readiness line did not arrive")
@@ -694,10 +675,6 @@ func TestServerStartBindsBeforeReturning(t *testing.T) {
 	defer func() { _ = ln.Close() }()
 	blocked := server.New(server.ServerConfig{Store: pulseStore(t), ListenAddr: ln.Addr().String()})
 	err = blocked.Start(t.Context())
-	if err != nil && err.Error() == "server listener not implemented" {
-		// PENDING_IMPL: Start must report the occupied port synchronously.
-		t.Skip("pending implementation in next worker")
-	}
 	var op *net.OpError
 	if !errors.As(err, &op) || op.Op != "listen" || blocked.Addr() != "" {
 		t.Fatalf("occupied bind: addr=%q err=%v", blocked.Addr(), err)
@@ -852,6 +829,17 @@ func TestServerWSPublishCloseOverlap(t *testing.T) {
 	srv := server.New(server.ServerConfig{Store: st, Auth: pulseAuth(true)})
 	ts := pulseHTTP(t, srv, srv)
 	conn := assertPulseUpgrade(t, ts.URL, "", nil, http.StatusSwitchingProtocols, "")
+	closeErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				closeErr <- err
+				return
+			}
+		}
+	}()
 	pingPulse(t, conn)
 
 	st.block.Store(true)
@@ -873,7 +861,9 @@ func TestServerWSPublishCloseOverlap(t *testing.T) {
 	close(st.release)
 	awaitPulseSignal(t, publishDone, "in-flight Publish returned after Store release")
 	awaitPulseSignal(t, closeDone, "hub Close returned after gated Publish release")
-	assertPulseSocketClose(t, conn, websocket.StatusGoingAway)
+	if got := websocket.CloseStatus(awaitPulse(t, closeErr, "close frame", 2*time.Second)); got != websocket.StatusGoingAway {
+		t.Fatalf("close status=%d, want going away", got)
+	}
 
 	reads := st.reads.Load()
 	srv.Hub().Publish(context.Background(), pulseEvent("/ops/ci", "after-overlap-close"))
