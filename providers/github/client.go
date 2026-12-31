@@ -735,3 +735,27 @@ func (c *Client) validateSameOrigin(raw string) (*url.URL, error) {
 	}
 	return parsed, nil
 }
+
+// PullRequest is the normalized snapshot returned by the GitHub PR endpoints.
+type PullRequest struct {
+	Number    int64
+	State     string
+	Merged    bool
+	Draft     bool
+	HeadSHA   string
+	HeadRef   string
+	BaseRef   string
+	Author    string
+	Labels    []string
+	UpdatedAt time.Time
+}
+
+var errPullRequestsPending = errors.New("github: pull request client pending implementation")
+
+func (*Client) ListPullRequests(_ context.Context, _, _, _ string) ([]PullRequest, string, bool, error) {
+	return nil, "", false, errPullRequestsPending
+}
+
+func (*Client) GetPullRequest(_ context.Context, _, _ string, _ int64) (PullRequest, int, error) {
+	return PullRequest{}, 0, errPullRequestsPending
+}
