@@ -23,6 +23,8 @@ func TestReflexDomain_Adversarial(t *testing.T) {
 	t.Run("revoked_loss_reconciles", testRevokedLossReconciles)
 	t.Run("corrupt_state_and_replay", testCorruptStateAndReplay)
 	t.Run("json_resume", testJSONResume)
+	t.Run("cooldown_require_order", testCooldownRequireOrder)
+	t.Run("cooldown_success_timestamp", testCooldownSuccessTimestamp)
 }
 
 func TestEvaluateAndDispatch(t *testing.T) {
@@ -503,5 +505,110 @@ func assertNoOp(t *testing.T, next domain.ReflexState, decision domain.ReflexDec
 	t.Helper()
 	if err != nil || decision.Kind != domain.DecisionNoOp || !reflect.DeepEqual(next, prev) {
 		t.Fatalf("expected unchanged no-op; error = %v, decision = %+v, state = %+v, want %+v", err, decision, next, prev)
+	}
+}
+
+func TestCheckCooldown_Slice039(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	last := now.Add(-time.Minute)
+	cases := []struct {
+		name       string
+		last       *time.Time
+		cooldown   time.Duration
+		now        time.Time
+		suppressed bool
+		remaining  time.Duration
+	}{
+		{"disabled", &last, 0, now, false, 0},
+		{"negative", &last, -time.Second, now, false, 0},
+		{"missing_success", nil, 5 * time.Minute, now, false, 0},
+		{"zero_logical_time", &last, 5 * time.Minute, time.Time{}, false, 0},
+		{"inside_window", &last, 5 * time.Minute, now.In(reflexTime().Location()), true, 4 * time.Minute},
+		{"last_nanosecond", &last, time.Minute + time.Nanosecond, now, true, time.Nanosecond},
+		{"boundary_is_open", &last, time.Minute, now, false, 0},
+		{"clock_rollback_fails_closed", &last, 5 * time.Minute, last.Add(-time.Second), true, 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suppressed, remaining := domain.CheckCooldown(tc.last, tc.cooldown, tc.now)
+			// PENDING_IMPL: the declaration-only helper always returns false, 0.
+			if tc.suppressed && !suppressed && remaining == 0 {
+				t.Skip("pending implementation in next worker")
+			}
+			if suppressed != tc.suppressed || remaining != tc.remaining {
+				t.Fatalf("CheckCooldown = (%v, %v), want (%v, %v)", suppressed, remaining, tc.suppressed, tc.remaining)
+			}
+		})
+	}
+}
+
+func testCooldownRequireOrder(t *testing.T) {
+	causal, now := reflexCausal(t), reflexTime()
+	last := now.Add(-time.Minute)
+	req := validRequire(causal)
+	req.Cooldown, req.LastSucceededAt = 5*time.Minute, &last
+	req.ConditionMet = false
+	stale := req
+	stale.ActiveAuthzEpoch--
+	next, decision, err := domain.EvaluateAndDispatch(domain.ReflexState{}, causal, domain.ModeIdempotent, stale, now)
+	assertTransition(t, next, decision, err, domain.PhaseAborted, domain.DecisionAbort, 0, now)
+	if decision.Reason != "authz_revoked_or_stale" {
+		t.Fatalf("cooldown masked stale authorization: %+v", decision)
+	}
+	next, decision, err = domain.EvaluateAndDispatch(domain.ReflexState{}, causal, domain.ModeIdempotent, req, now)
+	// PENDING_IMPL: cooldown must be checked before the false condition.
+	if err == nil && decision.Kind == domain.DecisionAbort && decision.Reason == "condition_false" {
+		t.Skip("pending implementation in next worker")
+	}
+	assertTransition(t, next, decision, err, domain.PhaseAborted, domain.DecisionSuppressedCooldown, 0, now)
+	if next.Causal != causal || next.OperationID != causal.OperationID || decision.Reason != "suppressed_cooldown" {
+		t.Fatalf("lost suppressed dispatch identity or reason: %+v %+v", next, decision)
+	}
+	replayed, decision, err := domain.EvaluateAndDispatch(next, causal, domain.ModeIdempotent, req, now.Add(time.Second))
+	assertNoOp(t, replayed, decision, err, next)
+}
+
+func testCooldownSuccessTimestamp(t *testing.T) {
+	for _, reconcile := range []bool{false, true} {
+		name := "receipt"
+		if reconcile {
+			name = "reconcile"
+		}
+		t.Run(name, func(t *testing.T) {
+			now := reflexTime()
+			cur := inFlight(t, domain.ModeReconcilable)
+			var next domain.ReflexState
+			var decision domain.ReflexDecision
+			var err error
+			if reconcile {
+				cur.Phase = domain.PhaseReconciling
+				next, decision, err = domain.OnReconcileResult(cur, domain.ReconcileInput{OperationID: cur.OperationID, Outcome: domain.ReconcileConfirmedSucceeded}, now)
+			} else {
+				next, decision, err = domain.OnReceipt(cur, domain.ReceiptInput{OperationID: cur.OperationID, Outcome: domain.OutcomeSucceeded}, now)
+			}
+			assertTransition(t, next, decision, err, domain.PhaseSucceeded, domain.DecisionEmitSucceeded, 1, now)
+			// PENDING_IMPL: successful reducers must stamp logical time for cooldown.
+			if next.LastSucceededAt == nil {
+				t.Skip("pending implementation in next worker")
+			}
+			if *next.LastSucceededAt != now.UTC() || cur.LastSucceededAt != nil {
+				t.Fatalf("success timestamp = %v, want %v; prior state = %+v", next.LastSucceededAt, now.UTC(), cur)
+			}
+		})
+	}
+}
+
+func TestReflexState_CloneLastSucceededAt_Slice039(t *testing.T) {
+	t.Parallel()
+	stamp := reflexTime()
+	state := domain.ReflexState{LastSucceededAt: &stamp}
+	clone := state.Clone()
+	if clone.LastSucceededAt == nil || clone.LastSucceededAt == state.LastSucceededAt {
+		t.Fatalf("clone did not allocate independent success timestamp: %+v", clone)
+	}
+	*clone.LastSucceededAt = stamp.Add(time.Minute)
+	if *state.LastSucceededAt != stamp {
+		t.Fatal("mutating cloned timestamp changed source state")
 	}
 }

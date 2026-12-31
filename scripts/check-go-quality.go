@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -28,14 +29,14 @@ import (
 )
 
 const (
-	customGCLConfig      = ".custom-gcl.yml"
-	customGCLDestination = ".cache/gcl"
-	customGCLName        = "nerv-golangci-lint"
-	customGCLVersion     = "v2.16.0"
-	customGCLModule      = "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@" + customGCLVersion
-	verifyTLAPath        = "scripts/verify-tla.go"
-	proofsLockPath       = "verification/tla/generated/proofs.lock.json"
-	hookspurityMainPath  = "tools/hookspurity/cmd/hookspurity/main.go"
+	customGCLConfig = ".custom-gcl.yml"
+
+	customGCLName       = "nerv-golangci-lint"
+	customGCLVersion    = "v2.16.0"
+	customGCLModule     = "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@" + customGCLVersion
+	verifyTLAPath       = "scripts/verify-tla.go"
+	proofsLockPath      = "verification/tla/generated/proofs.lock.json"
+	hookspurityMainPath = "tools/hookspurity/cmd/hookspurity/main.go"
 )
 
 type options struct {
@@ -475,11 +476,20 @@ func resolveGolangCILint(env []string) (string, error) {
 	if configInfo.IsDir() {
 		return "", fmt.Errorf("%s must be a file", customGCLConfig)
 	}
-	binary := customGCLBinaryPath()
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("locate custom golangci-lint cache: %w", err)
+	}
+	manifest, err := os.ReadFile(customGCLConfig)
+	if err != nil {
+		return "", err
+	}
+	destination := filepath.Join(cache, "nerv", "gcl", fmt.Sprintf("%x", sha256.Sum256(manifest)))
+	binary := customGCLBinaryPathIn(destination)
 	if info, err := os.Stat(binary); err == nil && !info.IsDir() && !info.ModTime().Before(configInfo.ModTime()) {
 		return binary, nil
 	}
-	if err := buildCustomGolangCILint(env); err != nil {
+	if err := buildCustomGolangCILint(env, destination); err != nil {
 		return "", err
 	}
 	info, err := os.Stat(binary)
@@ -492,10 +502,6 @@ func resolveGolangCILint(env []string) (string, error) {
 	return binary, nil
 }
 
-func customGCLBinaryPath() string {
-	return customGCLBinaryPathIn(customGCLDestination)
-}
-
 func customGCLBinaryPathIn(dir string) string {
 	name := customGCLName
 	if runtime.GOOS == "windows" {
@@ -504,18 +510,18 @@ func customGCLBinaryPathIn(dir string) string {
 	return filepath.Join(dir, name)
 }
 
-func buildCustomGolangCILint(env []string) error {
-	if err := os.MkdirAll(customGCLDestination, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", customGCLDestination, err)
+func buildCustomGolangCILint(env []string, destination string) error {
+	if err := os.MkdirAll(destination, 0o750); err != nil {
+		return fmt.Errorf("create %s: %w", destination, err)
 	}
-	stagingDir, err := os.MkdirTemp(customGCLDestination, ".build-*")
+	stagingDir, err := os.MkdirTemp(destination, ".build-*")
 	if err != nil {
-		return fmt.Errorf("create staging directory under %s: %w", customGCLDestination, err)
+		return fmt.Errorf("create staging directory under %s: %w", destination, err)
 	}
 	defer os.RemoveAll(stagingDir)
 	name, args := customGCLBuildCommand(env)
 	args = append(args, "--destination", stagingDir, "--name", customGCLName)
-	output, err := runCommand(name, args, customGCLBuildEnv(env))
+	output, err := runCommand(name, args, customGCLBuildEnv(env, destination))
 	if err != nil {
 		return fmt.Errorf("build custom golangci-lint via %s %s: %w\n%s\nfix: verify %s, network/module access, and golangci-lint %s; or set NERV_GOLANGCI_LINT to a prebuilt binary", name, strings.Join(args, " "), err, strings.TrimSpace(output), customGCLConfig, customGCLVersion)
 	}
@@ -527,7 +533,7 @@ func buildCustomGolangCILint(env []string) error {
 	if info.IsDir() {
 		return fmt.Errorf("custom golangci-lint build produced a directory at %s", staged)
 	}
-	final := customGCLBinaryPath()
+	final := customGCLBinaryPathIn(destination)
 	if err := publishCustomGCLBinary(staged, final); err != nil {
 		return fmt.Errorf("publish custom golangci-lint to %s: %w", final, err)
 	}
@@ -560,7 +566,7 @@ func publishCustomGCLBinary(staged, final string) error {
 	return nil
 }
 
-func customGCLBuildEnv(env []string) []string {
+func customGCLBuildEnv(env []string, destination string) []string {
 	base := pureGoEnv(env)
 	if _, ok := envLookup(env, "GOMODCACHE"); ok {
 		return base
@@ -568,7 +574,7 @@ func customGCLBuildEnv(env []string) []string {
 	if moduleCacheWritable(base) {
 		return base
 	}
-	fallback, err := filepath.Abs(filepath.Join(customGCLDestination, "gomodcache"))
+	fallback, err := filepath.Abs(filepath.Join(destination, "gomodcache"))
 	if err != nil {
 		return base
 	}

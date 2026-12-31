@@ -62,7 +62,11 @@ type UnitLoader interface {
 	UnloadUnit(ctx context.Context, unitID, reason string) error
 }
 
+var ErrWatchUnsupported = errors.New("watch: unsupported")
+
 type WatchEntry struct {
+	DirPath      string           `json:"dir_path"`
+	Visibility   store.Visibility `json:"visibility,omitempty"`
 	UnitID       string           `json:"unit_id"`
 	PlanRevision string           `json:"plan_revision"`
 	Status       store.UnitStatus `json:"status"`
@@ -75,6 +79,7 @@ type WatchEntry struct {
 }
 
 type ManagerOptions struct {
+	Dirs       store.DirectoryStore
 	RootDir    string
 	Units      store.UnitStore
 	Registry   *lang.SchemaRegistry
@@ -153,6 +158,24 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		opSem:      make(chan struct{}, 1),
 		loaded:     make(map[string]bool),
 	}, nil
+}
+
+// AddOptions specifies the source and placement of a watch.
+type AddOptions struct {
+	SourcePath string
+	UnitID     string
+	DirPath    string
+	Visibility store.Visibility
+}
+
+// AddWithOptions is a compile-time stub for Slice 039.
+func (m *Manager) AddWithOptions(_ context.Context, _ AddOptions) (WatchEntry, error) {
+	return WatchEntry{}, ErrWatchUnsupported
+}
+
+// MoveUnit is a compile-time stub for Slice 039.
+func (m *Manager) MoveUnit(_ context.Context, _, _ string) (WatchEntry, error) {
+	return WatchEntry{}, ErrWatchUnsupported
 }
 
 func (m *Manager) Add(ctx context.Context, srcPath, unitID string) (WatchEntry, error) {
@@ -1181,6 +1204,7 @@ func claimRel(unitID string) string {
 
 func entryFromRecord(rec store.UnitRecord) WatchEntry {
 	entry := WatchEntry{
+		DirPath: rec.DirPath, Visibility: rec.Visibility,
 		UnitID:       rec.UnitID,
 		PlanRevision: rec.PlanRevision,
 		Status:       rec.Status,

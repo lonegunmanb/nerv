@@ -55,6 +55,7 @@ type PlanExternalNode struct {
 	WhenExpr       string               `json:"when_expr,omitempty"`
 	Model          string               `json:"model,omitempty"`
 	TimeoutNS      int64                `json:"timeout_ns,omitempty"`
+	CooldownNS     int64                `json:"cooldown_ns,omitempty"`
 	PollIntervalNS int64                `json:"poll_interval_ns,omitempty"`
 	Require        *PlanRequireSpec     `json:"require,omitempty"`
 	Attrs          map[string]string    `json:"attrs"`

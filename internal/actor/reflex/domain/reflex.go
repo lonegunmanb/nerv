@@ -31,6 +31,8 @@ const (
 )
 
 type RequireSnapshot struct {
+	Cooldown         time.Duration     `json:"cooldown,omitempty"`
+	LastSucceededAt  *time.Time        `json:"last_succeeded_at,omitempty"`
 	ActiveAuthzEpoch uint64            `json:"active_authz_epoch"`
 	RuleRevoked      bool              `json:"rule_revoked"`
 	ConditionMet     bool              `json:"condition_met"`
@@ -39,27 +41,29 @@ type RequireSnapshot struct {
 }
 
 type ReflexState struct {
-	Phase         ReflexPhase             `json:"phase"`
-	OperationID   string                  `json:"operation_id"`
-	Mode          IdempotencyMode         `json:"mode"`
-	Causal        protocol.CausalEnvelope `json:"causal"`
-	Revoked       bool                    `json:"revoked"`
-	MinAuthzEpoch uint64                  `json:"min_authz_epoch"`
-	RemoteRef     string                  `json:"remote_ref,omitempty"`
-	Attempt       uint64                  `json:"attempt"`
-	LastError     string                  `json:"last_error,omitempty"`
-	UpdatedAt     *time.Time              `json:"updated_at,omitempty"`
+	Phase           ReflexPhase             `json:"phase"`
+	OperationID     string                  `json:"operation_id"`
+	Mode            IdempotencyMode         `json:"mode"`
+	Causal          protocol.CausalEnvelope `json:"causal"`
+	Revoked         bool                    `json:"revoked"`
+	MinAuthzEpoch   uint64                  `json:"min_authz_epoch"`
+	RemoteRef       string                  `json:"remote_ref,omitempty"`
+	Attempt         uint64                  `json:"attempt"`
+	LastError       string                  `json:"last_error,omitempty"`
+	UpdatedAt       *time.Time              `json:"updated_at,omitempty"`
+	LastSucceededAt *time.Time              `json:"last_succeeded_at,omitempty"`
 }
 
 type DecisionKind string
 
 const (
-	DecisionNoOp          DecisionKind = "NOOP"
-	DecisionExecute       DecisionKind = "EXECUTE"
-	DecisionReconcile     DecisionKind = "RECONCILE"
-	DecisionEmitSucceeded DecisionKind = "EMIT_SUCCEEDED"
-	DecisionAbort         DecisionKind = "ABORT"
-	DecisionManualReview  DecisionKind = "MANUAL_REVIEW"
+	DecisionNoOp               DecisionKind = "NOOP"
+	DecisionExecute            DecisionKind = "EXECUTE"
+	DecisionReconcile          DecisionKind = "RECONCILE"
+	DecisionEmitSucceeded      DecisionKind = "EMIT_SUCCEEDED"
+	DecisionAbort              DecisionKind = "ABORT"
+	DecisionManualReview       DecisionKind = "MANUAL_REVIEW"
+	DecisionSuppressedCooldown DecisionKind = "SUPPRESSED_COOLDOWN"
 )
 
 type ReflexDecision struct {
@@ -112,7 +116,16 @@ func (s ReflexState) Clone() ReflexState {
 		stamp := *s.UpdatedAt
 		next.UpdatedAt = &stamp
 	}
+	if s.LastSucceededAt != nil {
+		stamp := *s.LastSucceededAt
+		next.LastSucceededAt = &stamp
+	}
 	return next
+}
+
+// CheckCooldown is a compile-time stub for the Slice 039 implementation.
+func CheckCooldown(_ *time.Time, _ time.Duration, _ time.Time) (bool, time.Duration) {
+	return false, 0
 }
 
 func EvaluateAndDispatch(cur ReflexState, causal protocol.CausalEnvelope, mode IdempotencyMode, req RequireSnapshot, logicalNow time.Time) (ReflexState, ReflexDecision, error) {

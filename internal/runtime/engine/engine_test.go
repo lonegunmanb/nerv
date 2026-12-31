@@ -987,6 +987,18 @@ func await[T any](t *testing.T, ctx context.Context, ch <-chan T, what string) T
 	}
 }
 
+// Collector Start can poll before LoadUnit registers the unit with the engine.
+func pollAfterLoad(loaded <-chan struct{}, inputs []protocol.EventEnvelope) local.PollFunc {
+	return func(ctx context.Context, _ string) (local.PollResult, error) {
+		select {
+		case <-loaded:
+			return local.PollResult{Events: inputs, RetryAfter: time.Hour}, nil
+		case <-ctx.Done():
+			return local.PollResult{}, ctx.Err()
+		}
+	}
+}
+
 func testRetireFromCollector(t *testing.T, s store.Store) {
 	plan, path := compilePlan(t, fmt.Sprintf(engineRules, "")+`
 nerv {
@@ -1011,13 +1023,12 @@ nerv {
 		statusEvent(t, "waiting", resource, "waiting", 1, epoch()),
 		statusEvent(t, "ready", resource, "ready", 2, epoch()),
 	}
+	loaded := make(chan struct{})
 	must(t, localHost.RegisterPoller("fixture", "fixture_status", func(spec spi.CollectorSpec) (local.PollFunc, error) {
 		if spec.ID != unitA+":"+signalAddr {
 			return nil, fmt.Errorf("unexpected collector ID %s", spec.ID)
 		}
-		return func(context.Context, string) (local.PollResult, error) {
-			return local.PollResult{Events: inputs, RetryAfter: time.Hour}, nil
-		}, nil
+		return pollAfterLoad(loaded, inputs), nil
 	}))
 	callbacks := make(chan retirementResult, 2)
 	log := &effectsLog{}
@@ -1034,8 +1045,8 @@ nerv {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	err = e.LoadUnit(ctx, unitA, path, plan)
-	must(t, err)
+	must(t, e.LoadUnit(ctx, unitA, path, plan))
+	close(loaded)
 	for _, input := range inputs {
 		got := await(t, ctx, host.sinkDone, "collector sink to return for "+input.EventID)
 		if got.id != input.EventID || got.err != nil {
@@ -1124,12 +1135,11 @@ nerv {
 	}
 	unitACollector := unitA + ":" + signalAddr
 	unitBCollector := unitB + ":" + signalAddr
+	loaded := make(chan struct{})
 	must(t, localHost.RegisterPoller("fixture", "fixture_status", func(spec spi.CollectorSpec) (local.PollFunc, error) {
 		switch spec.ID {
 		case unitACollector:
-			return func(context.Context, string) (local.PollResult, error) {
-				return local.PollResult{Events: inputs, RetryAfter: time.Hour}, nil
-			}, nil
+			return pollAfterLoad(loaded, inputs), nil
 		case unitBCollector:
 			return func(context.Context, string) (local.PollResult, error) {
 				return local.PollResult{RetryAfter: time.Hour}, nil
@@ -1164,6 +1174,7 @@ nerv {
 	defer cancel()
 	must(t, e.LoadUnit(ctx, unitA, pathA, planA))
 	must(t, e.LoadUnit(ctx, unitB, pathB, planB))
+	close(loaded)
 
 	await(t, ctx, retirePaused, "retirement to pause before background collector Stop")
 	stopDone := make(chan error, 1)
