@@ -158,6 +158,9 @@ type CompiledPlan struct {
 
 // CompileDir loads, validates, and compiles a directory of nerv source files.
 func CompileDir(ctx context.Context, dir string, reg *SchemaRegistry, opts ValidateOptions) (*CompiledPlan, hcl.Diagnostics, error) {
+	if ctx != nil {
+		opts.Context = ctx
+	}
 	loaded, loadDiags, err := LoadDirectory(ctx, dir)
 	if err != nil {
 		return nil, loadDiags, err
@@ -262,21 +265,43 @@ func buildPlanDTOs(mod ValidatedModule) (*CompiledPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	for i := range signals {
+		signals[i].ModulePath = mod.ModulePaths[signals[i].Address]
+	}
+	for i := range judges {
+		judges[i].ModulePath = mod.ModulePaths[judges[i].Address]
+	}
+	for i := range tasks {
+		tasks[i].ModulePath = mod.ModulePaths[tasks[i].Address]
+	}
+	for i := range reflexes {
+		reflexes[i].ModulePath = mod.ModulePaths[reflexes[i].Address]
+	}
+	for i := range gates {
+		gates[i].ModulePath = mod.ModulePaths[gates[i].Address]
+	}
+	for i := range timeouts {
+		timeouts[i].ModulePath = mod.ModulePaths[timeouts[i].Address]
+	}
+	for i := range neurons {
+		neurons[i].ModulePath = mod.ModulePaths[neurons[i].Address]
+	}
 	return &CompiledPlan{
-		FormatVersion:     PlanFormatVersion,
-		NibRequired:       requiresNib(mod),
-		RequiredProviders: buildPlanRequiredProviders(mod.Nerv),
-		Providers:         providers,
-		RetireRules:       retireRules,
-		Signals:           signals,
-		Judges:            judges,
-		Tasks:             tasks,
-		Reflexes:          reflexes,
-		Gates:             gates,
-		Timeouts:          timeouts,
-		Neurons:           neurons,
-		Locals:            locals,
-		Edges:             make([]PlanEdge, 0),
+		PlanModuleMetadata: PlanModuleMetadata{ExpandedSourceFiles: mod.ExpandedSourceFiles},
+		FormatVersion:      PlanFormatVersion,
+		NibRequired:        requiresNib(mod),
+		RequiredProviders:  buildPlanRequiredProviders(mod.Nerv),
+		Providers:          providers,
+		RetireRules:        retireRules,
+		Signals:            signals,
+		Judges:             judges,
+		Tasks:              tasks,
+		Reflexes:           reflexes,
+		Gates:              gates,
+		Timeouts:           timeouts,
+		Neurons:            neurons,
+		Locals:             locals,
+		Edges:              make([]PlanEdge, 0),
 	}, nil
 }
 

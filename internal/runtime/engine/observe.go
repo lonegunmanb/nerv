@@ -47,6 +47,7 @@ type TopologyNode struct {
 	Address                 string `json:"address"`
 	Kind                    string `json:"kind"`
 	Name                    string `json:"name,omitempty"`
+	ModulePath              string `json:"module_path,omitempty"`
 	Col                     int    `json:"col"`
 	InFlightCount           int    `json:"in_flight_count"`
 	ActiveCooldownCount     int    `json:"active_cooldown_count"`
@@ -203,6 +204,10 @@ func (e *Engine) SnapshotUnit(ctx context.Context, unitID string) (UnitSnapshot,
 		return UnitSnapshot{}, ErrUnitNotFound
 	}
 	unit := e.getUnit(unitID)
+	sourceFiles := readSourceFiles(rec.SourcePath)
+	if unit != nil && unit.plan != nil && len(unit.plan.ExpandedSourceFiles) > 0 {
+		sourceFiles = snapshotSourceFilesFromPlan(unit.plan.ExpandedSourceFiles)
+	}
 	snap := UnitSnapshot{
 		UnitID:      rec.UnitID,
 		DirPath:     rec.DirPath,
@@ -210,7 +215,7 @@ func (e *Engine) SnapshotUnit(ctx context.Context, unitID string) (UnitSnapshot,
 		Nodes:       make([]TopologyNode, 0),
 		Edges:       make([]TopologyEdge, 0),
 		Instances:   make([]InstanceSnapshot, 0),
-		SourceFiles: readSourceFiles(rec.SourcePath),
+		SourceFiles: sourceFiles,
 	}
 	gatePlan := map[string]lang.PlanGateNode{}
 	if unit != nil && unit.plan != nil {
@@ -943,16 +948,16 @@ func reflexResourceKey(persisted reflexgen.PersistedReflexDomain, actorKey strin
 func buildTopologySkeleton(snap *UnitSnapshot, plan *lang.CompiledPlan) {
 	nodes := make([]TopologyNode, 0, len(plan.Signals)+len(plan.Gates)+len(plan.Timeouts)+len(plan.Reflexes)+len(plan.RetireRules))
 	for _, node := range plan.Signals {
-		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "signal", Name: node.Name, Col: 0})
+		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "signal", Name: node.Name, ModulePath: node.ModulePath, Col: 0})
 	}
 	for _, node := range plan.Gates {
-		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "gate", Name: node.Name, Col: 1})
+		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "gate", Name: node.Name, ModulePath: node.ModulePath, Col: 1})
 	}
 	for _, node := range plan.Timeouts {
-		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "timeout", Name: node.Name, Col: 2})
+		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "timeout", Name: node.Name, ModulePath: node.ModulePath, Col: 2})
 	}
 	for _, node := range plan.Reflexes {
-		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "reflex", Name: node.Name, Col: 3})
+		nodes = append(nodes, TopologyNode{Address: node.Address, Kind: "reflex", Name: node.Name, ModulePath: node.ModulePath, Col: 3})
 	}
 	for _, rule := range plan.RetireRules {
 		nodes = append(nodes, TopologyNode{Address: "retire." + rule.Reason, Kind: "retire", Name: rule.Reason, Col: 4})
@@ -1251,6 +1256,24 @@ func readSourceFiles(sourcePath string) []SourceFileSnapshot {
 		return nil
 	}
 	return []SourceFileSnapshot{item}
+}
+
+func snapshotSourceFilesFromPlan(files []lang.PlanSourceFile) []SourceFileSnapshot {
+	out := make([]SourceFileSnapshot, 0, len(files))
+	for _, file := range files {
+		lineCount := strings.Count(file.Content, "\n")
+		if file.Content != "" && !strings.HasSuffix(file.Content, "\n") {
+			lineCount++
+		}
+		out = append(out, SourceFileSnapshot{
+			Name:      filepath.Base(file.Path),
+			Path:      file.Path,
+			SizeBytes: int64(len(file.Content)),
+			LineCount: lineCount,
+			Content:   file.Content,
+		})
+	}
+	return out
 }
 
 func readOneSourceFile(path, name string, total *int64) (SourceFileSnapshot, bool) {

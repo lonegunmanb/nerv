@@ -28,6 +28,7 @@ import (
 func TestModuleExpand_Adversarial(t *testing.T) {
 	// Probe 1: NestedReplay and OtherPrimitives check address isolation, output rewrites, and replay.
 	// Probe 2: ProvidersAndInputs checks default and mapped bindings and precise input rejection.
+	// Probe 2: NestedProviderComposition and MangleCollision pin transitive provider mappings and injective flattening.
 	// Probe 3: RecursionAndSources checks cycles, depth, scope, and directory and file containment.
 	// Probe 4: StaticGates checks child secrets and tasks; LegacyArchive pins the old plan bytes.
 	// Probe 5: SourceFilesAndSnapshot, CanonicalAliases, and SourceLimits check source identity, bounds, and JSON.
@@ -35,10 +36,13 @@ func TestModuleExpand_Adversarial(t *testing.T) {
 	t.Run("FlatReplayControl", testModuleFlatReplayControl)
 	t.Run("OtherPrimitives", testModuleOtherPrimitives)
 	t.Run("ProvidersAndInputs", testModuleProvidersAndInputs)
+	t.Run("NestedProviderComposition", testModuleNestedProviderComposition)
+	t.Run("MangleCollision", testModuleMangleCollision)
 	t.Run("RecursionAndSources", testModuleRecursionAndSources)
 	t.Run("StaticGates", testModuleStaticGates)
 	t.Run("LegacyArchive", testModuleLegacyArchive)
 	t.Run("SourceFilesAndSnapshot", testModuleSourceFilesAndSnapshot)
+	t.Run("SnapshotLineCount", testModuleSnapshotLineCount)
 	t.Run("SourceLimits", testModuleSourceLimits)
 	t.Run("CanonicalAliases", testModuleCanonicalAliases)
 }
@@ -131,8 +135,6 @@ func testModuleNestedReplay(t *testing.T) {
 	if mod.Loaded.BaseDir != loaded.BaseDir || validation.HasErrors() != diags.HasErrors() {
 		t.Fatalf("validation and compilation disagree: %s vs %s", validation, diags)
 	}
-	// PENDING_IMPL: nested expansion preserves legal addresses, output precedence, and per-instance replay.
-	t.Skip("pending implementation in next worker")
 	requireKernelClean(t, validation)
 	requireCompiledPlan(t, plan, diags, err)
 	if len(mod.Loaded.Files) == 0 || len(mod.Loaded.Blocks) == 0 {
@@ -303,8 +305,6 @@ module "mapped" {
 		moduleFixtureFile(t, dir, "child/main.nerv.hcl", moduleProviderChild)
 		plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
 		checkModuleCompileResult(t, plan, diags, err)
-		// PENDING_IMPL: alias substitution affects explicit and implicit child references but leaves the sibling on default.
-		t.Skip("pending implementation in next worker")
 		requireCompiledPlan(t, plan, diags, err)
 		if len(plan.Signals) != 2 || len(plan.Reflexes) != 2 {
 			t.Fatalf("unexpected provider fixture nodes: %#v %#v", plan.Signals, plan.Reflexes)
@@ -333,10 +333,146 @@ module "mapped" {
 			moduleFixtureFile(t, dir, "child/main.nerv.hcl", moduleProviderChild)
 			plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
 			checkModuleCompileResult(t, plan, diags, err)
-			// PENDING_IMPL: the invalid provider or input has an actionable error and no compiled plan.
-			t.Skip("pending implementation in next worker")
 			assertModuleRejected(t, plan, diags, err, row.want...)
 		})
+	}
+}
+
+func testModuleNestedProviderComposition(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root := moduleProviderRoot + `module "mapped_outer" {
+  source = "./outer"
+  providers = { github = provider.github.work }
+}
+module "unmapped_outer" {
+  source = "./outer"
+}
+`
+	outer := `module "inner_default" {
+  source = "../inner"
+  providers = { github = provider.github }
+}
+module "inner_alias" {
+  source = "../inner"
+  providers = { github = provider.github.work }
+}
+`
+	inner := `signal "github_module_event" "incoming" {}
+`
+	moduleFixtureFile(t, dir, "root.nerv.hcl", root)
+	moduleFixtureFile(t, dir, "outer/main.nerv.hcl", outer)
+	moduleFixtureFile(t, dir, "inner/main.nerv.hcl", inner)
+	plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
+	checkModuleCompileResult(t, plan, diags, err)
+	requireCompiledPlan(t, plan, diags, err)
+	if len(plan.Signals) != 4 {
+		t.Fatalf("unexpected nested provider signals: %#v", plan.Signals)
+	}
+	got := make(map[string]string, len(plan.Signals))
+	for _, signal := range plan.Signals {
+		got[signal.ModulePath] = signal.Provider
+	}
+	want := map[string]string{
+		"module.mapped_outer.module.inner_default":   "provider.github.work",
+		"module.mapped_outer.module.inner_alias":     "provider.github.work",
+		"module.unmapped_outer.module.inner_default": "provider.github",
+		"module.unmapped_outer.module.inner_alias":   "provider.github.work",
+	}
+	for path, provider := range want {
+		if got[path] != provider {
+			t.Fatalf("nested provider binding for %q = %q, want %q (all=%v)", path, got[path], provider, got)
+		}
+	}
+}
+
+func testModuleMangleCollision(t *testing.T) {
+	t.Parallel()
+	t.Run("key_alphabet", func(t *testing.T) {
+		dir := t.TempDir()
+		keys := []string{"a-b", "a_2d_b", "a_2d_b_"}
+		root := `module "child" {
+  source = "./child"
+  for_each = toset(["a-b", "a_2d_b", "a_2d_b_"])
+}
+`
+		moduleFixtureFile(t, dir, "root.nerv.hcl", root)
+		moduleFixtureFile(t, dir, "child/main.nerv.hcl", moduleSignal)
+		plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
+		checkModuleCompileResult(t, plan, diags, err)
+		requireCompiledPlan(t, plan, diags, err)
+		assertDistinctModuleSignals(t, plan, keys)
+	})
+	t.Run("composition_boundary", func(t *testing.T) {
+		dir := t.TempDir()
+		root := `module "child" {
+  source = "./child"
+  for_each = toset(["_2d", ""])
+}
+`
+		child := `signal "github_module_event" "5f-a" {}
+signal "github_module_event" "a" {}
+`
+		moduleFixtureFile(t, dir, "root.nerv.hcl", root)
+		moduleFixtureFile(t, dir, "child/main.nerv.hcl", child)
+		plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
+		checkModuleCompileResult(t, plan, diags, err)
+		requireCompiledPlan(t, plan, diags, err)
+		if len(plan.Signals) != 4 {
+			t.Fatalf("colliding composition produced %d signals, want 4: %#v", len(plan.Signals), plan.Signals)
+		}
+		addresses := make(map[string]struct{}, len(plan.Signals))
+		paths := make(map[string]struct{}, 2)
+		for _, signal := range plan.Signals {
+			if _, dup := addresses[signal.Address]; dup {
+				t.Fatalf("duplicate signal address %q", signal.Address)
+			}
+			addresses[signal.Address] = struct{}{}
+			paths[signal.ModulePath] = struct{}{}
+			label, ok := strings.CutPrefix(signal.Address, "signal.github_module_event.")
+			if !ok || !hclsyntax.ValidIdentifier(label) {
+				t.Fatalf("invalid flattened address %q", signal.Address)
+			}
+		}
+		if len(paths) != 2 {
+			t.Fatalf("module paths = %v, want two for_each instances", paths)
+		}
+		for _, key := range []string{"", "_2d"} {
+			want := fmt.Sprintf("module.child[%q]", key)
+			if _, ok := paths[want]; !ok {
+				t.Fatalf("missing module path %q in %v", want, paths)
+			}
+		}
+	})
+}
+
+func assertDistinctModuleSignals(t *testing.T, plan *lang.CompiledPlan, keys []string) {
+	t.Helper()
+	if len(plan.Signals) != len(keys) {
+		t.Fatalf("colliding keys produced %d signals, want %d: %#v", len(plan.Signals), len(keys), plan.Signals)
+	}
+	addresses := make(map[string]struct{}, len(keys))
+	byPath := make(map[string]string, len(keys))
+	for _, signal := range plan.Signals {
+		if _, dup := addresses[signal.Address]; dup {
+			t.Fatalf("duplicate signal address %q", signal.Address)
+		}
+		addresses[signal.Address] = struct{}{}
+		if _, dup := byPath[signal.ModulePath]; dup {
+			t.Fatalf("duplicate module path %q", signal.ModulePath)
+		}
+		byPath[signal.ModulePath] = signal.Address
+	}
+	for _, key := range keys {
+		wantPath := fmt.Sprintf("module.child[%q]", key)
+		address, ok := byPath[wantPath]
+		if !ok {
+			t.Fatalf("missing module path %q in %v", wantPath, byPath)
+		}
+		label, ok := strings.CutPrefix(address, "signal.github_module_event.")
+		if !ok || !hclsyntax.ValidIdentifier(label) {
+			t.Fatalf("invalid flattened address %q for key %q", address, key)
+		}
 	}
 }
 
@@ -410,8 +546,6 @@ func testModuleRecursionAndSources(t *testing.T) {
 			}
 			plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
 			checkModuleCompileResult(t, plan, diags, err)
-			// PENDING_IMPL: the invalid declaration is rejected at the expansion boundary.
-			t.Skip("pending implementation in next worker")
 			assertModuleRejected(t, plan, diags, err, row.want...)
 		})
 	}
@@ -429,8 +563,6 @@ func testModuleDepth(t *testing.T) {
 			moduleFixtureFile(t, dir, path+"main.nerv.hcl", moduleSignal)
 			plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
 			checkModuleCompileResult(t, plan, diags, err)
-			// PENDING_IMPL: exactly four child layers are admitted and the fifth fails closed.
-			t.Skip("pending implementation in next worker")
 			if depth == 5 {
 				assertModuleRejected(t, plan, diags, err, "depth|nesting", "4")
 				return
@@ -473,7 +605,7 @@ func testModuleSourceBoundary(t *testing.T) {
 			}
 			if row.name == "symlink_escape" {
 				if err := os.Symlink(filepath.Join(container, "outside_root"), filepath.Join(dir, "linked")); err != nil {
-					t.Skipf("cannot create directory symlink: %v", err)
+					t.Fatalf("cannot create directory symlink: %v", err)
 				}
 			}
 			resolver := lang.LocalModuleResolver{AllowedRoot: dir}
@@ -483,8 +615,6 @@ func testModuleSourceBoundary(t *testing.T) {
 			if resolveErr == nil {
 				t.Fatalf("resolver accepted unsafe source %q", row.source)
 			}
-			// PENDING_IMPL: unsafe or unavailable sources are rejected by both resolver and compiler.
-			t.Skip("pending implementation in next worker")
 			assertModuleRejected(t, plan, diags, err, row.want...)
 			if resolveErr == nil || (row.name == "remote_not_installed") != errors.Is(resolveErr, lang.ErrModuleNotInstalled) {
 				t.Fatalf("unexpected resolver error for %q: %v", row.source, resolveErr)
@@ -499,8 +629,6 @@ func testModuleSourceBoundary(t *testing.T) {
 		moduleFixtureFile(t, dir, "main.nerv.hcl", moduleCall("child", "../shared"))
 		plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{ModuleResolver: lang.LocalModuleResolver{AllowedRoot: container}})
 		checkModuleCompileResult(t, plan, diags, err)
-		// PENDING_IMPL: an explicit parent boundary permits legitimate sibling modules.
-		t.Skip("pending implementation in next worker")
 		requireCompiledPlan(t, plan, diags, err)
 		if len(plan.Signals) != 1 || plan.Signals[0].ModulePath != "module.child" {
 			t.Fatalf("wrong expansion: %#v", plan.Signals)
@@ -521,7 +649,7 @@ func testModuleSourceFileSymlink(t *testing.T) {
 	checkModuleCompileResult(t, control, controlDiags, controlErr)
 	outside := filepath.Join(container, "root-shared", "outside.nerv.hcl")
 	if err := os.Symlink(outside, filepath.Join(dir, "child", "linked.nerv.hcl")); err != nil {
-		t.Skipf("cannot create source file symlink: %v", err)
+		t.Fatalf("cannot create source file symlink: %v", err)
 	}
 	resolver := lang.LocalModuleResolver{AllowedRoot: dir}
 	resolved, resolveErr := resolver.Resolve(t.Context(), dir, "./child")
@@ -530,8 +658,6 @@ func testModuleSourceFileSymlink(t *testing.T) {
 	if resolveErr == nil && len(resolved.Files) == 0 {
 		t.Fatal("successful resolution returned no source files")
 	}
-	// PENDING_IMPL: an escaping source link is rejected or excluded from the resolver, plan, and archive.
-	t.Skip("pending implementation in next worker")
 	requireCompiledPlan(t, control, controlDiags, controlErr)
 	if resolveErr == nil && (len(resolved.Files) != 1 || filepath.Base(resolved.Files[0].Path) != "main.nerv.hcl" ||
 		string(resolved.Files[0].Source) != moduleSignal) {
@@ -585,8 +711,6 @@ func testModuleInjectedResolver(t *testing.T) {
 	})
 	plan, diags, err := lang.CompileDir(ctx, dir, moduleRegistry(t), lang.ValidateOptions{ModuleResolver: resolver})
 	checkModuleCompileResult(t, plan, diags, err)
-	// PENDING_IMPL: CompileDir passes its context and source to the injected offline resolver.
-	t.Skip("pending implementation in next worker")
 	requireCompiledPlan(t, plan, diags, err)
 	if calls != 1 || len(plan.Signals) != 1 || plan.Signals[0].ModulePath != "module.remote" {
 		t.Fatalf("resolver calls=%d signals=%#v", calls, plan.Signals)
@@ -616,8 +740,6 @@ func testModuleStaticGates(t *testing.T) {
 			assertModuleRejected(t, baseline, baselineDiags, baselineErr, row.code)
 			plan, diags, err := lang.CompileDir(t.Context(), dir, reg, lang.ValidateOptions{})
 			checkModuleCompileResult(t, plan, diags, err)
-			// PENDING_IMPL: the same gate diagnostic must survive module expansion.
-			t.Skip("pending implementation in next worker")
 			assertModuleRejected(t, plan, diags, err, row.code)
 		})
 	}
@@ -745,8 +867,6 @@ func testModuleSourceFilesAndSnapshot(t *testing.T) {
 	if persisted != nil && snap.UnitID != "module-unit" {
 		t.Fatalf("unexpected snapshot unit: %q", snap.UnitID)
 	}
-	// PENDING_IMPL: original source survives canonical deduplication, archive reload, and the real engine snapshot.
-	t.Skip("pending implementation in next worker")
 	requireCompiledPlan(t, plan, diags, err)
 	if !slices.Equal(plan.ExpandedSourceFiles, want) || !slices.Equal(persisted.ExpandedSourceFiles, want) {
 		t.Fatalf("source list before/after archive = %#v / %#v; want %#v", plan.ExpandedSourceFiles, persisted.ExpandedSourceFiles, want)
@@ -774,8 +894,12 @@ func assertModuleSnapshotJSON(t *testing.T, snap engine.UnitSnapshot, plan *lang
 		t.Fatalf("source_files = %#v, want %d original files", wire.SourceFiles, len(want))
 	}
 	for i, f := range wire.SourceFiles {
+		wantLines := strings.Count(want[i].Content, "\n")
+		if want[i].Content != "" && !strings.HasSuffix(want[i].Content, "\n") {
+			wantLines++
+		}
 		if f.Path != want[i].Path || f.Content != want[i].Content || f.Name != filepath.Base(want[i].Path) ||
-			f.SizeBytes != int64(len(want[i].Content)) || f.LineCount != strings.Count(want[i].Content, "\n") {
+			f.SizeBytes != int64(len(want[i].Content)) || f.LineCount != wantLines {
 			t.Fatalf("source_files[%d] = %#v; contract source = %#v", i, f, want[i])
 		}
 	}
@@ -841,6 +965,27 @@ func assertModuleSnapshotKernelPaths(t *testing.T, paths map[string]string, plan
 	}
 }
 
+func testModuleSnapshotLineCount(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root := strings.TrimSuffix(moduleSignal, "\n") + "\n" + strings.TrimSuffix(moduleCall("child", "./child"), "\n")
+	moduleFixtureFile(t, dir, "root.nerv.hcl", root)
+	moduleFixtureFile(t, dir, "child/main.nerv.hcl", strings.TrimSuffix(moduleSignal, "\n"))
+	plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
+	checkModuleCompileResult(t, plan, diags, err)
+	requireCompiledPlan(t, plan, diags, err)
+	snap := moduleSnapshot(t, dir, plan)
+	wantLines := map[string]int{"root.nerv.hcl": 2, "module/child/main.nerv.hcl": 1}
+	if len(snap.SourceFiles) != len(wantLines) {
+		t.Fatalf("snapshot source files = %#v, want %d files", snap.SourceFiles, len(wantLines))
+	}
+	for _, file := range snap.SourceFiles {
+		if file.LineCount != wantLines[file.Path] {
+			t.Fatalf("source %q line count = %d, want %d", file.Path, file.LineCount, wantLines[file.Path])
+		}
+	}
+}
+
 // A flat equivalent exercises the same event, edge detector, and payload oracle
 // before expansion exists. This distinguishes fixture errors from rewrite errors.
 func testModuleFlatReplayControl(t *testing.T) {
@@ -882,8 +1027,6 @@ func testModuleResolverRetry(t *testing.T) {
 	second, secondDiags, secondErr := lang.CompileModule(loaded, reg, opts)
 	checkModuleCompileResult(t, first, firstDiags, firstErr)
 	checkModuleCompileResult(t, second, secondDiags, secondErr)
-	// PENDING_IMPL: a wrapped cache miss on this loaded configuration does not poison a subsequent successful retry.
-	t.Skip("pending implementation in next worker")
 	assertModuleRejected(t, first, firstDiags, firstErr, fmt.Sprintf("module source %q is not installed; run 'nerv init'", source))
 	requireCompiledPlan(t, second, secondDiags, secondErr)
 	if calls != 2 || len(second.Signals) != 1 || second.Signals[0].ModulePath != "module.remote" {
@@ -922,8 +1065,6 @@ func testModuleSourceLimits(t *testing.T) {
 			}
 			plan, diags, err := lang.CompileDir(t.Context(), dir, moduleRegistry(t), lang.ValidateOptions{})
 			checkModuleCompileResult(t, plan, diags, err)
-			// PENDING_IMPL: quota boundaries count original files, including the root, before any virtual render.
-			t.Skip("pending implementation in next worker")
 			if !row.valid {
 				assertModuleRejected(t, plan, diags, err, "source|file", "limit|exceed|too many|too large|maximum")
 				return
@@ -950,8 +1091,6 @@ func testModuleCanonicalAliases(t *testing.T) {
 	if (firstErr == nil) != (secondErr == nil) || first.CanonicalKey != second.CanonicalKey {
 		t.Fatalf("equivalent source paths disagree: %v (%v) and %v (%v)", first, firstErr, second, secondErr)
 	}
-	// PENDING_IMPL: distinct call sites sharing a canonical directory retain distinct nodes but one source.
-	t.Skip("pending implementation in next worker")
 	requireCompiledPlan(t, plan, diags, err)
 	canonical, err := filepath.EvalSymlinks(filepath.Join(dir, "shared"))
 	if err != nil || firstErr != nil || secondErr != nil || first.CanonicalKey != canonical || second.CanonicalKey != canonical {
@@ -983,8 +1122,6 @@ func testModuleOtherPrimitives(t *testing.T) {
 	requireCompiledPlan(t, flat, flatDiags, flatErr)
 	plan, diags, err := lang.CompileDir(t.Context(), dir, reg, opts)
 	checkModuleCompileResult(t, plan, diags, err)
-	// PENDING_IMPL: task, judge and neuron use native addresses and the rewritten child signal.
-	t.Skip("pending implementation in next worker")
 	requireCompiledPlan(t, plan, diags, err)
 	if len(plan.Signals) != 1 || len(plan.Tasks) != 1 || len(plan.Judges) != 1 || len(plan.Neurons) != 1 || !plan.NibRequired {
 		t.Fatalf("incorrect nodes or execution metadata: %#v", plan)
