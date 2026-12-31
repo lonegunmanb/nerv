@@ -95,8 +95,11 @@ func newChecksReviewServer(t *testing.T, steps ...checksReviewStep) *prScript {
 		if step.link != "" {
 			w.Header().Set("Link", step.link)
 		}
-		if step.status == http.StatusTooManyRequests {
+		if step.status == http.StatusTooManyRequests || step.status == http.StatusForbidden {
 			w.Header().Set("Retry-After", "6")
+		}
+		if step.status == http.StatusForbidden {
+			w.Header().Set("X-RateLimit-Remaining", "0")
 		}
 		status := step.status
 		if status == 0 {
@@ -221,6 +224,11 @@ type reviewPayload struct {
 
 func assertChecksReviewEvent(t *testing.T, event protocol.EventEnvelope, signal string, number int64) {
 	t.Helper()
+	assertChecksReviewEventAt(t, event, signal, number, prOffset)
+}
+
+func assertChecksReviewEventAt(t *testing.T, event protocol.EventEnvelope, signal string, number int64, updated string) {
+	t.Helper()
 	if err := event.Validate(); err != nil {
 		t.Fatalf("invalid %s event: %v", signal, err)
 	}
@@ -228,7 +236,7 @@ func assertChecksReviewEvent(t *testing.T, event protocol.EventEnvelope, signal 
 		event.ResourceKey != fmt.Sprintf("acme/nerv#%d", number) || !event.ObservedAt.Equal(actionClock()) {
 		t.Fatalf("unexpected %s envelope: %+v", signal, event)
 	}
-	if event.OccurredAt == nil || event.OccurredAt.Location() != time.UTC || !event.OccurredAt.Equal(prTime(t, prOffset)) {
+	if event.OccurredAt == nil || event.OccurredAt.Location() != time.UTC || !event.OccurredAt.Equal(prTime(t, updated)) {
 		t.Fatalf("occurred_at = %v; want PR updated_at normalized to UTC", event.OccurredAt)
 	}
 	fields := prReadJSON[map[string]json.RawMessage](t, event.Payload)
@@ -256,6 +264,7 @@ func assertReviewPayload(t *testing.T, event protocol.EventEnvelope, want review
 }
 
 func testChecksReviewOpenScan(t *testing.T) {
+	t.Run("event_time_is_per_pr", testChecksReviewMultiPROccurredAt)
 	for _, signal := range []string{checksSignal, reviewSignal} {
 		t.Run(signal, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -263,6 +272,46 @@ func testChecksReviewOpenScan(t *testing.T) {
 				limit         int
 			}{{"explicit", `,"max_open_prs":2`, 2}, {"default", "", 50}} {
 				t.Run(tc.name, func(t *testing.T) { assertChecksReviewScan(t, signal, tc.options, tc.limit) })
+			}
+		})
+	}
+}
+
+func testChecksReviewMultiPROccurredAt(t *testing.T) {
+	const firstTime = "2025-01-02T03:04:05.000000006Z"
+	const secondTime = "2025-01-02T09:04:05.000000006+05:00"
+	for _, signal := range []string{checksSignal, reviewSignal} {
+		t.Run(signal, func(t *testing.T) {
+			first, second := checksReviewPR(7, checksHead), checksReviewPR(2, "head-two")
+			first = strings.Replace(first, prOffset, firstTime, 1)
+			second = strings.Replace(second, prOffset, secondTime, 1)
+			bodyFor := func(head string) string {
+				if signal == checksSignal {
+					return greenWire(head)
+				}
+				return approvedWire(head)
+			}
+			s := newChecksReviewServer(t, openScanStep(first, second),
+				checksReviewDetail(signal, 7, checksHead, bodyFor(checksHead)),
+				checksReviewDetail(signal, 2, "head-two", bodyFor("head-two")))
+			got := runPoll(t, checksReviewPoller(t, s, signal, ""), "")
+			s.assertCalls(t, 3)
+			want := map[int64]string{7: firstTime, 2: secondTime}
+			seen := map[int64]bool{}
+			for _, event := range got.Events {
+				var payload struct {
+					Number int64 `json:"pr_number"`
+				}
+				if err := event.Validate(); err != nil || json.Unmarshal(event.Payload, &payload) != nil {
+					t.Fatalf("invalid event/payload: %v %+v", err, event)
+				}
+				if event.ResourceKey != fmt.Sprintf("acme/nerv#%d", payload.Number) || seen[payload.Number] || event.OccurredAt == nil || event.OccurredAt.Location() != time.UTC || !event.OccurredAt.Equal(prTime(t, want[payload.Number])) {
+					t.Fatalf("PR #%d event envelope = %+v; want resource and UTC time %s", payload.Number, event, want[payload.Number])
+				}
+				seen[payload.Number] = true
+			}
+			if len(got.Events) != 2 || len(seen) != 2 {
+				t.Fatalf("events = %+v; want both PR snapshots", got.Events)
 			}
 		})
 	}
@@ -354,6 +403,9 @@ func testChecksRollup(t *testing.T) {
 	}{
 		{"rerun_overrides_failure", checkList(failed, passed), "success", 1, 1, 0, 0},
 		{"highest_id_wins_even_if_first", checkList(passed, failed), "success", 1, 1, 0, 0},
+		{"newer_failure_wins_forward", checkList(check(100, "unit-test", "completed", "success"), check(101, "unit-test", "completed", "failure")), "failure", 1, 0, 1, 0},
+		{"newer_failure_wins_reverse", checkList(check(101, "unit-test", "completed", "failure"), check(100, "unit-test", "completed", "success")), "failure", 1, 0, 1, 0},
+		{"timed_out_is_not_passing", checkList(check(100, "unit-test", "completed", "success"), check(101, "unit-test", "completed", "timed_out")), "failure", 1, 0, 1, 0},
 		{"trimmed_name_is_same_check", checkList(failed, check(2, " unit-test ", "completed", "success")), "success", 1, 1, 0, 0},
 		{"empty_names_are_independent", checkList(check(1, "", "completed", "failure"), check(2, "", "completed", "success")), "failure", 2, 1, 1, 0},
 		{"blank_name_is_also_unnamed", checkList(check(1, "", "completed", "failure"), check(2, " \t", "completed", "success")), "failure", 2, 1, 1, 0},
@@ -399,6 +451,7 @@ func testReviewVerdict(t *testing.T) {
 		})
 	}
 	t.Run("push_block_and_dismissal", testReviewPushAndDismissal)
+	t.Run("latest_decision_per_reviewer", testReviewLatestDecision)
 }
 
 func testReviewPushAndDismissal(t *testing.T) {
@@ -428,7 +481,25 @@ func testReviewPushAndDismissal(t *testing.T) {
 	s.assertCalls(t, 8)
 }
 
+func testReviewLatestDecision(t *testing.T) {
+	firstA := reviewWire(10, "A", "APPROVED", checksHead, prOlder)
+	blockA := reviewWire(11, "a", "CHANGES_REQUESTED", checksHead, prUpdated)
+	approveB := reviewWire(12, "B", "APPROVED", checksHead, prUpdated)
+	approveA := reviewWire(13, "A", "APPROVED", checksHead, prNewer)
+	s := newChecksReviewServer(t,
+		openScanStep(checksReviewPR(7, checksHead)), checksReviewDetail(reviewSignal, 7, checksHead, listing(firstA, blockA, approveB)),
+		openScanStep(checksReviewPR(7, checksHead)), checksReviewDetail(reviewSignal, 7, checksHead, listing(firstA, blockA, approveB, approveA)),
+	)
+	p := checksReviewPoller(t, s, reviewSignal, "")
+	one := runPoll(t, p, "")
+	assertReviewPayload(t, prOnlyEvent(t, one), reviewPayload{Number: 7, Head: checksHead, Verdict: "CHANGES_REQUESTED", Approvals: 1, ChangesRequested: 1, Reviewers: []string{"b"}, Revision: 1})
+	two := runPoll(t, p, one.NextCursor)
+	assertReviewPayload(t, prOnlyEvent(t, two), reviewPayload{Number: 7, Head: checksHead, Verdict: "APPROVED", Approvals: 2, ChangesRequested: 0, Reviewers: []string{"a", "b"}, Revision: 2})
+	s.assertCalls(t, 4)
+}
+
 func testChecksReviewTruncation(t *testing.T) {
+	t.Run("saved_cursor_and_negative_prefix", testChecksReviewTruncationTransition)
 	for _, signal := range []string{checksSignal, reviewSignal} {
 		t.Run(signal, func(t *testing.T) {
 			const pageLimit = 5 // Existing default ClientConfig.MaxPages.
@@ -455,6 +526,55 @@ func testChecksReviewTruncation(t *testing.T) {
 					assertChecksReviewPageVerdict(t, signal, prOnlyEvent(t, got), pageLimit, truncated)
 				})
 			}
+		})
+	}
+}
+
+func testChecksReviewTruncationTransition(t *testing.T) {
+	const pageLimit = 5
+	for _, signal := range []string{checksSignal, reviewSignal} {
+		t.Run(signal, func(t *testing.T) {
+			greenPage := eligibleChecksReview(signal, checksHead)
+			failurePage := blockedChecksReview(signal, checksHead)
+			makePages := func(body string, truncated bool) []checksReviewStep {
+				steps := make([]checksReviewStep, 0, pageLimit+1)
+				for page := 1; page <= pageLimit; page++ {
+					step := checksReviewDetail(signal, 7, checksHead, body)
+					if page > 1 {
+						step.page = page
+					}
+					if page < pageLimit || truncated {
+						step.next = page + 1
+					}
+					steps = append(steps, step)
+				}
+				return steps
+			}
+			// First publish a complete positive snapshot, then expose the same page rows with a continuation at the cap.
+			steps := []checksReviewStep{openScanStep(checksReviewPR(7, checksHead))}
+			steps = append(steps, makePages(greenPage, false)...)
+			steps = append(steps, openScanStep(checksReviewPR(7, checksHead)))
+			steps = append(steps, makePages(greenPage, true)...)
+			// A visible negative result still yields a pending verdict when the last allowed page has a continuation.
+			steps = append(steps, openScanStep(checksReviewPR(7, checksHead)))
+			steps = append(steps, makePages(failurePage, true)...)
+			s := newChecksReviewServer(t, steps...)
+			p := checksReviewPoller(t, s, signal, "")
+			first := runPoll(t, p, "")
+			assertChecksReviewRevision(t, first, signal, 7, 1)
+			second := runPoll(t, p, first.NextCursor)
+			if signal == checksSignal {
+				assertChecksPayload(t, prOnlyEvent(t, second), checksPayload{Number: 7, Head: checksHead, Conclusion: "pending", Total: 1, Passed: 1, Revision: 2})
+			} else {
+				assertReviewPayload(t, prOnlyEvent(t, second), reviewPayload{Number: 7, Head: checksHead, Verdict: "PENDING", Approvals: 1, Reviewers: []string{"a"}, Revision: 2})
+			}
+			third := runPoll(t, p, second.NextCursor)
+			if signal == checksSignal {
+				assertChecksPayload(t, prOnlyEvent(t, third), checksPayload{Number: 7, Head: checksHead, Conclusion: "pending", Total: 1, Failed: 1, Revision: 3})
+			} else {
+				assertReviewPayload(t, prOnlyEvent(t, third), reviewPayload{Number: 7, Head: checksHead, Verdict: "PENDING", ChangesRequested: 1, Reviewers: []string{}, Revision: 3})
+			}
+			s.assertCalls(t, 3*(pageLimit+1))
 		})
 	}
 }
@@ -491,6 +611,7 @@ func blockedChecksReview(signal, head string) string {
 }
 
 func testChecksReviewCursor(t *testing.T) {
+	t.Run("signature_fields_transition_independently", testChecksReviewSignatureFields)
 	for _, signal := range []string{checksSignal, reviewSignal} {
 		t.Run(signal, func(t *testing.T) {
 			base := checksReviewDetail(signal, 7, checksHead, eligibleChecksReview(signal, checksHead))
@@ -523,13 +644,56 @@ func testChecksReviewCursor(t *testing.T) {
 	}
 }
 
+func testChecksReviewSignatureFields(t *testing.T) {
+	for _, signal := range []string{checksSignal, reviewSignal} {
+		t.Run(signal, func(t *testing.T) {
+			base := eligibleChecksReview(signal, checksHead)
+			newHead := eligibleChecksReview(signal, "head-next")
+			changed := newHead
+			if signal == checksSignal {
+				changed = checkList(checkWire(1, "unit-test", "completed", "success", "head-next"), checkWire(2, "lint", "completed", "success", "head-next"))
+			} else {
+				changed = listing(reviewWire(2, "B", "APPROVED", "head-next", prUpdated))
+			}
+			step := func(head, body string) []checksReviewStep {
+				return []checksReviewStep{openScanStep(checksReviewPR(7, head)), checksReviewDetail(signal, 7, head, body)}
+			}
+			steps := append(step(checksHead, base), step("head-next", newHead)...)
+			steps = append(steps, step("head-next", changed)...)
+			steps = append(steps, step("head-next", changed)...)
+			s := newChecksReviewServer(t, steps...)
+			p := checksReviewPoller(t, s, signal, "")
+			one := runPoll(t, p, "")
+			two := runPoll(t, p, one.NextCursor)
+			three := runPoll(t, p, two.NextCursor)
+			replay := runPoll(t, p, three.NextCursor)
+			if len(replay.Events) != 0 || !reflect.DeepEqual(prReadCursor(t, replay), prReadCursor(t, three)) {
+				t.Fatal("identical signature replay emitted an event or changed the cursor")
+			}
+			assertChecksReviewRevision(t, one, signal, 7, 1)
+			second := assertChecksReviewRevision(t, two, signal, 7, 2)
+			third := assertChecksReviewRevision(t, three, signal, 7, 3)
+			if signal == checksSignal {
+				assertChecksPayload(t, second, checksPayload{Number: 7, Head: "head-next", Conclusion: "success", Total: 1, Passed: 1, Revision: 2})
+				assertChecksPayload(t, third, checksPayload{Number: 7, Head: "head-next", Conclusion: "success", Total: 2, Passed: 2, Revision: 3})
+			} else {
+				assertReviewPayload(t, second, reviewPayload{Number: 7, Head: "head-next", Verdict: "APPROVED", Approvals: 1, Reviewers: []string{"a"}, Revision: 2})
+				assertReviewPayload(t, third, reviewPayload{Number: 7, Head: "head-next", Verdict: "APPROVED", Approvals: 1, Reviewers: []string{"b"}, Revision: 3})
+			}
+			s.assertCalls(t, 8)
+		})
+	}
+}
+
 func assertChecksReviewRevision(t *testing.T, result plugin.PollResult, signal string, number int64, revision uint64) protocol.EventEnvelope {
 	t.Helper()
 	event := prOnlyEvent(t, result)
 	assertChecksReviewEvent(t, event, signal, number)
-	payload := prReadJSON[checksPayload](t, event.Payload)
-	if payload.Number != number || payload.Revision != revision {
-		t.Fatalf("event carries PR #%d revision %d; want #%d revision %d", payload.Number, payload.Revision, number, revision)
+	payload := prReadJSON[map[string]json.RawMessage](t, event.Payload)
+	gotNumber := prReadJSON[int64](t, payload["pr_number"])
+	gotRevision := prReadJSON[uint64](t, payload["revision"])
+	if gotNumber != number || gotRevision != revision {
+		t.Fatalf("event carries PR #%d revision %d; want #%d revision %d", gotNumber, gotRevision, number, revision)
 	}
 	return event
 }
@@ -572,29 +736,46 @@ func assertChecksReviewFIFO(t *testing.T, s *prScript, signal string, cur prTest
 
 func testChecksReviewRetry(t *testing.T) {
 	for _, signal := range []string{checksSignal, reviewSignal} {
-		t.Run(signal, func(t *testing.T) {
-			initial := openScanStep(checksReviewPR(7, checksHead))
-			both := openScanStep(checksReviewPR(8, oldHead), checksReviewPR(7, checksHead))
-			ready := checksReviewDetail(signal, 7, checksHead, eligibleChecksReview(signal, checksHead))
-			blocked := checksReviewDetail(signal, 7, checksHead, blockedChecksReview(signal, checksHead))
-			limited := checksReviewDetail(signal, 8, oldHead, `{"message":"rate limit"}`)
-			limited.status = http.StatusTooManyRequests
-			s := newChecksReviewServer(t, initial, ready, both, blocked, limited, initial, blocked)
-			p := checksReviewPoller(t, s, signal, "")
-			first := runPoll(t, p, "")
-			assertChecksReviewRevision(t, first, signal, 7, 1)
-			got, err := p(t.Context(), first.NextCursor)
-			assertPRPollFailure(t, got, err, first.NextCursor)
-			var rate *gh.RateLimitError
-			if !errors.As(err, &rate) || rate.RetryAfter != 6*time.Second || got.RetryAfter != 6*time.Second {
-				t.Fatalf("error=%v, retry=%v; want typed RateLimitError with 6s on both results", err, got.RetryAfter)
-			}
-			s.assertCalls(t, 5)
-			// Reuse the same instance and persisted cursor to catch hidden in-memory advancement.
-			assertBlockedChecksReview(t, signal, prOnlyEvent(t, runPoll(t, p, first.NextCursor)), 2)
-			s.assertCalls(t, 7)
-		})
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusForbidden} {
+			name := strconv.Itoa(status)
+			t.Run(signal+"/"+name, func(t *testing.T) {
+				initial := openScanStep(checksReviewPR(7, checksHead))
+				changed := openScanStep(checksReviewPR(7, checksHead), checksReviewPR(8, oldHead), checksReviewPR(9, "head-nine"))
+				ready := checksReviewDetail(signal, 7, checksHead, eligibleChecksReview(signal, checksHead))
+				blocked := checksReviewDetail(signal, 7, checksHead, blockedChecksReview(signal, checksHead))
+				limited := checksReviewDetail(signal, 8, oldHead, `{"message":"rate limit"}`)
+				limited.status = status
+				s := newChecksReviewServer(t, initial, ready, changed, blocked, limited, initial, blocked)
+				p := checksReviewPoller(t, s, signal, "")
+				first := runPoll(t, p, "")
+				assertChecksReviewRevision(t, first, signal, 7, 1)
+				got, err := p(t.Context(), first.NextCursor)
+				assertPRPollFailure(t, got, err, first.NextCursor)
+				var rate *gh.RateLimitError
+				if !errors.As(err, &rate) || rate.RetryAfter != 6*time.Second || got.RetryAfter != 6*time.Second {
+					t.Fatalf("error=%v, retry=%v; want typed RateLimitError with 6s on both results", err, got.RetryAfter)
+				}
+				s.assertCalls(t, 5) // #9 was not requested after #8 throttled.
+				assertChecksReviewRevision(t, runPoll(t, p, first.NextCursor), signal, 7, 2)
+				s.assertCalls(t, 7)
+			})
+		}
 	}
+	t.Run("open_list_exhausted_quota", func(t *testing.T) {
+		step := openScanStep(checksReviewPR(7, checksHead))
+		step.status = http.StatusForbidden
+		s := newChecksReviewServer(t, step)
+		got, err := newClient(t, s.Server, 0).ListOpenPullRequests(t.Context(), "acme", "nerv")
+		pendingChecksReviewClient(t, s, err)
+		if err == nil || len(got) != 0 {
+			t.Fatalf("throttled open list = %+v, err=%v; want no partial result", got, err)
+		}
+		var rate *gh.RateLimitError
+		if !errors.As(err, &rate) || rate.RetryAfter != 6*time.Second {
+			t.Fatalf("open-list error = %v; want typed 6s rate limit", err)
+		}
+		s.assertCalls(t, 1)
+	})
 }
 
 func testChecksReviewConfig(t *testing.T) {
