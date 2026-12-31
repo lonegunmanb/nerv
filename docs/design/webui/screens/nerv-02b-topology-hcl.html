@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>nerv-02 反射拓扑 · Topology</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@500;600;700&family=JetBrains+Mono:wght@500;600&family=Noto+Sans+SC:wght@500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --nerv-bg-void: #0F1722;
+      --nerv-bg-surface: #151E2C;
+      --nerv-bg-elevated: #1B2638;
+      --nerv-bg-inset: #121A26;
+      --nerv-border-subtle: #222F42;
+      --nerv-border-strong: #2F3F57;
+      --nerv-reticle-corner: #5A6F8C;
+      --nerv-text-primary: #C2CCD9;
+      --nerv-text-secondary: #8C9BAE;
+      --nerv-text-muted: #8394A9;
+      --nerv-sig-ice: #8DB4D6;
+      --nerv-sig-ice-dim: #4D7396;
+      --nerv-sig-sage: #7EC4A7;
+      --nerv-sig-sage-dim: #427562;
+      --nerv-sig-amber: #DFB564;
+      --nerv-sig-amber-dim: #9A7838;
+      --nerv-sig-crimson: #DF7B7E;
+      --nerv-sig-crimson-dim: #9E3E42;
+      --nerv-sig-slate: #64748B;
+      --nerv-sig-ash: #5C697A;
+    }
+    * {
+      border-radius: 0 !important;
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background-color: var(--nerv-bg-void);
+      color: var(--nerv-text-primary);
+      font-family: 'IBM Plex Sans', 'Noto Sans SC', sans-serif;
+      font-weight: 500;
+      font-size: 14px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+    .font-display { font-family: 'Chakra Petch', 'Noto Sans SC', sans-serif; }
+    .font-mono-tac {
+      font-family: 'JetBrains Mono', 'Noto Sans SC', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .topo-grid {
+      background-color: #0F1722;
+      background-image:
+        linear-gradient(to right, rgba(34, 47, 66, 0.45) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(34, 47, 66, 0.45) 1px, transparent 1px);
+      background-size: 32px 32px;
+    }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: #0F1722; }
+    ::-webkit-scrollbar-thumb { background: #2F3F57; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body class="w-full min-h-screen bg-[#0F1722] text-[#C2CCD9]">
+  <div class="w-full min-h-screen flex flex-col bg-[#0F1722]">
+
+    <!-- TOP HUD BAR (44px) -->
+    <header class="h-[44px] shrink-0 bg-[#151E2C] border-b border-[#222F42] px-4 flex items-center justify-between select-none z-30">
+      <div class="flex items-center gap-6 h-full">
+        <div class="flex items-center gap-2.5">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="10.5" stroke="#9E3E42" stroke-opacity="0.45" stroke-width="1"/>
+            <polygon points="6.5,8 17.5,8 12,17.5" fill="#9E3E42" stroke="#DF7B7E" stroke-width="1.2"/>
+          </svg>
+          <span class="font-display font-bold text-[15px] tracking-[0.06em] text-[#C2CCD9]">
+            NERV <span class="text-[#8394A9] font-semibold">//</span> <span class="text-[#8C9BAE] text-[13px] font-semibold">自主神经中枢</span>
+          </span>
+        </div>
+
+        <nav class="flex items-center h-full gap-1" aria-label="主工作区导航">
+          <a href="nerv-01-overview.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] border-b-2 border-transparent transition-colors">
+            神经总览
+          </a>
+          <a href="nerv-02-topology.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8DB4D6] border-b-2 border-[#8DB4D6] bg-[#1B2638]/60">
+            反射拓扑
+          </a>
+          <a href="nerv-03-actions.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] border-b-2 border-transparent transition-colors">
+            动作与裁决
+            <span class="ml-1.5 px-1.5 py-0.5 text-[10px] font-mono-tac bg-[#9E3E42]/20 text-[#DF7B7E] border border-[#9E3E42]/50">2</span>
+          </a>
+          <a href="nerv-04-directories.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] border-b-2 border-transparent transition-colors">
+            托管神经与目录
+          </a>
+        </nav>
+      </div>
+
+      <div class="flex items-center gap-2.5">
+        <button type="button" class="h-[28px] px-2.5 bg-[#121A26] border border-[#2F3F57] hover:border-[#5A6F8C] flex items-center gap-3 text-[12px] text-[#8C9BAE]">
+          <span class="font-mono-tac text-[#8DB4D6]">⌘K</span>
+          <span>全局检索</span>
+        </button>
+        <div class="relative">
+          <button type="button" onclick="document.getElementById('viewpointMenu').toggleAttribute('hidden')" class="h-[28px] px-2.5 bg-[#1B2638] border border-[#2F3F57] flex items-center gap-2 text-[12px] font-medium text-[#C2CCD9]">
+            <span class="inline-block w-2 h-2 bg-[#8DB4D6]"></span>
+            <span id="viewpointLabel">Owner · 本机默认</span>
+            <span class="text-[#8C9BAE] text-[10px]">▾</span>
+          </button>
+          <div id="viewpointMenu" hidden class="absolute right-0 mt-1 w-[210px] bg-[#1B2638] border border-[#2F3F57] z-50 p-1">
+            <div class="px-2 py-1 text-[11px] font-mono-tac text-[#8394A9] border-b border-[#222F42]">切换身份视角 (权限裁剪)</div>
+            <button type="button" onclick="setViewpoint('Owner · 本机默认')" class="w-full text-left px-2 py-1.5 text-[12px] text-[#C2CCD9] bg-[#4D7396]/20 flex items-center justify-between">
+              <span>■ Owner · 本机默认</span><span class="text-[10px] font-mono-tac text-[#8DB4D6]">全部</span>
+            </button>
+            <button type="button" onclick="setViewpoint('Operator · 运维值班')" class="w-full text-left px-2 py-1.5 text-[12px] text-[#8C9BAE] hover:bg-[#151E2C] flex items-center justify-between">
+              <span>■ Operator · 运维值班</span><span class="text-[10px] font-mono-tac text-[#8394A9]">裁决</span>
+            </button>
+            <button type="button" onclick="setViewpoint('Viewer · 只读审计')" class="w-full text-left px-2 py-1.5 text-[12px] text-[#8C9BAE] hover:bg-[#151E2C] flex items-center justify-between">
+              <span>■ Viewer · 只读审计</span><span class="text-[10px] font-mono-tac text-[#8394A9]">脱敏</span>
+            </button>
+          </div>
+        </div>
+        <div class="h-[28px] px-2.5 bg-[#121A26] border border-[#222F42] flex items-center gap-1.5 text-[11px] font-mono-tac text-[#8C9BAE]">
+          <span class="w-1.5 h-1.5 bg-[#7EC4A7]"></span>
+          <span>DB: sqlite</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN 3-COLUMN WORKSPACE -->
+    <div class="flex-1 flex min-h-0">
+
+      <!-- LEFT SIDEBAR (252px): Unified Nerve Unit + .nerv/modules/ Tree -->
+      <aside class="w-[252px] shrink-0 bg-[#151E2C] border-r border-[#222F42] flex flex-col justify-between">
+        <div class="p-3 space-y-4 overflow-y-auto">
+          <div class="pb-2 border-b border-[#222F42] flex items-center justify-between">
+            <span class="text-[12px] font-semibold text-[#8C9BAE]">神经单元树</span>
+            <span class="font-mono-tac text-[11px] text-[#8394A9]">12 活跃</span>
+          </div>
+
+          <!-- Group: /ops/ci [内部] -->
+          <div>
+            <div class="flex items-center justify-between px-1.5 py-1 text-[11px] font-mono-tac text-[#8DB4D6] bg-[#4D7396]/10 border-l-2 border-[#4D7396]">
+              <span>/ops/ci</span>
+              <span>内部</span>
+            </div>
+            <ul class="mt-1 space-y-1 text-[12px] font-mono-tac">
+              <li>
+                <button type="button" onclick="selectHclFile('root_main')" class="w-full px-2 py-1.5 bg-[#1B2638] border border-[#8DB4D6] text-[#C2CCD9] flex items-center justify-between">
+                  <span class="truncate">▾ ▽ pr_auto_merge</span>
+                  <span class="text-[10px] text-[#8DB4D6]">×3</span>
+                </button>
+                <!-- Expanded Unit Files & .nerv/modules/ Tree inside Left Nerve Sidebar -->
+                <div id="hclFileList" class="mt-1 ml-2 pl-2 border-l border-[#2F3F57] space-y-0.5 text-[11px]">
+                  <button type="button" data-file="root_main" onclick="selectHclFile('root_main')" class="w-full px-2 py-1 text-left bg-[#4D7396]/20 text-[#8DB4D6] font-semibold flex items-center justify-between border-l-2 border-[#8DB4D6]">
+                    <span class="truncate">main.nerv.hcl</span>
+                    <span class="text-[10px] shrink-0">16 行</span>
+                  </button>
+                  <button type="button" data-file="providers" onclick="selectHclFile('providers')" class="w-full px-2 py-1 text-left text-[#8C9BAE] hover:bg-[#1B2638] hover:text-[#C2CCD9] flex items-center justify-between border-l-2 border-transparent">
+                    <span class="truncate">providers.nerv.hcl</span>
+                    <span class="text-[10px] text-[#8394A9] shrink-0">11 行</span>
+                  </button>
+
+                  <!-- .nerv/modules/ -->
+                  <div class="pt-1 text-[10px] text-[#8394A9] px-1 flex items-center justify-between">
+                    <span>▾ .nerv/modules/</span>
+                    <span class="text-[#7EC4A7]">SHA256 ✓</span>
+                  </div>
+                  <div class="ml-2 pl-2 border-l border-[#222F42] space-y-0.5">
+                    <div class="px-1 py-0.5 text-[10px] text-[#7EC4A7] flex items-center justify-between">
+                      <span class="truncate">▾ pr_guard/</span>
+                      <span class="shrink-0">v1.2.0 · ×2</span>
+                    </div>
+                    <button type="button" data-file="signals" onclick="selectHclFile('signals')" class="w-full pl-3 pr-2 py-1 text-left text-[#8C9BAE] hover:bg-[#1B2638] hover:text-[#C2CCD9] flex items-center justify-between border-l-2 border-transparent">
+                      <span class="truncate">signals.nerv.hcl</span>
+                      <span class="text-[10px] text-[#8394A9] shrink-0">18 行</span>
+                    </button>
+                    <button type="button" data-file="gate_merge" onclick="selectHclFile('gate_merge')" class="w-full pl-3 pr-2 py-1 text-left text-[#8C9BAE] hover:bg-[#1B2638] hover:text-[#C2CCD9] flex items-center justify-between border-l-2 border-transparent">
+                      <span class="truncate">gate_merge.nerv.hcl</span>
+                      <span class="text-[10px] text-[#8394A9] shrink-0">19 行</span>
+                    </button>
+
+                    <div class="pl-3 pr-1 py-0.5 text-[10px] text-[#DFB564] flex items-center justify-between">
+                      <span class="truncate">▾ notify_helper/</span>
+                      <span class="text-[#8394A9] shrink-0">LOCAL</span>
+                    </div>
+                    <button type="button" data-file="reflex_merge" onclick="selectHclFile('reflex_merge')" class="w-full pl-5 pr-2 py-1 text-left text-[#8C9BAE] hover:bg-[#1B2638] hover:text-[#C2CCD9] flex items-center justify-between border-l-2 border-transparent">
+                      <span class="truncate">reflex_merge.nerv.hcl</span>
+                      <span class="text-[10px] text-[#8394A9] shrink-0">14 行</span>
+                    </button>
+                  </div>
+                </div>
+              </li>
+              <li>
+                <button type="button" class="w-full px-2 py-1.5 bg-[#121A26] border border-[#222F42] hover:border-[#4D7396] text-[#8C9BAE] flex items-center justify-between">
+                  <span class="truncate">merge_non_critical</span>
+                  <span class="text-[10px] text-[#DFB564]">×1</span>
+                </button>
+              </li>
+              <li>
+                <button type="button" class="w-full px-2 py-1.5 bg-[#121A26] border border-[#222F42] hover:border-[#4D7396] text-[#8C9BAE] flex items-center justify-between">
+                  <span class="truncate">deploy_prod</span>
+                  <span class="text-[10px] text-[#DF7B7E]">×1</span>
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          <!-- Group: /ops/sofa [公开] -->
+          <div>
+            <div class="flex items-center justify-between px-1.5 py-1 text-[11px] font-mono-tac text-[#7EC4A7] bg-[#427562]/10 border-l-2 border-[#427562]">
+              <span>/ops/sofa</span>
+              <span>公开</span>
+            </div>
+            <ul class="mt-1 space-y-1 text-[12px] font-mono-tac">
+              <li>
+                <button type="button" class="w-full px-2 py-1.5 bg-[#121A26] border border-[#222F42] hover:border-[#427562] text-[#8C9BAE] flex items-center justify-between">
+                  <span class="truncate">sofa_run_sla</span>
+                  <span class="text-[10px] text-[#8DB4D6]">×3</span>
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          <!-- Group: /personal/trading [私有] -->
+          <div>
+            <div class="flex items-center justify-between px-1.5 py-1 text-[11px] font-mono-tac text-[#DF7B7E] bg-[#9E3E42]/10 border-l-2 border-[#DF7B7E]">
+              <span class="flex items-center gap-1">
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                  <rect x="2" y="5" width="8" height="6" stroke="#DF7B7E" stroke-width="1.2"/>
+                  <path d="M4 5V3.5C4 2.4 4.9 1.5 6 1.5C7.1 1.5 8 2.4 8 3.5V5" stroke="#DF7B7E" stroke-width="1.2"/>
+                </svg>
+                /personal/trading
+              </span>
+              <span>私有</span>
+            </div>
+            <ul class="mt-1 space-y-1 text-[12px] font-mono-tac">
+              <li>
+                <button type="button" class="w-full px-2 py-1.5 bg-[#121A26] border border-[#222F42] hover:border-[#9E3E42] text-[#8C9BAE] flex items-center justify-between">
+                  <span class="truncate">price_guard</span>
+                  <span class="text-[10px] text-[#8DB4D6]">×2</span>
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="p-3 border-t border-[#222F42] bg-[#121A26] text-[11px] font-mono-tac text-[#8394A9]">
+          坐标锁定: 0.00px 零扰动
+        </div>
+      </aside>
+
+      <!-- CENTER TOPOLOGY CANVAS AREA -->
+      <main class="flex-1 min-w-0 flex flex-col bg-[#0F1722]">
+
+        <!-- Top Canvas Control Bar -->
+        <div class="px-4 py-2 bg-[#151E2C] border-b border-[#222F42] flex items-center justify-between">
+          <div class="flex items-center gap-3">
+            <span class="font-mono-tac font-semibold text-[13px] text-[#C2CCD9]">pr_auto_merge</span>
+            <!-- Canvas View Tab Switcher: Topology | Read-only HCL -->
+            <div class="flex items-center border border-[#2F3F57] bg-[#121A26] text-[12px]" role="tablist" aria-label="画布视图切换">
+              <button id="tabTopoBtn" type="button" role="tab" aria-selected="false" onclick="switchCanvasTab('topo')" class="px-3 py-1 text-[#8C9BAE] hover:text-[#C2CCD9] border-r border-[#2F3F57]">
+                反射拓扑图
+              </button>
+              <button id="tabHclBtn" type="button" role="tab" aria-selected="true" onclick="switchCanvasTab('hcl')" class="px-3 py-1 bg-[#4D7396]/25 text-[#8DB4D6] font-semibold flex items-center gap-1.5">
+                <span>HCL 源码（只读）</span>
+                <span class="px-1 py-0.5 text-[10px] font-mono-tac bg-[#1B2638] border border-[#4D7396]/60 text-[#C2CCD9]">5 文件 · 含 2 模块</span>
+              </button>
+            </div>
+            <!-- Dual-Mode Toggle Pill -->
+            <div id="modeTogglePill" hidden class="flex items-center border border-[#2F3F57] bg-[#121A26] text-[12px]">
+              <button type="button" class="px-2.5 py-1 text-[#8C9BAE] hover:text-[#C2CCD9]">神经聚合态</button>
+              <button type="button" class="px-2.5 py-1 bg-[#4D7396]/25 border-l border-[#8DB4D6] text-[#8DB4D6] font-semibold flex items-center gap-2">
+                <span>单实例透视: repo#42</span>
+                <span class="text-[11px] font-mono-tac">✕</span>
+              </button>
+            </div>
+          </div>
+
+          <button id="legendToggleBtn" hidden type="button" onclick="document.getElementById('legendBar').toggleAttribute('hidden')" class="px-2.5 py-1 bg-[#1B2638] border border-[#2F3F57] text-[11px] text-[#8C9BAE] hover:text-[#C2CCD9]">
+            ▾ 图元与颜色说明条 (4+3 原语)
+          </button>
+        </div>
+
+        <!-- Collapsible 4+3 Primitive & Color Legend Bar -->
+        <div id="legendBar" hidden class="px-3 py-2 bg-[#121A26] border-b border-[#2F3F57] flex items-center justify-between text-[11px] whitespace-nowrap">
+          <div class="flex items-center gap-2.5">
+            <!-- 1. signal (Hard-edge Radar Dish Antenna) -->
+            <div class="flex items-center gap-1.5">
+              <svg width="16" height="14" viewBox="0 0 18 16" fill="none">
+                <polygon points="1,2 4,2 8,5 9,8 8,11 4,14 1,14 4,10 5,8 4,6" fill="rgba(66,117,98,0.22)" stroke="#7EC4A7" stroke-width="1.3"/>
+                <line x1="5" y1="8" x2="11" y2="8" stroke="#7EC4A7" stroke-width="1.4"/>
+                <path d="M 12 5 L 14 6.5 L 14 9.5 L 12 11" stroke="#7EC4A7" stroke-width="1.2"/>
+                <path d="M 15 3 L 17 5.5 L 17 10.5 L 15 13" stroke="#7EC4A7" stroke-width="1.1" stroke-opacity="0.75"/>
+              </svg>
+              <span class="font-mono-tac text-[#C2CCD9]">signal</span>
+            </div>
+            <!-- 2. gate -->
+            <div class="flex items-center gap-1.5">
+              <svg width="16" height="14" viewBox="0 0 18 14" fill="none">
+                <polygon points="1,1 12,1 17,7 12,13 1,13" stroke="#8DB4D6" stroke-width="1.3" fill="rgba(77,115,150,0.18)"/>
+              </svg>
+              <span class="font-mono-tac text-[#C2CCD9]">gate (5边)</span>
+            </div>
+            <!-- 3. timeout -->
+            <div class="flex items-center gap-1.5">
+              <svg width="12" height="14" viewBox="0 0 14 14" fill="none">
+                <polygon points="2,1 12,1 7,7 12,13 2,13 7,7" stroke="#8DB4D6" stroke-width="1.3"/>
+              </svg>
+              <span class="font-mono-tac text-[#C2CCD9]">timeout</span>
+            </div>
+            <!-- 4. neuron -->
+            <div class="flex items-center gap-1.5">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path d="M8 1V5M6 3L8 5L10 3M8 15V11M6 13L8 11L10 13M1 8H5M3 6L5 8L3 10M15 8H11M13 6L11 8L13 10" stroke="#8C9BAE" stroke-width="1.2"/>
+              </svg>
+              <span class="font-mono-tac text-[#8C9BAE]">neuron</span>
+            </div>
+            <!-- 5. judge -->
+            <div class="flex items-center gap-1.5">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <polygon points="8,1 15,8 8,15 1,8" stroke="#DFB564" stroke-width="1.3"/>
+              </svg>
+              <span class="font-mono-tac text-[#8C9BAE]">judge</span>
+            </div>
+            <!-- 6. task -->
+            <div class="flex items-center gap-1.5">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <circle cx="8" cy="8" r="5.5" stroke="#5C697A" stroke-width="1.2" stroke-dasharray="2 2"/>
+                <line x1="8" y1="1" x2="8" y2="15" stroke="#5C697A" stroke-width="1.1"/>
+                <line x1="1" y1="8" x2="15" y2="8" stroke="#5C697A" stroke-width="1.1"/>
+              </svg>
+              <span class="font-mono-tac text-[#8394A9]">task [⊘ 需 nib]</span>
+            </div>
+            <!-- 7. reflex -->
+            <div class="flex items-center gap-1.5">
+              <svg width="16" height="14" viewBox="0 0 18 14" fill="none">
+                <rect x="1" y="1" width="11" height="12" stroke="#8DB4D6" stroke-width="1.3"/>
+                <line x1="14" y1="1" x2="14" y2="13" stroke="#8DB4D6" stroke-width="1.3"/>
+                <polygon points="15.5,4 18,7 15.5,10" fill="#8DB4D6"/>
+              </svg>
+              <span class="font-mono-tac text-[#C2CCD9]">reflex</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 font-mono-tac text-[10px]">
+            <span class="text-[#7EC4A7]">■ 就绪/健康</span>
+            <span class="text-[#8DB4D6]">■ 运行中</span>
+            <span class="text-[#DFB564]">■ 待定/对账</span>
+            <span class="text-[#DF7B7E]">■ 高危/阻断</span>
+          </div>
+        </div>
+
+        <!-- MAIN SVG TOPOLOGY CANVAS (Zero-Stacking / Zero-Piercing / Zero-Crossing) -->
+        <div id="topoCanvasView" hidden class="flex-1 topo-grid relative overflow-hidden flex items-center justify-center p-4">
+          <svg viewBox="0 0 840 520" class="w-full h-full max-h-[680px]" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow-ice" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <polygon points="0,0.5 7,3.5 0,6.5" fill="#8DB4D6"/>
+              </marker>
+              <marker id="arrow-sage" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <polygon points="0,0.5 7,3.5 0,6.5" fill="#7EC4A7"/>
+              </marker>
+              <marker id="arrow-amber" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <polygon points="0,0.5 7,3.5 0,6.5" fill="#DFB564"/>
+              </marker>
+              <marker id="arrow-slate" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+                <polygon points="0,0.5 7,3.5 0,6.5" fill="#64748B"/>
+              </marker>
+              <marker id="circle-ice" markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto">
+                <circle cx="4" cy="4" r="3" fill="#0F1722" stroke="#8DB4D6" stroke-width="1.5"/>
+              </marker>
+            </defs>
+
+            <!-- COLUMN GUIDES (Subtle Reference Lines) -->
+            <text x="68" y="24" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">COL 0 · SIGNAL</text>
+            <text x="275" y="24" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">COL 1 · GATE</text>
+            <text x="470" y="24" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">COL 2 · TIMEOUT</text>
+            <text x="640" y="24" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">COL 3 · REFLEX</text>
+            <text x="775" y="24" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">COL 4 · RETIRE</text>
+
+            <!-- ==================== EDGES (ZERO PIERCING / ZERO CROSSING) ==================== -->
+
+            <!-- Signal 1 (pr_state) -> Gate Port 1 (y=170) -->
+            <path d="M 96 105 L 146 105 L 154 113 L 154 162 L 162 170 L 200 170" stroke="#7EC4A7" stroke-width="2" marker-end="url(#arrow-sage)"/>
+            <text x="122" y="98" fill="#7EC4A7" font-family="JetBrains Mono" font-size="10">⎾ open</text>
+
+            <!-- Signal 2 (checks_rollup) -> Gate Port 2 (y=195) -->
+            <path d="M 96 195 L 200 195" stroke="#7EC4A7" stroke-width="2" marker-end="url(#arrow-sage)"/>
+            <text x="148" y="188" fill="#7EC4A7" font-family="JetBrains Mono" font-size="10" text-anchor="middle">⎾ 14/14</text>
+
+            <!-- Signal 3 (labels) -> Gate Port 3 (y=220) -->
+            <path d="M 96 285 L 146 285 L 154 277 L 154 228 L 162 220 L 200 220" stroke="#7EC4A7" stroke-width="2" marker-end="url(#arrow-sage)"/>
+            <text x="122" y="300" fill="#7EC4A7" font-family="JetBrains Mono" font-size="10">⎾ label</text>
+
+            <!-- Gate -> Timeout (State<T> ice-blue line + hollow circle end) -->
+            <path d="M 355 195 L 432 195" stroke="#8DB4D6" stroke-width="1.6" marker-end="url(#circle-ice)"/>
+            <text x="392" y="186" fill="#8DB4D6" font-family="JetBrains Mono" font-size="10" text-anchor="middle">State&lt;T&gt;</text>
+
+            <!-- Gate -> Reflex via TOP SAFE CORRIDOR (y=58, bypassing Col 2 Timeout cleanly!) -->
+            <path d="M 340 165 L 368 165 L 376 157 L 376 66 L 384 58 L 570 58 L 578 66 L 578 158 L 586 166 L 594 166" stroke="#8DB4D6" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-ice)"/>
+            <rect x="424" y="47" width="96" height="18" fill="#0F1722" stroke="#222F42" stroke-width="1"/>
+            <text x="472" y="59" fill="#8DB4D6" font-family="JetBrains Mono" font-size="10" text-anchor="middle">⎾ ready (待定)</text>
+
+            <!-- Timeout -> Reflex (guard) -->
+            <path d="M 505 195 L 594 195" stroke="#8DB4D6" stroke-width="1.8" marker-end="url(#arrow-ice)"/>
+            <text x="550" y="187" fill="#8DB4D6" font-family="JetBrains Mono" font-size="10" text-anchor="middle">guard</text>
+
+            <!-- Reflex -> Retire -->
+            <path d="M 698 195 L 745 195" stroke="#64748B" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+
+            <!-- ==================== DEDICATED BOTTOM FEEDBACK BUS ==================== -->
+            <rect x="40" y="378" width="760" height="86" fill="#121A26" fill-opacity="0.7" stroke="#222F42" stroke-width="1"/>
+            <text x="52" y="394" fill="#8394A9" font-family="JetBrains Mono" font-size="10">BOTTOM FEEDBACK BUS // 异步回执与自毁专用泳道 (零穿刺主区)</text>
+
+            <!-- Bus Lane 1 (y=414): reflex.succeeded -> gate -->
+            <path d="M 640 236 L 640 406 L 632 414 L 283 414 L 275 406 L 275 248" stroke="#DFB564" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+            <rect x="405" y="405" width="136" height="17" fill="#121A26" stroke="#9A7838" stroke-width="1"/>
+            <text x="473" y="417" fill="#DFB564" font-family="JetBrains Mono" font-size="10" text-anchor="middle">reflex.succeeded → gate</text>
+
+            <!-- Bus Lane 2 (y=444): retire self-destruct bus -->
+            <path d="M 775 224 L 775 436 L 767 444 L 315 444 L 307 436 L 307 248" stroke="#5C697A" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#arrow-slate)"/>
+            <rect x="490" y="435" width="84" height="17" fill="#121A26" stroke="#2F3F57" stroke-width="1"/>
+            <text x="532" y="447" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">⊘ retire 归档</text>
+
+            <!-- ==================== NODES ==================== -->
+
+            <!-- COL 0: 3 SIGNALS (Hard-edge Radar Dish Antenna) -->
+            <!-- Signal 1: pr_state -->
+            <g transform="translate(68, 105)">
+              <polygon points="-18,-18 -13,-18 -3,-10 0,0 -3,10 -13,18 -18,18 -10,9 -8,0 -10,-9" fill="rgba(66,117,98,0.22)" stroke="#7EC4A7" stroke-width="1.6"/>
+              <line x1="-8" y1="0" x2="10" y2="0" stroke="#7EC4A7" stroke-width="1.8"/>
+              <rect x="8" y="-2.5" width="4" height="5" fill="#7EC4A7"/>
+              <path d="M 15 -7 L 19 -4 L 19 4 L 15 7" stroke="#7EC4A7" stroke-width="1.6" fill="none"/>
+              <path d="M 21 -12 L 26 -7 L 26 7 L 21 12" stroke="#7EC4A7" stroke-width="1.4" stroke-opacity="0.75" fill="none"/>
+              <rect x="26" y="-2.5" width="4" height="5" fill="#7EC4A7"/>
+              <rect x="14" y="-32" width="24" height="15" fill="#1B2638" stroke="#427562" stroke-width="1"/>
+              <text x="26" y="-21" fill="#7EC4A7" font-family="JetBrains Mono" font-size="10" text-anchor="middle">×3</text>
+              <text x="0" y="34" fill="#C2CCD9" font-family="JetBrains Mono" font-size="11" text-anchor="middle">pr_state</text>
+            </g>
+
+            <!-- Signal 2: checks_rollup -->
+            <g transform="translate(68, 195)">
+              <polygon points="-18,-18 -13,-18 -3,-10 0,0 -3,10 -13,18 -18,18 -10,9 -8,0 -10,-9" fill="rgba(66,117,98,0.22)" stroke="#7EC4A7" stroke-width="1.6"/>
+              <line x1="-8" y1="0" x2="10" y2="0" stroke="#7EC4A7" stroke-width="1.8"/>
+              <rect x="8" y="-2.5" width="4" height="5" fill="#7EC4A7"/>
+              <path d="M 15 -7 L 19 -4 L 19 4 L 15 7" stroke="#7EC4A7" stroke-width="1.6" fill="none"/>
+              <path d="M 21 -12 L 26 -7 L 26 7 L 21 12" stroke="#7EC4A7" stroke-width="1.4" stroke-opacity="0.75" fill="none"/>
+              <rect x="26" y="-2.5" width="4" height="5" fill="#7EC4A7"/>
+              <rect x="14" y="-32" width="24" height="15" fill="#1B2638" stroke="#427562" stroke-width="1"/>
+              <text x="26" y="-21" fill="#7EC4A7" font-family="JetBrains Mono" font-size="10" text-anchor="middle">×3</text>
+              <text x="0" y="34" fill="#C2CCD9" font-family="JetBrains Mono" font-size="11" text-anchor="middle">checks_rollup</text>
+            </g>
+
+            <!-- Signal 3: labels -->
+            <g transform="translate(68, 285)">
+              <polygon points="-18,-18 -13,-18 -3,-10 0,0 -3,10 -13,18 -18,18 -10,9 -8,0 -10,-9" fill="rgba(66,117,98,0.22)" stroke="#7EC4A7" stroke-width="1.6"/>
+              <line x1="-8" y1="0" x2="10" y2="0" stroke="#7EC4A7" stroke-width="1.8"/>
+              <rect x="8" y="-2.5" width="4" height="5" fill="#7EC4A7"/>
+              <path d="M 15 -7 L 19 -4 L 19 4 L 15 7" stroke="#7EC4A7" stroke-width="1.6" fill="none"/>
+              <path d="M 21 -12 L 26 -7 L 26 7 L 21 12" stroke="#7EC4A7" stroke-width="1.4" stroke-opacity="0.75" fill="none"/>
+              <rect x="26" y="-2.5" width="4" height="5" fill="#7EC4A7"/>
+              <rect x="14" y="-32" width="24" height="15" fill="#1B2638" stroke="#427562" stroke-width="1"/>
+              <text x="26" y="-21" fill="#7EC4A7" font-family="JetBrains Mono" font-size="10" text-anchor="middle">×3</text>
+              <text x="0" y="34" fill="#C2CCD9" font-family="JetBrains Mono" font-size="11" text-anchor="middle">labels</text>
+            </g>
+
+            <!-- COL 1: GATE (5-sided flat-left Tactical AND-Gate, SELECTED) -->
+            <g transform="translate(200, 145)">
+              <!-- Reticle corners around selected node -->
+              <path d="M -8 4 L -8 -8 L 4 -8 M 148 -8 L 160 -8 L 160 4 M -8 96 L -8 108 L 4 108 M 148 108 L 160 108 L 160 96" stroke="#8DB4D6" stroke-width="1.5"/>
+              <!-- 5-sided AND-Gate Polygon -->
+              <polygon points="0,0 112,0 155,50 112,100 0,100" fill="#1B2638" stroke="#8DB4D6" stroke-width="2"/>
+              <!-- Ordered Left Input Ports -->
+              <rect x="-4" y="22" width="6" height="6" fill="#7EC4A7"/>
+              <rect x="-4" y="47" width="6" height="6" fill="#7EC4A7"/>
+              <rect x="-4" y="72" width="6" height="6" fill="#7EC4A7"/>
+              <!-- Title & Semilattice Slots -->
+              <text x="14" y="24" fill="#C2CCD9" font-family="JetBrains Mono" font-weight="600" font-size="12">merge_ready</text>
+              <text x="14" y="42" fill="#8DB4D6" font-family="JetBrains Mono" font-size="11">槽位 3/4 · 缺审查</text>
+              <!-- 4 Slot Boxes -->
+              <rect x="14" y="54" width="16" height="12" fill="#7EC4A7"/>
+              <rect x="34" y="54" width="16" height="12" fill="#7EC4A7"/>
+              <rect x="54" y="54" width="16" height="12" fill="#7EC4A7"/>
+              <rect x="74" y="54" width="16" height="12" fill="#121A26" stroke="#8DB4D6" stroke-width="1.5"/>
+              <!-- Kleene Pin Light on Right Tip -->
+              <rect x="122" y="44" width="10" height="12" fill="#DFB564"/>
+              <!-- Top-Right Count Badge -->
+              <rect x="122" y="-16" width="28" height="15" fill="#1B2638" stroke="#8DB4D6" stroke-width="1"/>
+              <text x="136" y="-5" fill="#8DB4D6" font-family="JetBrains Mono" font-size="10" text-anchor="middle">×3</text>
+            </g>
+
+            <!-- COL 2: TIMEOUT (Hard-edge Hourglass ⧖) -->
+            <g transform="translate(470, 195)">
+              <polygon points="-34,-42 34,-42 0,0 34,42 -34,42 0,0" fill="#151E2C" stroke="#8DB4D6" stroke-width="1.8"/>
+              <line x1="-22" y1="34" x2="22" y2="34" stroke="#8DB4D6" stroke-width="2"/>
+              <rect x="20" y="-56" width="26" height="15" fill="#1B2638" stroke="#4D7396" stroke-width="1"/>
+              <text x="33" y="-45" fill="#8DB4D6" font-family="JetBrains Mono" font-size="10" text-anchor="middle">×1</text>
+              <text x="0" y="60" fill="#C2CCD9" font-family="JetBrains Mono" font-size="11" text-anchor="middle">wait_review_30m</text>
+              <text x="0" y="75" fill="#8DB4D6" font-family="JetBrains Mono" font-size="10" text-anchor="middle">ARMED · 25m 42s</text>
+            </g>
+
+            <!-- COL 3: REFLEX (Double-walled Right Trigger Block ▣▸ + Cooldown Dashed Frame) -->
+            <g transform="translate(595, 155)">
+              <rect x="-5" y="-5" width="92" height="90" fill="none" stroke="#DFB564" stroke-width="1.2" stroke-dasharray="4 3"/>
+              <rect x="0" y="0" width="82" height="80" fill="#151E2C" stroke="#64748B" stroke-width="1.6"/>
+              <!-- Left 3px status bar -->
+              <rect x="0" y="0" width="4" height="80" fill="#DFB564"/>
+              <!-- Double-walled right trigger edge -->
+              <line x1="90" y1="0" x2="90" y2="80" stroke="#64748B" stroke-width="1.6"/>
+              <polygon points="94,30 103,40 94,50" fill="#64748B"/>
+              <text x="12" y="24" fill="#C2CCD9" font-family="JetBrains Mono" font-size="11" font-weight="600">github_</text>
+              <text x="12" y="39" fill="#C2CCD9" font-family="JetBrains Mono" font-size="11" font-weight="600">merge_pr</text>
+              <text x="12" y="64" fill="#8C9BAE" font-family="JetBrains Mono" font-size="10">⇄ 可对账</text>
+              <rect x="58" y="-16" width="24" height="15" fill="#1B2638" stroke="#64748B" stroke-width="1"/>
+              <text x="70" y="-5" fill="#8C9BAE" font-family="JetBrains Mono" font-size="10" text-anchor="middle">×0</text>
+              <!-- Amber dashed COOLDOWN badge -->
+              <rect x="-2" y="92" width="86" height="18" fill="#121A26" stroke="#DFB564" stroke-width="1" stroke-dasharray="3 2"/>
+              <text x="41" y="104" fill="#DFB564" font-family="JetBrains Mono" font-size="10" text-anchor="middle">CD 04m 12s</text>
+            </g>
+
+            <!-- COL 4: RETIRE TERMINAL -->
+            <g transform="translate(746, 168)">
+              <rect x="0" y="0" width="58" height="54" fill="#121A26" stroke="#5C697A" stroke-width="1.5" stroke-dasharray="4 2"/>
+              <text x="29" y="24" fill="#8394A9" font-family="JetBrains Mono" font-size="12" text-anchor="middle">⊘</text>
+              <text x="29" y="40" fill="#8394A9" font-family="JetBrains Mono" font-size="10" text-anchor="middle">retire</text>
+            </g>
+
+          </svg>
+        </div>
+
+        <!-- READ-ONLY HCL SOURCE VIEW (Full-Width Center Pane; Files & .nerv/modules/ live in Left Nerve Tree) -->
+        <div id="hclSourceView" class="flex-1 bg-[#0F1722] p-4 overflow-hidden flex flex-col min-h-0">
+          <!-- Full-Width Read-Only Syntax-Highlighted Code Pane -->
+          <div class="flex-1 min-w-0 bg-[#151E2C] border border-[#2F3F57] flex flex-col min-h-0">
+            <div class="px-4 py-2.5 bg-[#121A26] border-b border-[#222F42] flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 font-mono-tac text-[12px] min-w-0">
+                <span id="hclScopeBadge" class="px-1.5 py-0.5 text-[10px] shrink-0 bg-[#1B2638] text-[#8DB4D6] border border-[#2F3F57]">ROOT</span>
+                <span id="hclActivePath" class="text-[#C2CCD9] font-semibold truncate">rules/ops/ci/pr_auto_merge/main.nerv.hcl</span>
+                <span class="px-1.5 py-0.5 text-[10px] shrink-0 bg-[#4D7396]/15 text-[#8DB4D6] border border-[#4D7396]/40">只读 · READ-ONLY</span>
+                <span class="text-[#8394A9] shrink-0">PlanRev: 8a4f2c1</span>
+              </div>
+              <button id="copyHclBtn" type="button" onclick="copyHclSource()" class="px-3 py-1 shrink-0 bg-[#1B2638] hover:bg-[#4D7396]/25 border border-[#4D7396] text-[#8DB4D6] text-[11px] font-mono-tac">
+                复制当前文件
+              </button>
+            </div>
+            <div class="flex-1 overflow-auto bg-[#121A26] p-4 font-mono-tac text-[12px] leading-[1.65] select-text">
+              <div id="hclCodeGrid" class="grid grid-cols-[36px_1fr] gap-x-4 whitespace-pre">
+                <span class="text-[#8394A9] text-right select-none">01</span><span><span class="text-[#8394A9]"># 根模块：通过 module 块复用远程 Git 模块（for_each 实例化 2 份）</span></span>
+                <span class="text-[#8394A9] text-right select-none">02</span><span><span class="text-[#8DB4D6]">module</span> <span class="text-[#7EC4A7]">"pr_guard"</span> <span class="text-[#C2CCD9]">{</span>  <button type="button" onclick="selectHclFile('gate_merge')" class="ml-2 px-1.5 py-0 text-[10px] bg-[#427562]/20 border border-[#427562]/60 text-[#7EC4A7] hover:bg-[#427562]/40">→ 跳转查看模块源码</button></span>
+                <span class="text-[#8394A9] text-right select-none">03</span><span>  <span class="text-[#DFB564]">source</span>   <span class="text-[#C2CCD9]">=</span> <span class="text-[#7EC4A7]">"git::https://github.com/lonegunmanb/nerv-modules.git//pr-guard?ref=v1.2.0"</span></span>
+                <span class="text-[#8394A9] text-right select-none">04</span><span>  <span class="text-[#DFB564]">for_each</span> <span class="text-[#C2CCD9]">= toset([</span><span class="text-[#7EC4A7]">"repo-a"</span><span class="text-[#C2CCD9]">, </span><span class="text-[#7EC4A7]">"repo-b"</span><span class="text-[#C2CCD9]">])</span></span>
+                <span class="text-[#8394A9] text-right select-none">05</span><span>  <span class="text-[#DFB564]">repo</span>     <span class="text-[#C2CCD9]">= each.value</span></span>
+                <span class="text-[#8394A9] text-right select-none">06</span><span></span>
+                <span class="text-[#8394A9] text-right select-none">07</span><span>  <span class="text-[#DFB564]">providers</span> <span class="text-[#C2CCD9]">= {</span></span>
+                <span class="text-[#8394A9] text-right select-none">08</span><span>    <span class="text-[#C2CCD9]">github = provider.github.main</span></span>
+                <span class="text-[#8394A9] text-right select-none">09</span><span>  <span class="text-[#C2CCD9]">}</span></span>
+                <span class="text-[#8394A9] text-right select-none">10</span><span><span class="text-[#C2CCD9]">}</span></span>
+                <span class="text-[#8394A9] text-right select-none">11</span><span></span>
+                <span class="text-[#8394A9] text-right select-none">12</span><span><span class="text-[#8DB4D6]">reflex</span> <span class="text-[#7EC4A7]">"github_merge_pr"</span> <span class="text-[#7EC4A7]">"merge_a"</span> <span class="text-[#C2CCD9]">{</span></span>
+                <span class="text-[#8394A9] text-right select-none">13</span><span>  <span class="text-[#DFB564]">on</span>          <span class="text-[#C2CCD9]">= rising(module.pr_guard[</span><span class="text-[#7EC4A7]">"repo-a"</span><span class="text-[#C2CCD9]">].merge_ready)</span></span>
+                <span class="text-[#8394A9] text-right select-none">14</span><span>  <span class="text-[#DFB564]">idempotency</span> <span class="text-[#C2CCD9]">=</span> <span class="text-[#7EC4A7]">"reconcilable"</span></span>
+                <span class="text-[#8394A9] text-right select-none">15</span><span>  <span class="text-[#DFB564]">cooldown</span>    <span class="text-[#C2CCD9]">=</span> <span class="text-[#7EC4A7]">"5m"</span> <span class="text-[#8394A9]"># 绝对不应期</span></span>
+                <span class="text-[#8394A9] text-right select-none">16</span><span><span class="text-[#C2CCD9]">}</span></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- RIGHT FIXED INSPECTOR (360px) -->
+      <aside class="w-[360px] shrink-0 bg-[#151E2C] border-l border-[#2F3F57] flex flex-col justify-between">
+        <div class="p-4 space-y-4 overflow-y-auto">
+          <div class="pb-3 border-b border-[#222F42]">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-mono-tac text-[#8DB4D6]">透视节点 · GATE (5-SIDED)</span>
+              <span class="px-1.5 py-0.5 text-[10px] font-mono-tac bg-[#9A7838]/15 text-[#DFB564] border border-[#9A7838]/50">UNKNOWN</span>
+            </div>
+            <h2 class="mt-1 font-mono-tac font-semibold text-[16px] text-[#C2CCD9]">merge_ready_gate</h2>
+            <div class="mt-1 text-[12px] text-[#8C9BAE] font-mono-tac">实例: repo#42 · 到达 3/4 槽位</div>
+          </div>
+
+          <!-- Live Slot Breakdown -->
+          <div>
+            <div class="text-[12px] font-semibold text-[#C2CCD9] mb-2">repo#42 槽位实时快照</div>
+            <div class="space-y-1.5 font-mono-tac text-[12px]">
+              <div class="px-2.5 py-2 bg-[#121A26] border border-[#427562]/50 flex items-center justify-between">
+                <span class="text-[#C2CCD9]">1. pr_state</span>
+                <span class="text-[#7EC4A7]">open ✓</span>
+              </div>
+              <div class="px-2.5 py-2 bg-[#121A26] border border-[#427562]/50 flex items-center justify-between">
+                <span class="text-[#C2CCD9]">2. checks_rollup</span>
+                <span class="text-[#7EC4A7]">14/14 ✓</span>
+              </div>
+              <div class="px-2.5 py-2 bg-[#121A26] border border-[#427562]/50 flex items-center justify-between">
+                <span class="text-[#C2CCD9]">3. labels</span>
+                <span class="text-[#7EC4A7]">auto-merge ✓</span>
+              </div>
+              <div class="px-2.5 py-2 bg-[#1B2638] border border-[#8DB4D6] flex items-center justify-between">
+                <span class="text-[#8DB4D6]">4. pr_review</span>
+                <span class="text-[#DFB564]">⬚ 等待独立审查</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Recent Transition Trace -->
+          <div>
+            <div class="text-[12px] font-semibold text-[#C2CCD9] mb-2">最近状态跃迁轨迹</div>
+            <div class="bg-[#121A26] border border-[#222F42] p-2.5 font-mono-tac text-[11px] space-y-2">
+              <div class="flex items-start gap-2">
+                <span class="text-[#7EC4A7]">●</span>
+                <div>
+                  <div class="text-[#C2CCD9]">checks_rollup → TriTrue</div>
+                  <div class="text-[#8394A9]">13:14:46 · SnapshotRev #9921</div>
+                </div>
+              </div>
+              <div class="flex items-start gap-2">
+                <span class="text-[#8DB4D6]">●</span>
+                <div>
+                  <div class="text-[#C2CCD9]">timeout wait_review_30m ARMED</div>
+                  <div class="text-[#8394A9]">13:10:28 · 倒计时 30m 00s</div>
+                </div>
+              </div>
+              <div class="flex items-start gap-2">
+                <span class="text-[#7EC4A7]">●</span>
+                <div>
+                  <div class="text-[#C2CCD9]">pr_state + labels → 写入半格</div>
+                  <div class="text-[#8394A9]">13:10:28 · EventID ev_4409b</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="p-4 border-t border-[#222F42] bg-[#121A26] flex items-center justify-between text-[11px] font-mono-tac text-[#8C9BAE]">
+          <span>PlanRev: 8a4f2c1</span>
+          <a href="nerv-01-overview.html" class="text-[#8DB4D6] hover:underline">← 返回总览雷达</a>
+        </div>
+      </aside>
+    </div>
+
+    <!-- BOTTOM COLLAPSED TELEMETRY BAR (34px) -->
+    <footer class="h-[34px] shrink-0 bg-[#121A26] border-t border-[#2F3F57] px-4 flex items-center justify-between text-[12px] font-mono-tac">
+      <div class="flex items-center gap-3">
+        <span class="w-2 h-2 bg-[#7EC4A7]"></span>
+        <span class="text-[#C2CCD9]">/api/v1/ws</span>
+        <span class="text-[#8394A9]">13:14:46.812 · GATE.SLOT /ops/ci/pr_auto_merge repo#42 checks_rollup → passed (3/4)</span>
+      </div>
+      <span class="text-[#8DB4D6] text-[11px]">▴ 展开脉冲流</span>
+    </footer>
+
+  </div>
+  <script>
+    function setViewpoint(label) {
+      document.getElementById('viewpointLabel').textContent = label;
+      document.getElementById('viewpointMenu').setAttribute('hidden', '');
+    }
+
+    function switchCanvasTab(tab) {
+      const isHcl = tab === 'hcl';
+      document.getElementById('topoCanvasView').toggleAttribute('hidden', isHcl);
+      document.getElementById('hclSourceView').toggleAttribute('hidden', !isHcl);
+      document.getElementById('legendBar').toggleAttribute('hidden', isHcl);
+      document.getElementById('legendToggleBtn').toggleAttribute('hidden', isHcl);
+      document.getElementById('modeTogglePill').toggleAttribute('hidden', isHcl);
+
+      const topoBtn = document.getElementById('tabTopoBtn');
+      const hclBtn = document.getElementById('tabHclBtn');
+      topoBtn.setAttribute('aria-selected', String(!isHcl));
+      hclBtn.setAttribute('aria-selected', String(isHcl));
+      topoBtn.className = isHcl
+        ? 'px-3 py-1 text-[#8C9BAE] hover:text-[#C2CCD9] border-r border-[#2F3F57]'
+        : 'px-3 py-1 bg-[#4D7396]/25 text-[#8DB4D6] font-semibold border-r border-[#2F3F57]';
+      hclBtn.className = isHcl
+        ? 'px-3 py-1 bg-[#4D7396]/25 text-[#8DB4D6] font-semibold'
+        : 'px-3 py-1 text-[#8C9BAE] hover:text-[#C2CCD9]';
+    }
+
+    const HCL_FILES = {
+      root_main: {
+        scope: 'ROOT',
+        path: 'rules/ops/ci/pr_auto_merge/main.nerv.hcl',
+        lines: [
+          '# 根模块：通过 module 块复用远程 Git 模块（for_each 实例化 2 份）',
+          'module "pr_guard" {',
+          '  source   = "git::https://github.com/lonegunmanb/nerv-modules.git//pr-guard?ref=v1.2.0"',
+          '  for_each = toset(["repo-a", "repo-b"])',
+          '  repo     = each.value',
+          '',
+          '  providers = {',
+          '    github = provider.github.main',
+          '  }',
+          '}',
+          '',
+          'reflex "github_merge_pr" "merge_a" {',
+          '  on          = rising(module.pr_guard["repo-a"].merge_ready)',
+          '  idempotency = "reconcilable"',
+          '  cooldown    = "5m" # 绝对不应期',
+          '}'
+        ]
+      },
+      providers: {
+        scope: 'ROOT',
+        path: 'rules/ops/ci/pr_auto_merge/providers.nerv.hcl',
+        lines: [
+          '# Provider 连接配置（仅根模块允许声明）',
+          'provider "github" "main" {',
+          '  repo      = "lonegunmanb/nerv"',
+          '  token_ref = secret("GITHUB_BOT_TOKEN")',
+          '  origin_id = "nerv-ci"',
+          '}'
+        ]
+      },
+      signals: {
+        scope: '.nerv/modules/pr_guard',
+        path: '.nerv/modules/pr_guard/signals.nerv.hcl',
+        lines: [
+          '# 子模块 .nerv/modules/pr_guard · 感官输入采集',
+          'variable "repo" { type = string }',
+          'signal "github_pr_state" "pr_state" {',
+          '  provider = provider.github',
+          '  repo     = var.repo',
+          '  interval = "15s"',
+          '}'
+        ]
+      },
+      gate_merge: {
+        scope: '.nerv/modules/pr_guard',
+        path: '.nerv/modules/pr_guard/gate_merge.nerv.hcl',
+        lines: [
+          '# 子模块 .nerv/modules/pr_guard · 门控、超时与 output 暴露',
+          'gate "merge_ready_gate" {',
+          '  require = [signal.github_pr_state.pr_state.open]',
+          '}',
+          'output "merge_ready" {',
+          '  value = gate.merge_ready_gate.ready',
+          '}'
+        ]
+      },
+      reflex_merge: {
+        scope: '.nerv/modules/pr_guard/notify_helper',
+        path: '.nerv/modules/pr_guard/notify_helper/reflex_merge.nerv.hcl',
+        lines: [
+          '# 嵌套子模块 .nerv/modules/pr_guard/notify_helper（深度 2）',
+          'reflex "github_comment_issue" "notify_stale" {',
+          '  provider    = provider.github',
+          '  idempotency = "idempotent"',
+          '  cooldown    = "5m"',
+          '}'
+        ]
+      }
+    };
+    let activeHclKey = 'root_main';
+
+    function selectHclFile(key) {
+      const f = HCL_FILES[key];
+      if (!f) return;
+      activeHclKey = key;
+      document.getElementById('hclScopeBadge').textContent = f.scope;
+      document.getElementById('hclActivePath').textContent = f.path;
+      document.querySelectorAll('#hclFileList button').forEach(btn => {
+        const isActive = btn.dataset.file === key;
+        const pad = btn.className.includes('pl-5') ? 'pl-5 pr-2 py-1' : (btn.className.includes('pl-3') ? 'pl-3 pr-2 py-1' : 'px-2 py-1');
+        btn.className = isActive
+          ? `w-full ${pad} text-left bg-[#4D7396]/20 text-[#8DB4D6] font-semibold flex items-center justify-between border-l-2 border-[#8DB4D6]`
+          : `w-full ${pad} text-left text-[#8C9BAE] hover:bg-[#1B2638] hover:text-[#C2CCD9] flex items-center justify-between border-l-2 border-transparent`;
+      });
+      const grid = document.getElementById('hclCodeGrid');
+      grid.innerHTML = f.lines.map((line, i) => {
+        const num = String(i + 1).padStart(2, '0');
+        const safe = line.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        const colored = safe.trim().startsWith('#')
+          ? `<span class="text-[#8394A9]">${safe}</span>`
+          : safe
+              .replace(/^(\s*)(module|output|variable|provider|signal|gate|timeout|reflex|require)\b/, '$1<span class="text-[#8DB4D6]">$2</span>')
+              .replace(/"([^"]*)"/g, '<span class="text-[#7EC4A7]">"$1"</span>')
+              .replace(/(#.*)$/, '<span class="text-[#8394A9]">$1</span>');
+        return `<span class="text-[#8394A9] text-right select-none">${num}</span><span class="text-[#C2CCD9]">${colored}</span>`;
+      }).join('');
+    }
+
+    function copyHclSource() {
+      const f = HCL_FILES[activeHclKey];
+      if (f && navigator.clipboard) {
+        navigator.clipboard.writeText(f.lines.join('\n'));
+      }
+      const btn = document.getElementById('copyHclBtn');
+      btn.textContent = '已复制 ✓';
+      setTimeout(() => { btn.textContent = '复制当前文件'; }, 1800);
+    }
+  </script>
+</body>
+</html>

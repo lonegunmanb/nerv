@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>nerv-03 动作与裁决 · Actions</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=IBM+Plex+Sans:wght@500;600;700&family=JetBrains+Mono:wght@500;600&family=Noto+Sans+SC:wght@500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --nerv-bg-void: #0F1722;
+      --nerv-bg-surface: #151E2C;
+      --nerv-bg-elevated: #1B2638;
+      --nerv-bg-inset: #121A26;
+      --nerv-border-subtle: #222F42;
+      --nerv-border-strong: #2F3F57;
+      --nerv-reticle-corner: #5A6F8C;
+      --nerv-text-primary: #C2CCD9;
+      --nerv-text-secondary: #8C9BAE;
+      --nerv-text-muted: #8394A9;
+      --nerv-sig-ice: #8DB4D6;
+      --nerv-sig-ice-dim: #4D7396;
+      --nerv-sig-sage: #7EC4A7;
+      --nerv-sig-sage-dim: #427562;
+      --nerv-sig-amber: #DFB564;
+      --nerv-sig-amber-dim: #9A7838;
+      --nerv-sig-crimson: #DF7B7E;
+      --nerv-sig-crimson-dim: #9E3E42;
+      --nerv-sig-slate: #64748B;
+      --nerv-sig-ash: #5C697A;
+    }
+    * { border-radius: 0 !important; box-sizing: border-box; }
+    body {
+      margin: 0;
+      background-color: var(--nerv-bg-void);
+      color: var(--nerv-text-primary);
+      font-family: 'IBM Plex Sans', 'Noto Sans SC', sans-serif;
+      font-weight: 500;
+      font-size: 14px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+    .font-display { font-family: 'Chakra Petch', 'Noto Sans SC', sans-serif; }
+    .font-mono-tac {
+      font-family: 'JetBrains Mono', 'Noto Sans SC', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .reticle-box { position: relative; }
+    .reticle-box::before, .reticle-box::after {
+      content: ""; position: absolute; width: 7px; height: 7px; pointer-events: none;
+    }
+    .reticle-box::before { top: -1px; left: -1px; border-top: 1.5px solid var(--nerv-sig-crimson); border-left: 1.5px solid var(--nerv-sig-crimson); }
+    .reticle-box::after { top: -1px; right: -1px; border-top: 1.5px solid var(--nerv-sig-crimson); border-right: 1.5px solid var(--nerv-sig-crimson); }
+    .reticle-bottom { position: absolute; inset: 0; pointer-events: none; }
+    .reticle-bottom::before, .reticle-bottom::after {
+      content: ""; position: absolute; width: 7px; height: 7px; pointer-events: none;
+    }
+    .reticle-bottom::before { bottom: -1px; left: -1px; border-bottom: 1.5px solid var(--nerv-sig-crimson); border-left: 1.5px solid var(--nerv-sig-crimson); }
+    .reticle-bottom::after { bottom: -1px; right: -1px; border-bottom: 1.5px solid var(--nerv-sig-crimson); border-right: 1.5px solid var(--nerv-sig-crimson); }
+    @keyframes dangerPulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+    .pulse-danger { animation: dangerPulse 2.4s ease-in-out infinite; }
+    @media (prefers-reduced-motion: reduce) { .pulse-danger { animation: none; opacity: 1; } }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: #0F1722; }
+    ::-webkit-scrollbar-thumb { background: #2F3F57; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body class="w-full min-h-screen bg-[#0F1722] text-[#C2CCD9]">
+  <div class="w-full min-h-screen flex flex-col bg-[#0F1722]">
+
+    <!-- TOP HUD BAR (44px) -->
+    <header class="h-[44px] shrink-0 bg-[#151E2C] border-b border-[#222F42] px-4 flex items-center justify-between select-none z-30">
+      <div class="flex items-center gap-6 h-full">
+        <div class="flex items-center gap-2.5">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="10.5" stroke="#9E3E42" stroke-opacity="0.45" stroke-width="1"/>
+            <polygon points="6.5,8 17.5,8 12,17.5" fill="#9E3E42" stroke="#DF7B7E" stroke-width="1.2"/>
+          </svg>
+          <span class="font-display font-bold text-[15px] tracking-[0.06em] text-[#C2CCD9]">
+            NERV <span class="text-[#5A6F8C] font-semibold">//</span> <span class="text-[#8C9BAE] text-[13px] font-semibold">自主神经中枢</span>
+          </span>
+        </div>
+
+        <nav class="flex items-center h-full gap-1" aria-label="主工作区导航">
+          <a href="nerv-01-overview.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] border-b-2 border-transparent transition-colors">
+            神经总览
+          </a>
+          <a href="nerv-02-topology.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] border-b-2 border-transparent transition-colors">
+            反射拓扑
+          </a>
+          <a href="nerv-03-actions.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8DB4D6] border-b-2 border-[#8DB4D6] bg-[#1B2638]/60">
+            动作与裁决
+            <span class="ml-1.5 px-1.5 py-0.5 text-[10px] font-mono-tac bg-[#9E3E42]/20 text-[#DF7B7E] border border-[#9E3E42]/50">2</span>
+          </a>
+          <a href="nerv-04-directories.html" class="h-full px-3.5 flex items-center text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] border-b-2 border-transparent transition-colors">
+            托管神经与目录
+          </a>
+        </nav>
+      </div>
+
+      <div class="flex items-center gap-2.5">
+        <button type="button" class="h-[28px] px-2.5 bg-[#121A26] border border-[#2F3F57] hover:border-[#5A6F8C] flex items-center gap-3 text-[12px] text-[#8C9BAE]">
+          <span class="font-mono-tac text-[#8DB4D6]">⌘K</span>
+          <span>全局检索</span>
+        </button>
+        <div class="relative">
+          <button type="button" onclick="document.getElementById('viewpointMenu').toggleAttribute('hidden')" class="h-[28px] px-2.5 bg-[#1B2638] border border-[#2F3F57] flex items-center gap-2 text-[12px] font-medium text-[#C2CCD9]">
+            <span class="inline-block w-2 h-2 bg-[#8DB4D6]"></span>
+            <span id="viewpointLabel">Owner · 本机默认</span>
+            <span class="text-[#8C9BAE] text-[10px]">▾</span>
+          </button>
+          <div id="viewpointMenu" hidden class="absolute right-0 mt-1 w-[210px] bg-[#1B2638] border border-[#2F3F57] z-50 p-1">
+            <div class="px-2 py-1 text-[11px] font-mono-tac text-[#8394A9] border-b border-[#222F42]">切换身份视角 (权限裁剪)</div>
+            <button type="button" onclick="setViewpoint('Owner · 本机默认')" class="w-full text-left px-2 py-1.5 text-[12px] text-[#C2CCD9] bg-[#4D7396]/20 flex items-center justify-between">
+              <span>■ Owner · 本机默认</span><span class="text-[10px] font-mono-tac text-[#8DB4D6]">全部</span>
+            </button>
+            <button type="button" onclick="setViewpoint('Operator · 运维值班')" class="w-full text-left px-2 py-1.5 text-[12px] text-[#8C9BAE] hover:bg-[#151E2C] flex items-center justify-between">
+              <span>■ Operator · 运维值班</span><span class="text-[10px] font-mono-tac text-[#8394A9]">裁决</span>
+            </button>
+            <button type="button" onclick="setViewpoint('Viewer · 只读审计')" class="w-full text-left px-2 py-1.5 text-[12px] text-[#8C9BAE] hover:bg-[#151E2C] flex items-center justify-between">
+              <span>■ Viewer · 只读审计</span><span class="text-[10px] font-mono-tac text-[#8394A9]">脱敏</span>
+            </button>
+          </div>
+        </div>
+        <div class="h-[28px] px-2.5 bg-[#121A26] border border-[#222F42] flex items-center gap-1.5 text-[11px] font-mono-tac text-[#8C9BAE]">
+          <span class="w-1.5 h-1.5 bg-[#7EC4A7]"></span>
+          <span>DB: sqlite</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN 2-COLUMN WORKSPACE (Main List + 360px Right Fixed Inspector) -->
+    <div class="flex-1 flex min-h-0">
+
+      <!-- CENTER MAIN AREA -->
+      <main class="flex-1 min-w-0 p-4 flex flex-col gap-3 overflow-y-auto">
+
+        <!-- Top Scope Filter Bar with Clearable Pills -->
+        <div class="px-3.5 py-2.5 bg-[#151E2C] border border-[#222F42] flex items-center justify-between">
+          <div class="flex items-center gap-2.5">
+            <span class="text-[12px] font-semibold text-[#8C9BAE]">作用范围:</span>
+            <span class="px-2.5 py-1 bg-[#1B2638] border border-[#4D7396] text-[12px] font-mono-tac text-[#8DB4D6] flex items-center gap-2">
+              <span>目录: /ops/ci</span>
+              <button type="button" class="text-[#8C9BAE] hover:text-[#C2CCD9]">×</button>
+            </span>
+            <span class="px-2.5 py-1 bg-[#121A26] border border-[#2F3F57] text-[12px] font-mono-tac text-[#C2CCD9] flex items-center gap-2">
+              <span>神经: 全部</span>
+              <span class="text-[#8394A9]">▾</span>
+            </span>
+          </div>
+          <span class="text-[11px] font-mono-tac text-[#8394A9]">幂等图例: ↻ 幂等 · ⇄ 可对账 · ⊘ 不可重放</span>
+        </div>
+
+        <!-- Status Tabs -->
+        <div class="flex items-center border-b border-[#2F3F57] bg-[#151E2C] px-2">
+          <button type="button" class="px-4 py-2.5 text-[13px] font-semibold text-[#DF7B7E] border-b-2 border-[#DF7B7E] bg-[#9E3E42]/10 flex items-center gap-2">
+            <span>待人工裁决</span>
+            <span class="font-mono-tac text-[11px] px-1.5 bg-[#9E3E42]/25 border border-[#9E3E42]/60">2</span>
+          </button>
+          <button type="button" class="px-4 py-2.5 text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] flex items-center gap-2">
+            <span>对账中</span>
+            <span class="font-mono-tac text-[11px] px-1.5 bg-[#9A7838]/15 text-[#DFB564] border border-[#9A7838]/40">1</span>
+          </button>
+          <button type="button" class="px-4 py-2.5 text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] flex items-center gap-2">
+            <span>不应期抑制</span>
+            <span class="font-mono-tac text-[11px] px-1.5 bg-[#9A7838]/12 text-[#DFB564] border border-dashed border-[#DFB564]/60">4</span>
+          </button>
+          <button type="button" class="px-4 py-2.5 text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] flex items-center gap-2">
+            <span>冲突中止</span>
+            <span class="font-mono-tac text-[11px] px-1.5 bg-[#121A26] text-[#8394A9] border border-[#222F42]">3</span>
+          </button>
+          <button type="button" class="px-4 py-2.5 text-[13px] font-semibold text-[#8C9BAE] hover:text-[#C2CCD9] flex items-center gap-2">
+            <span>已执行历史</span>
+            <span class="font-mono-tac text-[11px] px-1.5 bg-[#121A26] text-[#8394A9] border border-[#222F42]">41</span>
+          </button>
+        </div>
+
+        <!-- Actions List -->
+        <section class="flex-1 bg-[#151E2C] border border-[#2F3F57] flex flex-col min-h-0">
+          <div class="grid grid-cols-[44px_1.6fr_1fr_1.4fr_1fr_120px] px-4 py-2 border-b border-[#2F3F57] bg-[#121A26] text-[11px] font-semibold text-[#8394A9]">
+            <span>执行器</span>
+            <span>神经 · 实例 · 故障摘要</span>
+            <span>幂等契约</span>
+            <span>OperationID · Epoch</span>
+            <span>裁决状态</span>
+            <span class="text-right">触发时间</span>
+          </div>
+
+          <div class="divide-y divide-[#222F42] overflow-y-auto">
+
+            <!-- ROW 1 (SELECTED): merge_non_critical · repo#100 · 502 冷重启 -->
+            <div class="reticle-box grid grid-cols-[44px_1.6fr_1fr_1.4fr_1fr_120px] items-center px-4 py-3.5 bg-[#1B2638] border-l-2 border-[#DF7B7E] cursor-pointer">
+              <div class="reticle-bottom"></div>
+              <div>
+                <svg width="28" height="22" viewBox="0 0 32 24" fill="none">
+                  <rect x="2" y="2" width="19" height="20" fill="rgba(158,62,66,0.22)" stroke="#DF7B7E" stroke-width="1.6"/>
+                  <rect x="2" y="2" width="3" height="20" fill="#DF7B7E"/>
+                  <line x1="24" y1="2" x2="24" y2="22" stroke="#DF7B7E" stroke-width="1.6"/>
+                  <polygon points="27,8 31,12 27,16" fill="#DF7B7E"/>
+                </svg>
+              </div>
+              <div>
+                <div class="font-mono-tac font-semibold text-[13px] text-[#C2CCD9]">merge_non_critical <span class="text-[#DF7B7E]">· repo#100</span></div>
+                <div class="text-[12px] text-[#DF7B7E]">github_merge_pr · 502 冷重启失联</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9A7838]/15 text-[#DFB564] border border-[#9A7838]/50">⇄ 可对账</span>
+              </div>
+              <div class="font-mono-tac text-[12px] text-[#8C9BAE]">
+                <div>op_c882d71</div>
+                <div class="text-[11px] text-[#8394A9]">AuthzEpoch: 419</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9E3E42]/20 text-[#DF7B7E] border border-[#9E3E42]/60">MANUAL_REVIEW</span>
+              </div>
+              <div class="text-right font-mono-tac text-[12px] text-[#C2CCD9]">13:09:14</div>
+            </div>
+
+            <!-- ROW 2 (BREATHING): deploy_prod · rel-18 · non_replayable -->
+            <div class="grid grid-cols-[44px_1.6fr_1fr_1.4fr_1fr_120px] items-center px-4 py-3.5 bg-[#9E3E42]/10 hover:bg-[#9E3E42]/15 cursor-pointer">
+              <div class="pulse-danger">
+                <svg width="28" height="22" viewBox="0 0 32 24" fill="none">
+                  <rect x="2" y="2" width="19" height="20" fill="rgba(158,62,66,0.22)" stroke="#DF7B7E" stroke-width="1.6"/>
+                  <rect x="2" y="2" width="3" height="20" fill="#DF7B7E"/>
+                  <line x1="24" y1="2" x2="24" y2="22" stroke="#DF7B7E" stroke-width="1.6"/>
+                  <polygon points="27,8 31,12 27,16" fill="#DF7B7E"/>
+                </svg>
+              </div>
+              <div>
+                <div class="font-mono-tac font-semibold text-[13px] text-[#DF7B7E]">deploy_prod <span class="text-[#C2CCD9]">· rel-18</span></div>
+                <div class="text-[12px] text-[#DF7B7E]">k8s_rollout_prod · 执行中进程中断</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9E3E42]/15 text-[#DF7B7E] border border-[#9E3E42]/50">⊘ 不可重放</span>
+              </div>
+              <div class="font-mono-tac text-[12px] text-[#8C9BAE]">
+                <div>op_a110f09</div>
+                <div class="text-[11px] text-[#8394A9]">AuthzEpoch: 419</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9E3E42]/20 text-[#DF7B7E] border border-[#9E3E42]/60">UNKNOWN</span>
+              </div>
+              <div class="text-right font-mono-tac text-[12px] text-[#DF7B7E]">13:07:55</div>
+            </div>
+
+            <!-- ROW 3: RECONCILING preview -->
+            <div class="grid grid-cols-[44px_1.6fr_1fr_1.4fr_1fr_120px] items-center px-4 py-3.5 hover:bg-[#1B2638]/50 cursor-pointer">
+              <div>
+                <svg width="28" height="22" viewBox="0 0 32 24" fill="none">
+                  <rect x="2" y="2" width="19" height="20" fill="rgba(154,120,56,0.18)" stroke="#DFB564" stroke-width="1.5"/>
+                  <rect x="2" y="2" width="3" height="20" fill="#DFB564"/>
+                  <line x1="24" y1="2" x2="24" y2="22" stroke="#DFB564" stroke-width="1.5" stroke-dasharray="3 2"/>
+                  <polygon points="27,8 31,12 27,16" fill="#DFB564"/>
+                </svg>
+              </div>
+              <div>
+                <div class="font-mono-tac font-semibold text-[13px] text-[#C2CCD9]">merge_non_critical <span class="text-[#DFB564]">· repo#99</span></div>
+                <div class="text-[12px] text-[#8C9BAE]">github_merge_pr · 第 2 次只读对账</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9A7838]/15 text-[#DFB564] border border-[#9A7838]/50">⇄ 可对账</span>
+              </div>
+              <div class="font-mono-tac text-[12px] text-[#8C9BAE]">
+                <div>op_9f31a22</div>
+                <div class="text-[11px] text-[#8394A9]">AuthzEpoch: 419</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9A7838]/15 text-[#DFB564] border border-[#9A7838]/50">RECONCILING</span>
+              </div>
+              <div class="text-right font-mono-tac text-[12px] text-[#DFB564]">13:13:37</div>
+            </div>
+
+            <!-- ROW 4 (COOLDOWN): auto_scale_guard · pod-12 -->
+            <div class="grid grid-cols-[44px_1.6fr_1fr_1.4fr_1fr_120px] items-center px-4 py-3.5 hover:bg-[#1B2638]/50 cursor-pointer">
+              <div>
+                <svg width="28" height="22" viewBox="0 0 32 24" fill="none">
+                  <rect x="2" y="2" width="19" height="20" fill="rgba(154,120,56,0.12)" stroke="#DFB564" stroke-width="1.4" stroke-dasharray="3 2"/>
+                  <rect x="2" y="2" width="3" height="20" fill="#DFB564"/>
+                  <line x1="24" y1="2" x2="24" y2="22" stroke="#DFB564" stroke-width="1.4" stroke-dasharray="3 2"/>
+                  <polygon points="27,8 31,12 27,16" fill="#DFB564"/>
+                </svg>
+              </div>
+              <div>
+                <div class="font-mono-tac font-semibold text-[13px] text-[#C2CCD9]">auto_scale_guard <span class="text-[#DFB564]">· pod-12</span></div>
+                <div class="text-[12px] text-[#8C9BAE]">k8s_scale_pool · SUPPRESSED_COOLDOWN (×3)</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#427562]/15 text-[#7EC4A7] border border-[#427562]/40">↻ 幂等</span>
+              </div>
+              <div class="font-mono-tac text-[12px] text-[#8C9BAE]">
+                <div>op_7e14b08</div>
+                <div class="text-[11px] text-[#8394A9]">AuthzEpoch: 419</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9A7838]/12 text-[#DFB564] border border-dashed border-[#DFB564]/70">CD 04m 12s</span>
+              </div>
+              <div class="text-right font-mono-tac text-[12px] text-[#DFB564]">13:14:02</div>
+            </div>
+
+            <!-- ROW 5: 409 CONFLICT preview -->
+            <div class="grid grid-cols-[44px_1.6fr_1fr_1.4fr_1fr_120px] items-center px-4 py-3.5 hover:bg-[#1B2638]/50 cursor-pointer">
+              <div>
+                <svg width="28" height="22" viewBox="0 0 32 24" fill="none">
+                  <rect x="2" y="2" width="19" height="20" fill="rgba(100,116,139,0.18)" stroke="#64748B" stroke-width="1.5"/>
+                  <rect x="2" y="2" width="3" height="20" fill="#DF7B7E"/>
+                  <line x1="24" y1="2" x2="24" y2="22" stroke="#64748B" stroke-width="1.5"/>
+                  <polygon points="27,8 31,12 27,16" fill="#64748B"/>
+                </svg>
+              </div>
+              <div>
+                <div class="font-mono-tac font-semibold text-[13px] text-[#C2CCD9]">hotfix_cherry_pick <span class="text-[#8C9BAE]">· pr#71</span></div>
+                <div class="text-[12px] text-[#8C9BAE]">github_merge_pr · CAS 409 基线冲突</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#427562]/15 text-[#7EC4A7] border border-[#427562]/40">↻ 幂等</span>
+              </div>
+              <div class="font-mono-tac text-[12px] text-[#8C9BAE]">
+                <div>op_55e0c18</div>
+                <div class="text-[11px] text-[#8394A9]">AuthzEpoch: 418</div>
+              </div>
+              <div>
+                <span class="px-2 py-0.5 text-[11px] font-mono-tac bg-[#9E3E42]/15 text-[#DF7B7E] border border-[#9E3E42]/40">409 CONFLICT</span>
+              </div>
+              <div class="text-right font-mono-tac text-[12px] text-[#8394A9]">12:51:03</div>
+            </div>
+
+          </div>
+        </section>
+      </main>
+
+      <!-- RIGHT FIXED INSPECTOR (360px): Human-Readable Operator Triage -->
+      <aside class="w-[360px] shrink-0 bg-[#151E2C] border-l border-[#2F3F57] flex flex-col justify-between">
+        <div class="p-4 space-y-3.5 overflow-y-auto">
+          <div class="pb-3 border-b border-[#222F42]">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-mono-tac text-[#DF7B7E]">人工裁决台 · MANUAL_REVIEW</span>
+              <span class="px-1.5 py-0.5 text-[10px] font-mono-tac bg-[#9A7838]/15 text-[#DFB564] border border-[#9A7838]/50">⇄ 可对账</span>
+            </div>
+            <h2 class="mt-1 font-mono-tac font-semibold text-[15px] text-[#C2CCD9]">merge_non_critical · repo#100</h2>
+            <div class="mt-0.5 text-[12px] text-[#DF7B7E]">执行器: github_merge_pr · 触发时间 13:09:14</div>
+          </div>
+
+          <!-- ① 发生了什么 -->
+          <div class="bg-[#121A26] border border-[#222F42] p-2.5 space-y-1">
+            <div class="text-[12px] font-semibold text-[#8DB4D6]">① 发生了什么（触发前因后果）</div>
+            <p class="text-[12px] leading-[1.55] text-[#C2CCD9]">
+              <span class="font-mono-tac text-[#8DB4D6]">PR #100</span> 已满足全部合并门禁条件，系统自动下发合并动作 <span class="font-mono-tac">github_merge_pr</span>，但上游 GitHub 网关返回 <span class="font-mono-tac text-[#DF7B7E]">502</span> 并发生冷重启，导致执行结果回执未能落盘。
+            </p>
+          </div>
+
+          <!-- ② 为何交由人工裁决 -->
+          <div class="bg-[#121A26] border border-[#9E3E42]/50 p-2.5 space-y-1">
+            <div class="text-[12px] font-semibold text-[#DF7B7E]">② 为何交由人工裁决（风险与阻断原因）</div>
+            <p class="text-[12px] leading-[1.55] text-[#C2CCD9]">
+              自动只读对账连续 2 次超时，系统无法确认远端 PR 是否已实际合并。为避免重复触发合并或引发分支基线冲突，已暂停自动重试并转交人工确认。
+            </p>
+          </div>
+
+          <!-- ③ 请您核查的事项与决策依据 -->
+          <div class="bg-[#121A26] border border-[#222F42] p-2.5 space-y-2">
+            <div class="text-[12px] font-semibold text-[#DFB564]">③ 请您核查的事项与决策依据</div>
+            <ul class="text-[12px] text-[#C2CCD9] space-y-1">
+              <li class="flex items-start gap-1.5">
+                <span class="text-[#DFB564] font-mono-tac">1.</span>
+                <span>前往远端仓库核对 <span class="font-mono-tac text-[#8DB4D6]">org/repo#100</span> 状态是否为 <span class="font-mono-tac text-[#7EC4A7]">MERGED</span>；</span>
+              </li>
+              <li class="flex items-start gap-1.5">
+                <span class="text-[#DFB564] font-mono-tac">2.</span>
+                <span>确认目标分支最新提交记录是否已包含本次变更。</span>
+              </li>
+            </ul>
+            <div class="pt-1.5 border-t border-[#222F42] text-[11px] text-[#8C9BAE] space-y-0.5">
+              <div><span class="text-[#7EC4A7] font-semibold">确认已生效</span>：远端已合并时点此归档。</div>
+              <div><span class="text-[#C2CCD9] font-semibold">标记中止</span>：放弃本次自动合并时点此关闭。</div>
+              <div><span class="text-[#DF7B7E] font-semibold">强制单次补发</span>：确认远端仍为 OPEN 未合并时点此重发。</div>
+            </div>
+          </div>
+
+          <!-- Mandatory Audit Reason Input -->
+          <div>
+            <label for="auditReason" class="block text-[12px] font-semibold text-[#C2CCD9] mb-1.5">
+              审计理由 <span class="text-[#DF7B7E]">* (必填 · 写入不可变审计链)</span>
+            </label>
+            <textarea id="auditReason" rows="2" placeholder="例：已人工核对 GitHub PR #100 实际状态为 MERGED，确认生效归档。" class="w-full p-2 bg-[#121A26] border border-[#2F3F57] focus:border-[#8DB4D6] outline-none text-[12px] text-[#C2CCD9] placeholder-[#8394A9]"></textarea>
+          </div>
+
+          <!-- Default-Collapsed Technical Tracking Fields -->
+          <details class="bg-[#121A26] border border-[#222F42]">
+            <summary class="px-2.5 py-2 text-[11px] font-mono-tac text-[#8394A9] hover:text-[#C2CCD9] cursor-pointer select-none flex items-center justify-between">
+              <span>▸ 技术追踪字段 (OperationID / AuthzEpoch / Causal)</span>
+              <span>6 项</span>
+            </summary>
+            <div class="px-2.5 pb-2.5 pt-1.5 border-t border-[#222F42] font-mono-tac text-[11px] space-y-1">
+              <div class="flex justify-between"><span class="text-[#8394A9]">ResourceKey</span><span class="text-[#C2CCD9]">gh:org/repo#100</span></div>
+              <div class="flex justify-between"><span class="text-[#8394A9]">EventID</span><span class="text-[#C2CCD9]">ev_9821c4</span></div>
+              <div class="flex justify-between"><span class="text-[#8394A9]">OperationID</span><span class="text-[#8DB4D6]">op_c882d71</span></div>
+              <div class="flex justify-between"><span class="text-[#8394A9]">PlanRevision</span><span class="text-[#C2CCD9]">8a4f2c1</span></div>
+              <div class="flex justify-between"><span class="text-[#8394A9]">SnapshotRevision</span><span class="text-[#C2CCD9]">#9920</span></div>
+              <div class="flex justify-between"><span class="text-[#8394A9]">AuthzEpoch</span><span class="text-[#7EC4A7]">419 (当前有效)</span></div>
+            </div>
+          </details>
+        </div>
+
+        <!-- 3 Operator Decision Buttons -->
+        <div class="p-4 border-t border-[#222F42] bg-[#121A26] space-y-2">
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" class="h-[34px] bg-[#427562]/25 hover:bg-[#427562]/40 border border-[#7EC4A7] text-[#7EC4A7] text-[12px] font-semibold">
+              确认已生效
+            </button>
+            <button type="button" class="h-[34px] bg-[#1B2638] hover:bg-[#222F42] border border-[#5C697A] text-[#C2CCD9] text-[12px] font-semibold">
+              标记中止
+            </button>
+          </div>
+          <button type="button" class="w-full h-[34px] bg-[#9E3E42]/20 hover:bg-[#9E3E42]/35 border border-[#DF7B7E] text-[#DF7B7E] text-[12px] font-semibold flex items-center justify-center gap-2">
+            <span>强制单次补发 (需二次确认)</span>
+          </button>
+        </div>
+      </aside>
+    </div>
+
+    <!-- BOTTOM COLLAPSED TELEMETRY BAR (34px) -->
+    <footer class="h-[34px] shrink-0 bg-[#121A26] border-t border-[#2F3F57] px-4 flex items-center justify-between text-[12px] font-mono-tac">
+      <div class="flex items-center gap-3">
+        <span class="w-2 h-2 bg-[#DF7B7E]"></span>
+        <span class="text-[#C2CCD9]">/api/v1/ws</span>
+        <span class="text-[#8394A9]">13:14:44.105 · REFLEX.ERR /ops/ci/deploy_prod rel-18 → MANUAL_REVIEW</span>
+      </div>
+      <span class="text-[#8DB4D6] text-[11px]">▴ 展开脉冲流</span>
+    </footer>
+
+  </div>
+  <script>
+    function setViewpoint(label) {
+      document.getElementById('viewpointLabel').textContent = label;
+      document.getElementById('viewpointMenu').setAttribute('hidden', '');
+    }
+  </script>
+</body>
+</html>
