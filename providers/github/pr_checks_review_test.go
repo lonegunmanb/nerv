@@ -169,16 +169,7 @@ func newChecksReviewPoller(t *testing.T, s *prScript, signal, options string) (p
 	if !json.Valid(spec.ConfigJSON) {
 		t.Fatalf("invalid factory configuration fixture: %s", spec.ConfigJSON)
 	}
-	p, err := gh.NewProvider().NewPoller(spec, deps(t, s.Server))
-	if err != nil && err.Error() == fmt.Sprintf("github: unsupported signal type %q", signal) {
-		if p != nil {
-			t.Fatal("unsupported signal returned a poller")
-		}
-		s.assertCalls(t, 0)
-		// PENDING_IMPL: the real provider factory must route the new signal before its poll can run.
-		t.Skip("pending implementation in next worker")
-	}
-	return p, err
+	return gh.NewProvider().NewPoller(spec, deps(t, s.Server))
 }
 
 func checksReviewPoller(t *testing.T, s *prScript, signal, options string) plugin.PollFunc {
@@ -188,17 +179,6 @@ func checksReviewPoller(t *testing.T, s *prScript, signal, options string) plugi
 		t.Fatalf("construct %s poller: %v", signal, err)
 	}
 	return p
-}
-
-func pendingChecksReviewClient(t *testing.T, s *prScript, err error) {
-	t.Helper()
-	if err != nil && err.Error() == "github: checks and reviews client not implemented" {
-		if s != nil {
-			s.assertCalls(t, 0)
-		}
-		// PENDING_IMPL: client call reached its signature stub; the HTTP or validation assertions follow.
-		t.Skip("pending implementation in next worker")
-	}
 }
 
 type checksPayload struct {
@@ -366,11 +346,6 @@ func testChecksReviewOpenClient(t *testing.T) {
 		}
 		assertStillListsClosed()
 		got, err := client.ListOpenPullRequests(t.Context(), "acme", "nerv")
-		if err != nil && err.Error() == "github: checks and reviews client not implemented" {
-			s.assertCalls(t, 1)
-			// PENDING_IMPL: open listing must leave the existing all-PR listing intact.
-			t.Skip("pending implementation in next worker")
-		}
 		if err != nil || len(got) != 2 || got[0].Number != 2 || got[0].HeadSHA != "other" || got[1].Number != 7 || got[1].HeadSHA != checksHead {
 			t.Fatalf("open PR list = %+v, err=%v; want PRs #2 and #7 with their newest heads", got, err)
 		}
@@ -382,7 +357,6 @@ func testChecksReviewOpenClient(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				s := newChecksReviewServer(t, openScanStep(openPR(7, prUpdated, checksHead), bad))
 				got, err := newClient(t, s.Server, 0).ListOpenPullRequests(t.Context(), "acme", "nerv")
-				pendingChecksReviewClient(t, s, err)
 				if err == nil || len(got) != 0 {
 					t.Fatalf("malformed open PR response = %+v, err=%v; want rejection", got, err)
 				}
@@ -452,6 +426,23 @@ func testReviewVerdict(t *testing.T) {
 	}
 	t.Run("push_block_and_dismissal", testReviewPushAndDismissal)
 	t.Run("latest_decision_per_reviewer", testReviewLatestDecision)
+	t.Run("stale_approval_does_not_clear_change_request", testReviewStaleApprovalKeepsBlock)
+}
+
+func testReviewStaleApprovalKeepsBlock(t *testing.T) {
+	blockB := reviewWire(10, "B", "CHANGES_REQUESTED", checksHead, prOlder)
+	staleApproveB := reviewWire(20, "B", "APPROVED", oldHead, prUpdated)
+	approveA := reviewWire(30, "A", "APPROVED", checksHead, prNewer)
+	s := newChecksReviewServer(t,
+		openScanStep(checksReviewPR(7, checksHead)),
+		checksReviewDetail(reviewSignal, 7, checksHead, listing(blockB, staleApproveB, approveA)),
+	)
+	got := runPoll(t, checksReviewPoller(t, s, reviewSignal, ""), "")
+	s.assertCalls(t, 2)
+	assertReviewPayload(t, prOnlyEvent(t, got), reviewPayload{
+		Number: 7, Head: checksHead, Verdict: "CHANGES_REQUESTED",
+		Approvals: 1, ChangesRequested: 1, Reviewers: []string{"a"}, Revision: 1,
+	})
 }
 
 func testReviewPushAndDismissal(t *testing.T) {
@@ -649,7 +640,7 @@ func testChecksReviewSignatureFields(t *testing.T) {
 		t.Run(signal, func(t *testing.T) {
 			base := eligibleChecksReview(signal, checksHead)
 			newHead := eligibleChecksReview(signal, "head-next")
-			changed := newHead
+			var changed string
 			if signal == checksSignal {
 				changed = checkList(checkWire(1, "unit-test", "completed", "success", "head-next"), checkWire(2, "lint", "completed", "success", "head-next"))
 			} else {
@@ -766,7 +757,6 @@ func testChecksReviewRetry(t *testing.T) {
 		step.status = http.StatusForbidden
 		s := newChecksReviewServer(t, step)
 		got, err := newClient(t, s.Server, 0).ListOpenPullRequests(t.Context(), "acme", "nerv")
-		pendingChecksReviewClient(t, s, err)
 		if err == nil || len(got) != 0 {
 			t.Fatalf("throttled open list = %+v, err=%v; want no partial result", got, err)
 		}
@@ -806,7 +796,6 @@ func testChecksReviewRef(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%q", tc.ref), func(t *testing.T) {
 			err := gh.ValidateRef(tc.ref)
-			pendingChecksReviewClient(t, nil, err)
 			if (err == nil) != tc.valid {
 				t.Fatalf("ValidateRef(%q) error = %v; want accepted=%t", tc.ref, err, tc.valid)
 			}
@@ -819,7 +808,6 @@ func testChecksReviewInvalidInput(t *testing.T) {
 		t.Run(fmt.Sprintf("check_ref_%q", ref), func(t *testing.T) {
 			s := newChecksReviewServer(t)
 			got, _, err := newClient(t, s.Server, 0).ListCheckRunsForRef(t.Context(), "acme", "nerv", ref)
-			pendingChecksReviewClient(t, s, err)
 			assertChecksReviewListError(t, len(got), err)
 			s.assertCalls(t, 0)
 		})
@@ -829,14 +817,12 @@ func testChecksReviewInvalidInput(t *testing.T) {
 			body := checkList(checkWire(7, "valid", "completed", "success", checksHead), checkWire(id, "invalid", "completed", "success", checksHead))
 			s := newChecksReviewServer(t, checksReviewDetail(checksSignal, 7, checksHead, body))
 			got, _, err := newClient(t, s.Server, 0).ListCheckRunsForRef(t.Context(), "acme", "nerv", checksHead)
-			pendingChecksReviewClient(t, s, err)
 			assertChecksReviewListError(t, len(got), err)
 			s.assertCalls(t, 1)
 		})
 		t.Run(fmt.Sprintf("review_pr_%d", id), func(t *testing.T) {
 			s := newChecksReviewServer(t)
 			got, _, err := newClient(t, s.Server, 0).ListPullReviews(t.Context(), "acme", "nerv", id)
-			pendingChecksReviewClient(t, s, err)
 			assertChecksReviewListError(t, len(got), err)
 			s.assertCalls(t, 0)
 		})
@@ -888,7 +874,6 @@ func assertChecksReviewPageDTOs(t *testing.T, s *prScript, signal string, cap in
 	client := newClient(t, s.Server, cap)
 	if signal == checksSignal {
 		got, truncated, err := client.ListCheckRunsForRef(t.Context(), "acme", "nerv", checksHead)
-		pendingChecksReviewClient(t, s, err)
 		completed := prTime(t, prNewer)
 		want := []gh.CheckRun{
 			{ID: 1, Name: "unit-test", Status: "completed", Conclusion: "success", HeadSHA: checksHead, CompletedAt: &completed},
@@ -900,7 +885,6 @@ func assertChecksReviewPageDTOs(t *testing.T, s *prScript, signal string, cap in
 		return
 	}
 	got, truncated, err := client.ListPullReviews(t.Context(), "acme", "nerv", 7)
-	pendingChecksReviewClient(t, s, err)
 	want := []gh.PullReview{
 		{ID: 1, UserLogin: "A", State: "APPROVED", CommitID: checksHead, SubmittedAt: prTime(t, prUpdated)},
 		{ID: 2, UserLogin: "B", State: "CHANGES_REQUESTED", CommitID: oldHead, SubmittedAt: prTime(t, prNewer)},
@@ -933,7 +917,6 @@ func testChecksReviewForeignLink(t *testing.T, signal string) {
 		t.Run(fmt.Sprintf("max_pages_%d", cap), func(t *testing.T) {
 			s := newChecksReviewServer(t, first)
 			count, err := checksReviewClientCount(t, s, signal, cap)
-			pendingChecksReviewClient(t, s, err)
 			assertChecksReviewListError(t, count, err)
 			s.assertCalls(t, 1)
 			if n := foreignCalls.Load(); n != 0 {
@@ -965,7 +948,6 @@ func testChecksReviewBodyLimit(t *testing.T, signal string) {
 				return resp, err
 			})
 			count, err := checksReviewClientCount(t, s, signal, 0)
-			pendingChecksReviewClient(t, s, err)
 			s.assertCalls(t, 1)
 			spy := seen.Load()
 			if spy == nil || !spy.closed.Load() {

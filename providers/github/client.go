@@ -27,6 +27,7 @@ const (
 	userAgentHeader          = "nerv-provider-github/0.1"
 	commentsPerPage          = 100
 	pullRequestsPerPage      = 100
+	checksAndReviewsPerPage  = 100
 	maxRedirects             = 10
 	maxContinuationURLLength = 2048
 )
@@ -824,11 +825,11 @@ func normalizePRLabels(raw []prWireLabel) []string {
 	return labels
 }
 
-func (c *Client) pullRequestsURL(owner, repo string) *url.URL {
+func (c *Client) pullRequestsURLForState(owner, repo, state string) *url.URL {
 	u := *c.baseURL
 	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/pulls"
 	q := url.Values{}
-	q.Set("state", "all")
+	q.Set("state", state)
 	q.Set("sort", "updated")
 	q.Set("direction", "desc")
 	q.Set("per_page", strconv.Itoa(pullRequestsPerPage))
@@ -868,10 +869,22 @@ func (c *Client) fetchPullRequestPage(ctx context.Context, target *url.URL, vali
 }
 
 func (c *Client) ListPullRequests(ctx context.Context, owner, repo, etag string) ([]PullRequest, string, bool, error) {
+	return c.listPullRequests(ctx, owner, repo, "all", etag)
+}
+
+func (c *Client) ListOpenPullRequests(ctx context.Context, owner, repo string) ([]PullRequest, error) {
+	rows, _, _, err := c.listPullRequests(ctx, owner, repo, "open", "")
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (c *Client) listPullRequests(ctx context.Context, owner, repo, state, etag string) ([]PullRequest, string, bool, error) {
 	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
 		return nil, "", false, err
 	}
-	nextURL := c.pullRequestsURL(owner, repo)
+	nextURL := c.pullRequestsURLForState(owner, repo, state)
 	byNumber := make(map[int64]PullRequest)
 	singlePageETag := ""
 	for fetched := 1; fetched <= c.maxPages; fetched++ {
@@ -971,19 +984,199 @@ type PullReview struct {
 	SubmittedAt time.Time
 }
 
-// Slice 034 signature stubs let the contract tests compile before implementation.
-var errChecksReviewUnimplemented = errors.New("github: checks and reviews client not implemented")
-
-func ValidateRef(string) error { return errChecksReviewUnimplemented }
-
-func (*Client) ListOpenPullRequests(context.Context, string, string) ([]PullRequest, error) {
-	return nil, errChecksReviewUnimplemented
+func ValidateRef(ref string) error {
+	if ref == "" || len(ref) > 128 || ref == "." || strings.Contains(ref, "..") {
+		return fmt.Errorf("github: invalid git ref %q", ref)
+	}
+	for i := 0; i < len(ref); i++ {
+		ch := ref[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-' {
+			continue
+		}
+		return fmt.Errorf("github: invalid git ref %q", ref)
+	}
+	return nil
 }
 
-func (*Client) ListCheckRunsForRef(context.Context, string, string, string) ([]CheckRun, bool, error) {
-	return nil, false, errChecksReviewUnimplemented
+type checkRunWire struct {
+	ID          int64   `json:"id"`
+	Name        string  `json:"name"`
+	Status      string  `json:"status"`
+	Conclusion  string  `json:"conclusion"`
+	HeadSHA     string  `json:"head_sha"`
+	CompletedAt *string `json:"completed_at"`
 }
 
-func (*Client) ListPullReviews(context.Context, string, string, int64) ([]PullReview, bool, error) {
-	return nil, false, errChecksReviewUnimplemented
+type checkRunListWire struct {
+	CheckRuns []checkRunWire `json:"check_runs"`
+}
+
+func normalizeCheckRun(raw checkRunWire) (CheckRun, error) {
+	if raw.ID <= 0 {
+		return CheckRun{}, errors.New("github: check run id must be positive")
+	}
+	var completedAt *time.Time
+	if raw.CompletedAt != nil {
+		parsed, err := time.Parse(time.RFC3339Nano, *raw.CompletedAt)
+		if err != nil {
+			return CheckRun{}, fmt.Errorf("github: parse check run completed_at: %w", err)
+		}
+		if parsed.IsZero() {
+			return CheckRun{}, errors.New("github: check run completed_at must not be zero")
+		}
+		completed := parsed.UTC()
+		completedAt = &completed
+	}
+	return CheckRun{
+		ID:          raw.ID,
+		Name:        raw.Name,
+		Status:      raw.Status,
+		Conclusion:  raw.Conclusion,
+		HeadSHA:     raw.HeadSHA,
+		CompletedAt: completedAt,
+	}, nil
+}
+
+type pullReviewWire struct {
+	ID   int64 `json:"id"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	State       string  `json:"state"`
+	CommitID    string  `json:"commit_id"`
+	SubmittedAt *string `json:"submitted_at"`
+}
+
+func normalizePullReview(raw pullReviewWire) (PullReview, error) {
+	if raw.ID <= 0 {
+		return PullReview{}, errors.New("github: pull review id must be positive")
+	}
+	var submittedAt time.Time
+	if raw.SubmittedAt != nil && strings.TrimSpace(*raw.SubmittedAt) != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, *raw.SubmittedAt)
+		if err != nil {
+			return PullReview{}, fmt.Errorf("github: parse pull review submitted_at: %w", err)
+		}
+		if parsed.IsZero() {
+			return PullReview{}, errors.New("github: pull review submitted_at must not be zero")
+		}
+		submittedAt = parsed.UTC()
+	}
+	return PullReview{
+		ID:          raw.ID,
+		UserLogin:   raw.User.Login,
+		State:       raw.State,
+		CommitID:    raw.CommitID,
+		SubmittedAt: submittedAt,
+	}, nil
+}
+
+func (c *Client) checkRunsURL(owner, repo, ref string) *url.URL {
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/commits/" + url.PathEscape(ref) + "/check-runs"
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(checksAndReviewsPerPage))
+	u.RawQuery = q.Encode()
+	return &u
+}
+
+func (c *Client) pullReviewsURL(owner, repo string, prNumber int64) *url.URL {
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/pulls/" + strconv.FormatInt(prNumber, 10) + "/reviews"
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(checksAndReviewsPerPage))
+	u.RawQuery = q.Encode()
+	return &u
+}
+
+func (c *Client) listPaged(ctx context.Context, firstURL *url.URL, decodePage func([]byte) error) (bool, error) {
+	nextURL := firstURL
+	for fetched := 1; fetched <= c.maxPages; fetched++ {
+		resp, err := c.do(ctx, requestSpec{method: http.MethodGet, url: nextURL})
+		if resp.status != 0 {
+			if _, statusErr := c.checkStatus(resp); statusErr != nil {
+				return false, statusErr
+			}
+		}
+		if err != nil {
+			return false, err
+		}
+		if resp.status != http.StatusOK {
+			return false, &statusError{StatusCode: resp.status}
+		}
+		if err := decodePage(resp.body); err != nil {
+			return false, err
+		}
+		rawNext, hasNext := nextLinkURL(resp.header.Values("Link"))
+		if !hasNext {
+			return false, nil
+		}
+		nextURL, err = c.validateSameOrigin(rawNext)
+		if err != nil {
+			return false, err
+		}
+		if len(nextURL.String()) > maxContinuationURLLength {
+			return false, errors.New("github: pagination continuation exceeds limit")
+		}
+		if fetched == c.maxPages {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (c *Client) ListCheckRunsForRef(ctx context.Context, owner, repo, ref string) ([]CheckRun, bool, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return nil, false, err
+	}
+	if err := ValidateRef(ref); err != nil {
+		return nil, false, err
+	}
+	runs := make([]CheckRun, 0)
+	truncated, err := c.listPaged(ctx, c.checkRunsURL(owner, repo, ref), func(body []byte) error {
+		var page checkRunListWire
+		if err := json.Unmarshal(body, &page); err != nil {
+			return fmt.Errorf("github: decode check runs: %w", err)
+		}
+		for _, raw := range page.CheckRuns {
+			run, err := normalizeCheckRun(raw)
+			if err != nil {
+				return err
+			}
+			runs = append(runs, run)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return runs, truncated, nil
+}
+
+func (c *Client) ListPullReviews(ctx context.Context, owner, repo string, prNumber int64) ([]PullReview, bool, error) {
+	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
+		return nil, false, err
+	}
+	if prNumber <= 0 {
+		return nil, false, errors.New("github: pull request number must be positive")
+	}
+	reviews := make([]PullReview, 0)
+	truncated, err := c.listPaged(ctx, c.pullReviewsURL(owner, repo, prNumber), func(body []byte) error {
+		var page []pullReviewWire
+		if err := json.Unmarshal(body, &page); err != nil {
+			return fmt.Errorf("github: decode pull reviews: %w", err)
+		}
+		for _, raw := range page {
+			review, err := normalizePullReview(raw)
+			if err != nil {
+				return err
+			}
+			reviews = append(reviews, review)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return reviews, truncated, nil
 }
