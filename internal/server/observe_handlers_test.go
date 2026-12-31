@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
@@ -287,12 +288,8 @@ func revokeBody(id string) string {
 	return fmt.Sprintf(`{"confirm_unit_id":%q,"reason":"stop now"}`, id)
 }
 
-// PENDING_IMPL: only the exact fail-closed stub response may defer a wire assertion.
 func observeStatus(t *testing.T, rr *httptest.ResponseRecorder, want int) {
 	t.Helper()
-	if rr.Code == http.StatusNotImplemented && rr.Body.String() == `{"error":{"code":"not_implemented","message":"observation pending implementation"}}`+"\n" {
-		t.Skip("pending implementation in next worker")
-	}
 	if rr.Code != want {
 		t.Fatalf("got %d %s, want %d", rr.Code, rr.Body, want)
 	}
@@ -311,10 +308,6 @@ func TestObserveRuntimeObserverContract(t *testing.T) {
 	t.Parallel()
 	f := newObserveFixture(t)
 	snap, err := f.e.SnapshotUnit(t.Context(), ops)
-	// PENDING_IMPL: assert snapshot identity and missing-unit mapping once the engine stub is replaced.
-	if err != nil && err.Error() == "engine: observation pending implementation" {
-		t.Skip("pending implementation in next worker")
-	}
 	observeOK(t, err)
 	if snap.UnitID != ops || snap.Status != store.UnitStatusActive || len(snap.Nodes) == 0 {
 		t.Fatalf("loaded snapshot: %+v", snap)
@@ -358,12 +351,14 @@ func TestServerObserveTriage_Adversarial(t *testing.T) {
 	// Probe 1: VisibilityAndZeroLeakage checks clipped KPIs, viewer denial and generic 404 bytes.
 	// Probe 2: TopologyAndCooldown compares aggregated, x-ray and action views with persisted state.
 	// Probe 3: TriageSafetyGates checks both revocation flags, archive, offload, audit and execution.
+	// Probe 3b: ConcurrentTriageSingleFlight checks per-actor serialization without Engine fields.
 	// Probe 4: RevokeLifecycle verifies confirmation, durable archive and replay conflict.
-	// Probe 5: BoundaryAndAssembly checks imports and the production route registration seam.
+	// Probe 5: BoundaryAndAssembly checks imports, source ownership and the production route registration seam.
 	t.Parallel()
 	t.Run("VisibilityAndZeroLeakage", testObserveVisibility)
 	t.Run("TopologyAndCooldown", testObserveTopology)
 	t.Run("TriageSafetyGates", testObserveTriage)
+	t.Run("ConcurrentTriageSingleFlight", testObserveConcurrentTriage)
 	t.Run("RevokeLifecycle", testObserveRevoke)
 	t.Run("BoundaryAndAssembly", testObserveBoundary)
 }
@@ -814,6 +809,64 @@ func testObserveRevoke(t *testing.T) {
 	})
 }
 
+func testObserveConcurrentTriage(t *testing.T) {
+	f := newObserveFixture(t)
+	id := seedObserveAction(t, f.st, ops, "PR#42", domain.PhaseUnknown, false, false, spi.ExecutionPureNetworkIO)
+	f.runner.status = spi.ActionStatusSucceeded
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	secondExecuted := make(chan struct{})
+	var executes atomic.Int32
+	f.runner.beforeExecute = func() {
+		if executes.Add(1) == 1 {
+			close(entered)
+			<-release
+			return
+		}
+		close(secondExecuted)
+	}
+	req := engine.TriageRequest{
+		UnitID: ops, ReflexAddr: mergeAddr, ResourceKey: "PR#42", OperationID: "op-42",
+		Decision: "force_retry", Reason: "retry now", OperatorType: "user", OperatorID: "operator",
+	}
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := f.e.TriageAction(t.Context(), req)
+		firstErr <- err
+	}()
+	<-entered
+	secondErr := make(chan error, 1)
+	go func() {
+		_, err := f.e.TriageAction(t.Context(), req)
+		secondErr <- err
+	}()
+	select {
+	case <-secondExecuted:
+		t.Fatal("concurrent triage bypassed per-actor serialization")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-firstErr; err != nil {
+		t.Fatalf("first triage failed: %v", err)
+	}
+	if err := <-secondErr; !errors.Is(err, engine.ErrInvalidTriageState) {
+		t.Fatalf("second triage error = %v, want ErrInvalidTriageState", err)
+	}
+	if got := executes.Load(); got != 1 {
+		t.Fatalf("runner executed %d times, want 1", got)
+	}
+	if got := f.audit.writes.Load(); got != 1 {
+		t.Fatalf("audit writes = %d, want 1", got)
+	}
+	stored := observeRead[reflex.PersistedReflexDomain](t, f.st, "reflex", id, reflex.KeyReflexDomainState)
+	if stored.State.Phase != domain.PhaseSucceeded || stored.State.Attempt != 2 || stored.State.OperationID != "op-42" {
+		t.Fatalf("unexpected final state after serialized triage: %+v", stored.State)
+	}
+	if len(f.runner.calls) != 1 {
+		t.Fatalf("runner calls = %d, want 1", len(f.runner.calls))
+	}
+}
+
 func testObserveBoundary(t *testing.T) {
 	path := filepath.Join("..", "runtime", "engine", "observe.go")
 	src, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
@@ -825,6 +878,7 @@ func testObserveBoundary(t *testing.T) {
 			t.Errorf("forbidden engine observation import %q", imp)
 		}
 	}
+	assertObserveSourceBoundary(t)
 	f := newObserveFixture(t)
 	bare := http.NewServeMux()
 	server.RegisterObserveRoutes(bare)
@@ -842,6 +896,46 @@ func testObserveBoundary(t *testing.T) {
 	rr := serve(t, f.h, http.MethodGet, "/api/v1/overview", "", nil)
 	if rr.Code != http.StatusUnauthorized || decodeErrorEnvelope(t, rr).Error.Code != "unauthorized" {
 		t.Fatalf("unauthenticated overview got %d: %s", rr.Code, rr.Body)
+	}
+}
+
+func assertObserveSourceBoundary(t *testing.T) {
+	t.Helper()
+	enginePath := filepath.Join("..", "runtime", "engine", "engine.go")
+	engineFile, err := parser.ParseFile(token.NewFileSet(), enginePath, nil, 0)
+	observeOK(t, err)
+	ast.Inspect(engineFile, func(n ast.Node) bool {
+		ident, ok := n.(*ast.Ident)
+		if ok && strings.Contains(strings.ToLower(ident.Name), "triage") {
+			t.Errorf("engine.go must not contain Slice 041 triage identifier %q", ident.Name)
+		}
+		return true
+	})
+	observePath := filepath.Join("..", "runtime", "engine", "observe.go")
+	observeFile, err := parser.ParseFile(token.NewFileSet(), observePath, nil, 0)
+	observeOK(t, err)
+	owned := make(map[string]bool)
+	for _, decl := range observeFile.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			owned[d.Name.Name] = true
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					owned[s.Name.Name] = true
+				case *ast.ValueSpec:
+					for _, name := range s.Names {
+						owned[name.Name] = true
+					}
+				}
+			}
+		}
+	}
+	for _, name := range []string{"TriageAction", "triageGate", "triageGates", "triageGateKey"} {
+		if !owned[name] {
+			t.Errorf("observe.go must own %s", name)
+		}
 	}
 }
 
