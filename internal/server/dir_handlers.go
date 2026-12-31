@@ -26,9 +26,10 @@ type DirHandler struct{ cfg DirHandlerConfig }
 
 func NewDirHandler(cfg DirHandlerConfig) *DirHandler { return &DirHandler{cfg: cfg} }
 
-// RegisterDirRoutes registers the Slice 040 HTTP surface as pending stubs.
-func RegisterDirRoutes(mux *http.ServeMux) {
-	if mux == nil {
+// RegisterRoutes registers this configured handler's Slice 040 routes.
+// Route behavior is pending implementation in the next worker.
+func (h *DirHandler) RegisterRoutes(mux *http.ServeMux) {
+	if mux == nil || h == nil {
 		return
 	}
 	for _, pattern := range []string{
@@ -41,4 +42,9 @@ func RegisterDirRoutes(mux *http.ServeMux) {
 			WriteError(w, http.StatusNotImplemented, "pending_implementation", "pending implementation in next worker")
 		})
 	}
+}
+
+// RegisterDirRoutes registers the Slice 040 route surface with an empty config.
+func RegisterDirRoutes(mux *http.ServeMux) {
+	NewDirHandler(DirHandlerConfig{}).RegisterRoutes(mux)
 }
