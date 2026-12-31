@@ -951,3 +951,39 @@ func (c *Client) GetPullRequest(ctx context.Context, owner, repo string, prNumbe
 	}
 	return pr, status, nil
 }
+
+// CheckRun is a check run returned for a Git ref.
+type CheckRun struct {
+	ID          int64
+	Name        string
+	Status      string
+	Conclusion  string
+	HeadSHA     string
+	CompletedAt *time.Time
+}
+
+// PullReview is a review submitted on a pull request.
+type PullReview struct {
+	ID          int64
+	UserLogin   string
+	State       string
+	CommitID    string
+	SubmittedAt time.Time
+}
+
+// Slice 034 signature stubs let the contract tests compile before implementation.
+var errChecksReviewUnimplemented = errors.New("github: checks and reviews client not implemented")
+
+func ValidateRef(string) error { return errChecksReviewUnimplemented }
+
+func (*Client) ListOpenPullRequests(context.Context, string, string) ([]PullRequest, error) {
+	return nil, errChecksReviewUnimplemented
+}
+
+func (*Client) ListCheckRunsForRef(context.Context, string, string, string) ([]CheckRun, bool, error) {
+	return nil, false, errChecksReviewUnimplemented
+}
+
+func (*Client) ListPullReviews(context.Context, string, string, int64) ([]PullReview, bool, error) {
+	return nil, false, errChecksReviewUnimplemented
+}
