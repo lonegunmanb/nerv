@@ -387,11 +387,12 @@ func (e *Engine) startUnitCollectors(ctx context.Context, unit *loadedUnit) ([]s
 	started := make([]string, 0, len(unit.plan.Signals))
 	for _, signalNode := range unit.plan.Signals {
 		spec := spi.CollectorSpec{
-			ID:         unit.unitID + ":" + signalNode.Address,
-			Provider:   unit.providerName(signalNode.Provider),
-			SignalType: signalNode.TypeName,
-			Execution:  signalNode.Execution,
-			Guarantee:  spi.DeliveryEvent,
+			ID:           unit.unitID + ":" + signalNode.Address,
+			Provider:     unit.providerName(signalNode.Provider),
+			SignalType:   signalNode.TypeName,
+			PollInterval: time.Duration(signalNode.PollIntervalNS),
+			Execution:    signalNode.Execution,
+			Guarantee:    spi.DeliveryEvent,
 		}
 		sink := e.collectorSink(unit.unitID)
 		if err := e.cfg.Collectors.Start(ctx, spec, sink); err != nil {

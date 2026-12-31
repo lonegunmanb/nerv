@@ -2123,8 +2123,8 @@ func testAssembly(t *testing.T) {
 
 func assertGitHubSchemas(t *testing.T, provider plugin.Provider, reg *lang.SchemaRegistry) {
 	t.Helper()
-	if provider.Name() != "github" || len(provider.Schemas()) != 2 {
-		t.Fatal("expected the GitHub provider to export exactly two schemas")
+	if provider.Name() != "github" || len(provider.Schemas()) != 6 {
+		t.Fatal("expected the GitHub provider to export exactly six schemas")
 	}
 	for _, tc := range []struct {
 		kind               lang.BlockKind
@@ -2133,6 +2133,7 @@ func assertGitHubSchemas(t *testing.T, provider plugin.Provider, reg *lang.Schem
 	}{
 		{lang.KindSignal, signalType, []string{"repo"}, nil},
 		{lang.KindReflex, actionType, []string{"issue_number", "body"}, []string{"repo", "origin_id"}},
+		{lang.KindReflex, "github_merge_pr", []string{"pr_number", "expected_head_sha"}, []string{"repo", "merge_method", "verify_labels", "commit_title", "commit_message", "base_url"}},
 	} {
 		schema, ok := reg.Lookup(tc.kind, tc.name)
 		if !ok || schema.Kind != tc.kind || schema.TypeName != tc.name || schema.Provider != "github" || schema.Execution != spi.ExecutionPureNetworkIO {

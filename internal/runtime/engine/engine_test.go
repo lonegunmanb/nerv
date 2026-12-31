@@ -46,6 +46,23 @@ const (
 	repeat     = 12 * time.Hour
 )
 
+func TestEngine_CollectorSpecCarriesConfiguredPollInterval(t *testing.T) {
+	source := fmt.Sprintf(strings.Replace(engineRules, statusSignal, `signal "fixture_status" "run" { poll_interval = "37ms" }
+`, 1), "")
+	plan, path := compilePlan(t, source)
+	if len(plan.Signals) != 1 || plan.Signals[0].PollIntervalNS != int64(37*time.Millisecond) {
+		t.Fatalf("compiled signal interval = %+v", plan.Signals)
+	}
+	collectors := &collectorLog{}
+	st := store.NewMemStore()
+	t.Cleanup(func() { must(t, st.Close()) })
+	e := newEngine(t, engine.EngineConfig{Store: st, Collectors: collectors, Runner: localRunner(t, &effectsLog{}), Now: epoch})
+	must(t, e.LoadUnit(t.Context(), unitA, path, plan))
+	if len(collectors.specs) != 1 || collectors.specs[0].PollInterval != 37*time.Millisecond {
+		t.Fatalf("collector specs = %+v, want PollInterval 37ms", collectors.specs)
+	}
+}
+
 func TestEngine_Adversarial(t *testing.T) {
 	// Probe 1: RepeatAndPoison and ReminderRollback cover rearm, stale preconditions, and failed dispatch rollback.
 	// Probe 2: UnitIsolation collides gate addresses, event IDs, and a resource key containing a pipe.
@@ -635,6 +652,7 @@ func testReminderErrorBatch(t *testing.T, s store.Store) {
 
 type collectorLog struct {
 	started, stopped []string
+	specs            []spi.CollectorSpec
 	active           map[string]bool
 	failID           string
 	fault            error
@@ -650,6 +668,7 @@ func (h *collectorLog) Start(_ context.Context, spec spi.CollectorSpec, sink spi
 		return fmt.Errorf("invalid or duplicate collector start: %s", spec.ID)
 	}
 	h.started = append(h.started, spec.ID)
+	h.specs = append(h.specs, spec)
 	if spec.ID == h.failID {
 		return h.fault
 	}

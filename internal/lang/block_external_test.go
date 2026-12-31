@@ -1,6 +1,8 @@
 package lang_test
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -736,6 +738,39 @@ reflex "fixture_action" "with_typed_params" {
 		{address: "task.github_skill_draft.long", provider: "provider.github", on: "signal.github_issue_event.incoming", timeout: 121 * time.Second, attrs: draftBusiness},
 		{address: "task.github_skill_draft.unset", provider: "provider.github", on: "signal.github_issue_event.incoming", attrs: draftBusiness},
 	})
+}
+
+func TestExternalSignal_PollIntervalAndReflexSecretCredential(t *testing.T) {
+	t.Parallel()
+	reg := externalRegistry(t)
+	comment := externalSchema(lang.KindReflex, "github", "github_fixture_action", externalAttr("repo", cty.String),
+		externalAttr("issue_number", cty.Number), externalAttr("body", cty.String), externalAttr("token_ref", cty.String))
+	comment.Idempotency = spi.IdempotencyIdempotent
+	registerExternalSchema(t, reg, comment)
+	src := `signal "github_issue_event" "incoming" {
+  repo = "demo/repo"
+  poll_interval = "37ms"
+}
+reflex "github_fixture_action" "reply" {
+  on = signal.github_issue_event.incoming
+  repo = "demo/repo"
+  issue_number = self.event.number
+  body = "ack"
+  token_ref = secret.github_pat.ref
+}`
+	loaded, providers := loadExternalFixture(t, src, 2)
+	ext, diags := lang.DecodeExternalBlocks(loaded.Blocks, providers, reg)
+	if diags.HasErrors() || len(ext.Signals) != 1 || ext.Signals[0].PollInterval != 37*time.Millisecond || !ext.Signals[0].PollIntervalSet {
+		t.Fatalf("decoded poll interval = %+v, diagnostics=%s", ext.Signals, diags)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "factory.nerv.hcl"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, planDiags, err := lang.CompileDir(t.Context(), dir, reg, lang.ValidateOptions{})
+	if err != nil || planDiags.HasErrors() || plan == nil || len(plan.Signals) != 1 || plan.Signals[0].PollIntervalNS != int64(37*time.Millisecond) {
+		t.Fatalf("compile signal poll interval and reflex secret reference: plan=%+v diagnostics=%s err=%v", plan, planDiags, err)
+	}
 }
 
 func TestExternalBlocks_Adversarial(t *testing.T) {
