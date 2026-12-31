@@ -289,3 +289,30 @@ func scanUnitRecord(scanner rowScanner) (store.UnitRecord, error) {
 func normalizeStoreTime(t time.Time) time.Time {
 	return t.UTC().Truncate(time.Microsecond)
 }
+
+var errSQLiteDirectoryPending = errors.New("local: SQLite directory support pending implementation")
+
+// DirectoryStore stubs for the Slice 038 contract tests.
+func (*SQLiteStore) UpsertDirectory(context.Context, store.DirectoryRecord) error {
+	return errSQLiteDirectoryPending
+}
+
+func (*SQLiteStore) GetDirectory(context.Context, string) (store.DirectoryRecord, bool, error) {
+	return store.DirectoryRecord{}, false, errSQLiteDirectoryPending
+}
+
+func (*SQLiteStore) ListDirectories(context.Context) ([]store.DirectoryRecord, error) {
+	return nil, errSQLiteDirectoryPending
+}
+
+func (*SQLiteStore) UpsertGrant(context.Context, store.DirectoryGrant) error {
+	return errSQLiteDirectoryPending
+}
+
+func (*SQLiteStore) DeleteGrant(context.Context, string, store.PrincipalType, string) error {
+	return errSQLiteDirectoryPending
+}
+
+func (*SQLiteStore) ListGrants(context.Context, string) ([]store.DirectoryGrant, error) {
+	return nil, errSQLiteDirectoryPending
+}

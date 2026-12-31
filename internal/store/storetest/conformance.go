@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,10 @@ func RunStoreConformance(t *testing.T, openFn OpenStoreFunc) {
 			tc.run(t, s)
 		})
 	}
+	t.Run("DirectoryAndGrantLifecycle", func(t *testing.T) {
+		t.Parallel()
+		directoryAndGrantLifecycle(t, openFn)
+	})
 	t.Run("ColdRestartPersistence", func(t *testing.T) {
 		t.Parallel()
 		s, reopen := openFn(t)
@@ -115,7 +120,7 @@ func unitLifecycle(t *testing.T, s store.Store) {
 
 	first := unitFixture("zeta")
 	wantError(t, "insert unit", s.UpsertUnit(ctx, first), nil)
-	wantUnit(t, s, normalizedUnit(first))
+	wantLegacyUnit(t, s, normalizedUnit(first))
 	second := unitFixture("alpha")
 	wantError(t, "insert sibling unit", s.UpsertUnit(ctx, second), nil)
 	updated := first
@@ -126,24 +131,24 @@ func unitLifecycle(t *testing.T, s store.Store) {
 	wantError(t, "upsert existing unit", s.UpsertUnit(ctx, updated), nil)
 	updated.CreatedAt = first.CreatedAt
 	updated = normalizedUnit(updated)
-	wantUnit(t, s, updated)
+	wantLegacyUnit(t, s, updated)
 
 	at := fixtureTime().Add(3 * time.Hour)
 	wantError(t, "archive active unit", s.ArchiveUnit(ctx, first.UnitID, "first reason", at), nil)
 	archivedAt := utcMicro(at)
 	updated.Status, updated.RetireReason, updated.ArchivedAt, updated.UpdatedAt = store.UnitStatusArchived, "first reason", &archivedAt, archivedAt
-	wantUnit(t, s, updated)
+	wantLegacyUnit(t, s, updated)
 	wantError(t, "repeat archive", s.ArchiveUnit(ctx, first.UnitID, "replacement reason", at.Add(time.Hour)), nil)
-	wantUnit(t, s, updated)
-	wantUnits(t, s, []store.UnitRecord{normalizedUnit(second), updated})
+	wantLegacyUnit(t, s, updated)
+	wantLegacyUnits(t, s, []store.UnitRecord{normalizedUnit(second), updated})
 
 	// An upsert is distinct from an idempotent archive: it can replace or clear ArchivedAt.
 	replacement := updated
 	replacement.ArchivedAt = ptr(at.Add(2 * time.Hour))
 	wantError(t, "upsert archived unit", s.UpsertUnit(ctx, replacement), nil)
-	wantUnit(t, s, normalizedUnit(replacement))
+	wantLegacyUnit(t, s, normalizedUnit(replacement))
 	wantError(t, "upsert active record over archived record", s.UpsertUnit(ctx, first), nil)
-	wantUnit(t, s, normalizedUnit(first))
+	wantLegacyUnit(t, s, normalizedUnit(first))
 }
 
 func reminderUpsertAndDueOrder(t *testing.T, s store.Store) {
@@ -202,8 +207,8 @@ func coldRestartPersistence(t *testing.T, s store.Store, reopen func(*testing.T)
 	wantError(t, "upsert durable reminder", reminderErr, nil)
 	wantError(t, "upsert future reminder", futureErr, nil)
 	wantActors(t, s, actorType, []string{id})
-	wantUnits(t, s, []store.UnitRecord{normalizedUnit(u)})
-	wantUnit(t, s, normalizedUnit(u))
+	wantLegacyUnits(t, s, []store.UnitRecord{normalizedUnit(u)})
+	wantLegacyUnit(t, s, normalizedUnit(u))
 	wantDue(t, s, utcMicro(r.DueAt), r)
 	wantDue(t, s, utcMicro(future.DueAt), r, future)
 
@@ -211,7 +216,7 @@ func coldRestartPersistence(t *testing.T, s store.Store, reopen func(*testing.T)
 	wantError(t, "try to rearchive persisted unit", s.ArchiveUnit(ctx, id, "changed", fixtureTime()), nil)
 	s = reopen(t)
 	wantDue(t, s, future.DueAt, future)
-	wantUnit(t, s, normalizedUnit(u))
+	wantLegacyUnit(t, s, normalizedUnit(u))
 	wantCursor(t, s, id, cursor)
 	wantState(t, actor(t, s, actorType, id), key, "committed")
 }
@@ -256,7 +261,7 @@ func checkCancellation(t *testing.T, s store.Store) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { wantError(t, tc.name, tc.call(), context.Canceled) })
 	}
-	wantUnits(t, s, []store.UnitRecord{})
+	wantLegacyUnits(t, s, []store.UnitRecord{})
 	wantDue(t, s, r.DueAt)
 	wantError(t, "commit any leaked staged operations", m.Save(ctx), nil)
 	wantStateAbsent(t, actor(t, s, "gate", id), "key")
@@ -291,7 +296,7 @@ func checkValidation(t *testing.T, s store.Store) {
 		t.Run(tc.name, func(t *testing.T) { wantError(t, tc.name, tc.call(), store.ErrInvalidArgument) })
 	}
 	checkRecordValidation(t, s, u, r)
-	wantUnits(t, s, []store.UnitRecord{normalizedUnit(u)})
+	wantLegacyUnits(t, s, []store.UnitRecord{normalizedUnit(u)})
 	wantDue(t, s, r.DueAt, r)
 }
 
@@ -411,22 +416,43 @@ func wantCursor(t *testing.T, s store.Store, id, want string) {
 	equal(t, "cursor "+id, got, want)
 }
 
-func wantUnit(t *testing.T, s store.Store, want store.UnitRecord) {
+func getUnit(t *testing.T, s store.Store, id string) store.UnitRecord {
 	t.Helper()
-	got, found, err := s.GetUnit(t.Context(), want.UnitID)
-	wantError(t, "get unit "+want.UnitID, err, nil)
-	equal(t, "unit found "+want.UnitID, found, true)
-	equal(t, "unit "+want.UnitID, got, want)
-	if want.ArchivedAt != nil {
-		equal(t, "archived time "+want.UnitID, *got.ArchivedAt, *want.ArchivedAt)
-	}
+	got, found, err := s.GetUnit(t.Context(), id)
+	wantError(t, "get unit "+id, err, nil)
+	equal(t, "unit found "+id, found, true)
+	return got
 }
 
-func wantUnits(t *testing.T, s store.Store, want []store.UnitRecord) {
+// Legacy cases check every field they exercised before Slice 038. The Slice 038
+// cases compare complete records, including the directory and visibility defaults.
+func legacyUnitFields(u store.UnitRecord) store.UnitRecord {
+	u.DirPath, u.Visibility = "", ""
+	return u
+}
+
+func wantLegacyUnit(t *testing.T, s store.Store, want store.UnitRecord) {
+	t.Helper()
+	equal(t, "legacy unit "+want.UnitID, legacyUnitFields(getUnit(t, s, want.UnitID)), want)
+}
+
+func wantLegacyUnits(t *testing.T, s store.Store, want []store.UnitRecord) {
 	t.Helper()
 	got, err := s.ListUnits(t.Context())
 	wantError(t, "list units", err, nil)
-	equal(t, "unit list", got, want)
+	if got != nil {
+		legacy := make([]store.UnitRecord, len(got))
+		for i, u := range got {
+			legacy[i] = legacyUnitFields(u)
+		}
+		got = legacy
+	}
+	equal(t, "legacy unit list", got, want)
+}
+
+func wantUnit(t *testing.T, s store.Store, want store.UnitRecord) {
+	t.Helper()
+	equal(t, "unit "+want.UnitID, getUnit(t, s, want.UnitID), want)
 }
 
 func wantDue(t *testing.T, s store.Store, cutoff time.Time, records ...store.ReminderRecord) {
@@ -453,4 +479,525 @@ func wantError(t *testing.T, operation string, got, want error) {
 	if !errors.Is(got, want) {
 		t.Fatalf("%s: error = %v, want %v", operation, got, want)
 	}
+}
+
+func directoryAndGrantLifecycle(t *testing.T, openFn OpenStoreFunc) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T, store.Store)
+	}{
+		{"RootAndDirectories", directoryLifecycle},
+		{"GrantKeysAndOrder", directoryGrantLifecycle},
+		{"Validation", directoryValidation},
+		{"CancellationAndAliasIsolation", directoryFaultAndAliasIsolation},
+		{"UnitDirectoryFields", unitDirectoryFields},
+		{"ArchiveUnitWithDirectoryMetadata", unitArchiveDirectoryFields},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := openFn(t)
+			tc.run(t, s)
+		})
+	}
+	t.Run("ColdRestart", func(t *testing.T) {
+		s, reopen := openFn(t)
+		if reopen == nil {
+			t.Skip("backend does not support reopen")
+		}
+		coldRestartDirectories(t, s, reopen)
+	})
+}
+
+func directoryLifecycle(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	root, found, rootErr := s.GetDirectory(ctx, " \t")
+	initial, initialErr := s.ListDirectories(ctx)
+	_, missing, missingErr := s.GetDirectory(ctx, "/missing")
+	empty, emptyErr := s.ListGrants(ctx, "/")
+
+	zeta := directoryFixture("/zeta", store.VisibilityPublic)
+	alpha := directoryFixture("/alpha", store.VisibilityInternal)
+	child := directoryFixture("/alpha/sub", store.VisibilityPublic)
+	insertZeta := s.UpsertDirectory(ctx, zeta)
+	insertAlpha := s.UpsertDirectory(ctx, alpha)
+	insertChild := s.UpsertDirectory(ctx, child)
+	updated := alpha
+	updated.Path, updated.Visibility, updated.VaultFence = ` \alpha\ `, store.VisibilityPrivate, true
+	updated.CreatedAt, updated.UpdatedAt = alpha.CreatedAt.Add(time.Hour), alpha.UpdatedAt.Add(time.Hour)
+	updated.ArchivedAt = ptr(updated.UpdatedAt.Add(time.Minute))
+	var updateErr error
+	t.Run("SiblingWrites", func(t *testing.T) {
+		t.Run("Directory", func(t *testing.T) {
+			t.Parallel()
+			updateErr = s.UpsertDirectory(t.Context(), updated)
+		})
+		t.Run("Cursor", func(t *testing.T) {
+			t.Parallel()
+			wantError(t, "save cursor with same ID as directory path", s.SaveCursor(t.Context(), alpha.Path, "kept"), nil)
+		})
+	})
+	wantCursor(t, s, alpha.Path, "kept")
+	all, listErr := s.ListDirectories(ctx)
+	got, updatedFound, getErr := s.GetDirectory(ctx, ` \alpha\ `)
+
+	if directoryStub(rootErr) {
+		// PENDING_IMPL: seed root, canonicalize both paths, preserve CreatedAt, and sort directories.
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, "get default root", rootErr, nil)
+	equal(t, "root found", found, true)
+	wantRoot(t, root)
+	wantError(t, "list initial directories", initialErr, nil)
+	equal(t, "initial directory list", initial, []store.DirectoryRecord{root})
+	wantError(t, "get missing directory", missingErr, nil)
+	equal(t, "missing directory found", missing, false)
+	wantError(t, "list empty root grants", emptyErr, nil)
+	equal(t, "empty grants are non-nil", empty, []store.DirectoryGrant{})
+	wantError(t, "insert zeta", insertZeta, nil)
+	wantError(t, "insert alpha", insertAlpha, nil)
+	wantError(t, "insert child", insertChild, nil)
+	wantError(t, "replace alpha using equivalent path", updateErr, nil)
+	updated.Path, updated.CreatedAt = alpha.Path, alpha.CreatedAt
+	wantError(t, "get updated directory", getErr, nil)
+	equal(t, "updated directory found", updatedFound, true)
+	equal(t, "updated directory", got, normalizedDirectory(updated))
+	wantError(t, "list directories after upsert", listErr, nil)
+	equal(t, "directories in path order", all, []store.DirectoryRecord{
+		root, normalizedDirectory(updated), normalizedDirectory(child), normalizedDirectory(zeta),
+	})
+
+	updated.ArchivedAt = nil
+	wantError(t, "clear directory archive timestamp", s.UpsertDirectory(ctx, updated), nil)
+	wantDirectory(t, s, normalizedDirectory(updated))
+}
+
+func directoryGrantLifecycle(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	const dir, sibling, shared = "/ops", "/ops2", "same '雪'"
+	seedDir := s.UpsertDirectory(ctx, directoryFixture(dir, store.VisibilityPrivate))
+	seedSibling := s.UpsertDirectory(ctx, directoryFixture(sibling, store.VisibilityPrivate))
+	agent := grantFixture(dir, store.PrincipalAgent, shared, store.RoleViewer)
+	user := grantFixture(dir, store.PrincipalUser, shared, store.RoleOwner)
+	other := grantFixture(dir, store.PrincipalUser, "alpha", store.RoleViewer)
+	outside := grantFixture(sibling, store.PrincipalAgent, shared, store.RoleOwner)
+	var seedErrors []error
+	for _, g := range []store.DirectoryGrant{user, outside, other, agent} {
+		seedErrors = append(seedErrors, s.UpsertGrant(ctx, g))
+	}
+	updated := agent
+	updated.DirPath, updated.Role, updated.CreatedAt = ` \ops\ `, store.RoleOperator, agent.CreatedAt.Add(time.Hour)
+	updateErr := s.UpsertGrant(ctx, updated)
+	before, beforeErr := s.ListGrants(ctx, "/ops/")
+	deleteErr := s.DeleteGrant(ctx, `\ops\`, agent.PrincipalType, agent.PrincipalID)
+	repeatDeleteErr := s.DeleteGrant(ctx, dir, agent.PrincipalType, agent.PrincipalID)
+	if directoryStub(updateErr) {
+		// PENDING_IMPL: the full grant key isolates siblings, and upsert retains the original timestamp.
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, "seed grant directory", seedDir, nil)
+	wantError(t, "seed sibling directory", seedSibling, nil)
+	for _, err := range seedErrors {
+		wantError(t, "seed grant", err, nil)
+	}
+	wantError(t, "change role using equivalent path", updateErr, nil)
+	wantError(t, "list before deletion via equivalent path", beforeErr, nil)
+	agent.Role = store.RoleOperator
+	equal(t, "grant order and conflict CreatedAt", before, normalizedGrants(agent, other, user))
+	wantError(t, "delete exact grant via equivalent path", deleteErr, nil)
+	wantError(t, "delete absent grant idempotently", repeatDeleteErr, nil)
+	wantGrants(t, s, dir, other, user)
+	wantGrants(t, s, sibling, outside)
+}
+
+func directoryValidation(t *testing.T, s store.Store) {
+	t.Run("ValidRecords", func(t *testing.T) {
+		dir := directoryFixture("/valid", store.VisibilityPrivate)
+		g := grantFixture(dir.Path, store.PrincipalUser, "valid", store.RoleOwner)
+		dirErr, grantErr := dir.Validate(), g.Validate()
+		if directoryStub(dirErr) && directoryStub(grantErr) {
+			// PENDING_IMPL: valid directory and grant records pass validation.
+			t.Skip("pending implementation in next worker")
+		}
+		wantError(t, "validate good directory", dirErr, nil)
+		wantError(t, "validate good grant", grantErr, nil)
+	})
+	t.Run("Directory", func(t *testing.T) { validateDirectories(t, s) })
+	t.Run("Grant", func(t *testing.T) { validateGrants(t, s) })
+	t.Run("UnitFields", func(t *testing.T) { validateUnitDirectoryFields(t, s) })
+}
+
+func validateDirectories(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	base := directoryFixture("/valid", store.VisibilityInternal)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*store.DirectoryRecord)
+	}{
+		{"RelativePath", func(r *store.DirectoryRecord) { r.Path = "valid" }},
+		{"MissingVisibility", func(r *store.DirectoryRecord) { r.Visibility = "" }},
+		{"UnknownVisibility", func(r *store.DirectoryRecord) { r.Visibility = "hidden" }},
+		{"ZeroCreatedAt", func(r *store.DirectoryRecord) { r.CreatedAt = time.Time{} }},
+		{"ZeroUpdatedAt", func(r *store.DirectoryRecord) { r.UpdatedAt = time.Time{} }},
+		{"ZeroArchivedAt", func(r *store.DirectoryRecord) { r.ArchivedAt = ptr(time.Time{}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := base
+			tc.mutate(&bad)
+			validateErr := bad.Validate()
+			writeErr := s.UpsertDirectory(ctx, bad)
+			if directoryStub(validateErr) && directoryStub(writeErr) {
+				// PENDING_IMPL: reject invalid directory records through validation and persistence.
+				t.Skip("pending implementation in next worker")
+			}
+			wantError(t, "validate invalid directory", validateErr, store.ErrInvalidArgument)
+			wantError(t, "write invalid directory", writeErr, store.ErrInvalidArgument)
+			_, found, err := s.GetDirectory(ctx, base.Path)
+			wantError(t, "look up rejected directory", err, nil)
+			equal(t, "invalid write did not create a directory", found, false)
+		})
+	}
+	t.Run("RootArchive", func(t *testing.T) { rootArchiveAliases(t, s) })
+}
+
+func rootArchiveAliases(t *testing.T, s store.Store) {
+	root, beforeFound, beforeErr := s.GetDirectory(t.Context(), "/")
+	for _, tc := range []struct {
+		name   string
+		path   string
+		vis    store.Visibility
+		fenced bool
+	}{
+		{"Literal", "/", store.VisibilityPrivate, true},
+		{"Trimmed", " / ", store.VisibilityPublic, true},
+		{"Omitted", "", store.VisibilityPrivate, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := directoryFixture(tc.path, tc.vis)
+			bad.VaultFence, bad.ArchivedAt = tc.fenced, ptr(bad.UpdatedAt.Add(time.Minute))
+			validateErr := bad.Validate()
+			afterValidation, validationFound, validationReadErr := s.GetDirectory(t.Context(), "/")
+			writeErr := s.UpsertDirectory(t.Context(), bad)
+			after, found, afterErr := s.GetDirectory(t.Context(), "/")
+			if directoryStub(beforeErr) && directoryStub(validateErr) && directoryStub(validationReadErr) &&
+				directoryStub(writeErr) && directoryStub(afterErr) {
+				// PENDING_IMPL: every canonical spelling of root rejects archive and leaves every field unchanged.
+				t.Skip("pending implementation in next worker")
+			}
+			wantError(t, "read root before archive", beforeErr, nil)
+			equal(t, "root before archive found", beforeFound, true)
+			wantRoot(t, root)
+			wantError(t, "validate root archive", validateErr, store.ErrInvalidArgument)
+			wantError(t, "read root after validation", validationReadErr, nil)
+			equal(t, "root after validation found", validationFound, true)
+			equal(t, "root after failed validation", afterValidation, root)
+			wantError(t, "reject root archive", writeErr, store.ErrInvalidArgument)
+			wantError(t, "read root after archive", afterErr, nil)
+			equal(t, "root after archive found", found, true)
+			equal(t, "root after failed archive", after, root)
+		})
+	}
+}
+
+func validateGrants(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	base := grantFixture("/", store.PrincipalUser, "valid", store.RoleViewer)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*store.DirectoryGrant)
+	}{
+		{"BadPath", func(g *store.DirectoryGrant) { g.DirPath = "/a//" }},
+		{"BadType", func(g *store.DirectoryGrant) { g.PrincipalType = "service" }},
+		{"MissingType", func(g *store.DirectoryGrant) { g.PrincipalType = "" }},
+		{"BlankID", func(g *store.DirectoryGrant) { g.PrincipalID = " \t\n" }},
+		{"BadRole", func(g *store.DirectoryGrant) { g.Role = "admin" }},
+		{"MissingRole", func(g *store.DirectoryGrant) { g.Role = "" }},
+		{"ZeroCreatedAt", func(g *store.DirectoryGrant) { g.CreatedAt = time.Time{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := base
+			tc.mutate(&bad)
+			validateErr, writeErr := bad.Validate(), s.UpsertGrant(ctx, bad)
+			if directoryStub(validateErr) && directoryStub(writeErr) {
+				// PENDING_IMPL: validate all grant fields before writing.
+				t.Skip("pending implementation in next worker")
+			}
+			wantError(t, "validate invalid grant", validateErr, store.ErrInvalidArgument)
+			wantError(t, "write invalid grant", writeErr, store.ErrInvalidArgument)
+			wantGrants(t, s, "/")
+		})
+	}
+	t.Run("InvalidPathAndDeleteKey", func(t *testing.T) {
+		seedErr := s.UpsertGrant(ctx, base)
+		_, _, getErr := s.GetDirectory(ctx, "/a//")
+		_, listErr := s.ListGrants(ctx, "/a//")
+		badPath := s.DeleteGrant(ctx, "/a//", base.PrincipalType, base.PrincipalID)
+		badType := s.DeleteGrant(ctx, base.DirPath, "", base.PrincipalID)
+		blankID := s.DeleteGrant(ctx, base.DirPath, base.PrincipalType, " \t")
+		if directoryStub(getErr) {
+			// PENDING_IMPL: reject malformed read paths and every malformed delete key.
+			t.Skip("pending implementation in next worker")
+		}
+		wantError(t, "seed grant to detect accidental deletion", seedErr, nil)
+		wantError(t, "get directory with invalid path", getErr, store.ErrInvalidArgument)
+		wantError(t, "list grants with invalid path", listErr, store.ErrInvalidArgument)
+		wantError(t, "delete grant with invalid path", badPath, store.ErrInvalidArgument)
+		wantError(t, "delete grant with invalid type", badType, store.ErrInvalidArgument)
+		wantError(t, "delete grant with blank principal ID", blankID, store.ErrInvalidArgument)
+		wantGrants(t, s, base.DirPath, base)
+	})
+}
+
+func directoryFaultAndAliasIsolation(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	dir := directoryFixture("/vault", store.VisibilityPrivate)
+	dir.VaultFence = true
+	dir.ArchivedAt = ptr(dir.UpdatedAt.Add(time.Minute))
+	wantDir := normalizedDirectory(dir)
+	g := grantFixture(dir.Path, store.PrincipalUser, "keeper", store.RoleOwner)
+	seedDir := s.UpsertDirectory(ctx, dir)
+	seedGrant := s.UpsertGrant(ctx, g)
+	*dir.ArchivedAt = fixtureTime().Add(2 * time.Hour)
+	before, beforeFound, beforeErr := s.GetDirectory(ctx, dir.Path)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	dirtyDir := directoryFixture(dir.Path, store.VisibilityPublic)
+	dirtyGrant := g
+	dirtyGrant.Role = store.RoleViewer
+	updateDirErr := s.UpsertDirectory(canceled, dirtyDir)
+	updateGrantErr := s.UpsertGrant(canceled, dirtyGrant)
+	deleteErr := s.DeleteGrant(canceled, dir.Path, g.PrincipalType, g.PrincipalID)
+	_, _, getErr := s.GetDirectory(canceled, dir.Path)
+	_, dirsErr := s.ListDirectories(canceled)
+	_, grantsErr := s.ListGrants(canceled, dir.Path)
+
+	if directoryStub(seedDir) && directoryStub(seedGrant) {
+		// PENDING_IMPL: canceled operations preserve the committed records; input and output aliases cannot mutate state.
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, "seed archived directory", seedDir, nil)
+	wantError(t, "seed durable grant", seedGrant, nil)
+	wantError(t, "get directory after mutating input", beforeErr, nil)
+	equal(t, "archived directory found", beforeFound, true)
+	equal(t, "input pointer was copied", before, wantDir)
+	*before.ArchivedAt = fixtureTime()
+	wantDirectory(t, s, wantDir)
+
+	listed, err := s.ListDirectories(ctx)
+	wantError(t, "list directories for alias probe", err, nil)
+	equal(t, "directory count", len(listed), 2)
+	equal(t, "listed archived directory", listed[1], wantDir)
+	*listed[1].ArchivedAt = fixtureTime()
+	listed[1] = store.DirectoryRecord{Path: "/injected"}
+	listedAgain, err := s.ListDirectories(ctx)
+	wantError(t, "list after slice mutation", err, nil)
+	equal(t, "list returns an independent slice", listedAgain[1:], []store.DirectoryRecord{wantDir})
+	wantDirectory(t, s, wantDir)
+
+	grants, err := s.ListGrants(ctx, dir.Path)
+	wantError(t, "list grants for alias probe", err, nil)
+	normalized := g
+	normalized.CreatedAt = utcMicro(g.CreatedAt)
+	equal(t, "original grant before list mutation", grants, []store.DirectoryGrant{normalized})
+	grants[0] = store.DirectoryGrant{PrincipalID: "injected"}
+	for _, err := range []error{updateDirErr, updateGrantErr, deleteErr, getErr, dirsErr, grantsErr} {
+		wantError(t, "reject directory operation with canceled context", err, context.Canceled)
+	}
+	wantGrants(t, s, dir.Path, g)
+}
+
+func unitDirectoryFields(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	legacy := unitFixture("old-style")
+	wantError(t, "write legacy-style unit", s.UpsertUnit(ctx, legacy), nil)
+	gotLegacy, legacyFound, legacyErr := s.GetUnit(ctx, legacy.UnitID)
+	wantError(t, "read legacy-style unit", legacyErr, nil)
+	equal(t, "legacy-style unit found", legacyFound, true)
+	equal(t, "legacy-style unit ID", gotLegacy.UnitID, legacy.UnitID)
+
+	dir := directoryFixture("/ops", store.VisibilityInternal)
+	seedDir := s.UpsertDirectory(ctx, dir)
+	u := unitFixture("explicit")
+	u.DirPath, u.Visibility = ` \ops\ `, store.VisibilityPublic
+	writeErr := s.UpsertUnit(ctx, u)
+	got, found, readErr := s.GetUnit(ctx, u.UnitID)
+	listed, listErr := s.ListUnits(ctx)
+	if directoryStub(seedDir) && gotLegacy.DirPath == "" {
+		// PENDING_IMPL: store unit metadata in GetUnit and ListUnits and default an omitted directory to root.
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, "write unit directory", seedDir, nil)
+	wantError(t, "write explicit unit metadata", writeErr, nil)
+	wantError(t, "read explicit unit metadata", readErr, nil)
+	wantError(t, "list explicit unit metadata", listErr, nil)
+	equal(t, "explicit unit found", found, true)
+	u.DirPath, legacy.DirPath = dir.Path, "/"
+	equal(t, "unit with canonical metadata", got, normalizedUnit(u))
+	equal(t, "legacy-style unit with defaults", gotLegacy, normalizedUnit(legacy))
+	equal(t, "both units retain metadata in list", listed, []store.UnitRecord{normalizedUnit(u), normalizedUnit(legacy)})
+
+	u.DirPath, u.Visibility = "", ""
+	wantError(t, "clear unit metadata via upsert", s.UpsertUnit(ctx, u), nil)
+	u.DirPath = "/"
+	wantUnit(t, s, normalizedUnit(u))
+}
+
+func unitArchiveDirectoryFields(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	dir := directoryFixture("/ops", store.VisibilityInternal)
+	seedErr := s.UpsertDirectory(ctx, dir)
+	u := unitFixture("retired-in-ops")
+	u.DirPath, u.Visibility = dir.Path, store.VisibilityPrivate
+	wantError(t, "write unit with private visibility", s.UpsertUnit(ctx, u), nil)
+	before := getUnit(t, s, u.UnitID)
+	const reason = "retired from ops"
+	at := fixtureTime().Add(4 * time.Hour)
+	wantError(t, "archive unit with explicit directory metadata", s.ArchiveUnit(ctx, u.UnitID, reason, at), nil)
+	got := getUnit(t, s, u.UnitID)
+	listed, err := s.ListUnits(ctx)
+	wantError(t, "list archived unit", err, nil)
+	archived := u
+	archived.Status, archived.RetireReason, archived.UpdatedAt, archived.ArchivedAt = store.UnitStatusArchived, reason, at, &at
+	archived = normalizedUnit(archived)
+	equal(t, "archive updates status, timestamps and reason", legacyUnitFields(got), legacyUnitFields(archived))
+	if directoryStub(seedErr) {
+		// PENDING_IMPL: ArchiveUnit leaves explicit directory metadata intact in both unit readers.
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, "seed unit directory", seedErr, nil)
+	equal(t, "unit has explicit directory metadata before archive", before, normalizedUnit(u))
+	equal(t, "get archived unit with directory metadata", got, archived)
+	equal(t, "list archived unit with directory metadata", listed, []store.UnitRecord{archived})
+}
+
+func validateUnitDirectoryFields(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	u := unitFixture("keep")
+	wantError(t, "seed unit", s.UpsertUnit(ctx, u), nil)
+	for _, tc := range []struct {
+		name string
+		path string
+		vis  store.Visibility
+	}{
+		{"BadPath", "/ops//", store.VisibilityPublic},
+		{"BadVisibility", "/", "hidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := u
+			bad.DirPath, bad.Visibility, bad.PlanRevision = tc.path, tc.vis, "must not replace"
+			_, _, rootErr := s.GetDirectory(ctx, "/")
+			validateErr, writeErr := bad.Validate(), s.UpsertUnit(ctx, bad)
+			if directoryStub(rootErr) && validateErr == nil && writeErr == nil {
+				// PENDING_IMPL: invalid directory fields are rejected before a unit replacement becomes visible.
+				t.Skip("pending implementation in next worker")
+			}
+			wantError(t, "validate unit directory fields", validateErr, store.ErrInvalidArgument)
+			wantError(t, "write invalid unit metadata", writeErr, store.ErrInvalidArgument)
+			want := normalizedUnit(u)
+			want.DirPath = "/"
+			wantUnit(t, s, want)
+		})
+	}
+}
+
+func coldRestartDirectories(t *testing.T, s store.Store, reopen func(*testing.T) store.Store) {
+	ctx := t.Context()
+	dir := directoryFixture("/vault", store.VisibilityPrivate)
+	dir.VaultFence, dir.ArchivedAt = true, ptr(dir.UpdatedAt.Add(time.Minute))
+	g := grantFixture(dir.Path, store.PrincipalUser, "owner/'雪'", store.RoleOwner)
+	root, rootFound, rootErr := s.GetDirectory(ctx, "/")
+	rootUpdate := root
+	rootUpdate.Visibility, rootUpdate.UpdatedAt = store.VisibilityPublic, utcMicro(fixtureTime())
+	rootUpdateErr := s.UpsertDirectory(ctx, rootUpdate)
+	dirErr, grantErr := s.UpsertDirectory(ctx, dir), s.UpsertGrant(ctx, g)
+	u := unitFixture("durable-in-vault")
+	u.DirPath, u.Visibility = dir.Path, store.VisibilityInternal
+	wantError(t, "store durable unit", s.UpsertUnit(ctx, u), nil)
+	s = reopen(t)
+	gotDir, found, getDirErr := s.GetDirectory(ctx, dir.Path)
+	gotGrants, listErr := s.ListGrants(ctx, dir.Path)
+	if directoryStub(dirErr) && directoryStub(grantErr) {
+		// PENDING_IMPL: a fresh handle reads the same root, directory, grant and unit metadata from durable storage.
+		t.Skip("pending implementation in next worker")
+	}
+	wantError(t, "read initial root", rootErr, nil)
+	equal(t, "initial root found", rootFound, true)
+	wantError(t, "update root before reopen", rootUpdateErr, nil)
+	wantError(t, "write durable directory", dirErr, nil)
+	wantError(t, "write durable grant", grantErr, nil)
+	wantError(t, "get directory after reopen", getDirErr, nil)
+	equal(t, "directory found after reopen", found, true)
+	equal(t, "directory after reopen", gotDir, normalizedDirectory(dir))
+	wantError(t, "read grants after reopen", listErr, nil)
+	g.CreatedAt = utcMicro(g.CreatedAt)
+	equal(t, "grants after reopen", gotGrants, []store.DirectoryGrant{g})
+	wantDirectory(t, s, rootUpdate)
+	wantUnit(t, s, normalizedUnit(u))
+
+	at := utcMicro(fixtureTime().Add(4 * time.Hour))
+	wantError(t, "archive sibling unit without replacing directory fields", s.ArchiveUnit(ctx, u.UnitID, "retired", at), nil)
+	wantError(t, "delete persisted grant", s.DeleteGrant(ctx, dir.Path, g.PrincipalType, g.PrincipalID), nil)
+	s = reopen(t)
+	wantGrants(t, s, dir.Path)
+	wantDirectory(t, s, normalizedDirectory(dir))
+	wantDirectory(t, s, rootUpdate)
+	u.Status, u.RetireReason, u.UpdatedAt, u.ArchivedAt = store.UnitStatusArchived, "retired", at, &at
+	wantUnit(t, s, normalizedUnit(u))
+}
+
+func directoryFixture(path string, vis store.Visibility) store.DirectoryRecord {
+	at := fixtureTime()
+	return store.DirectoryRecord{Path: path, Visibility: vis, CreatedAt: at, UpdatedAt: at.Add(time.Minute)}
+}
+
+func grantFixture(path string, typ store.PrincipalType, id string, role store.Role) store.DirectoryGrant {
+	return store.DirectoryGrant{DirPath: path, PrincipalType: typ, PrincipalID: id, Role: role, CreatedAt: fixtureTime()}
+}
+
+func normalizedDirectory(d store.DirectoryRecord) store.DirectoryRecord {
+	d.CreatedAt, d.UpdatedAt = utcMicro(d.CreatedAt), utcMicro(d.UpdatedAt)
+	if d.ArchivedAt != nil {
+		d.ArchivedAt = ptr(utcMicro(*d.ArchivedAt))
+	}
+	return d
+}
+
+func wantDirectory(t *testing.T, s store.DirectoryStore, want store.DirectoryRecord) {
+	t.Helper()
+	got, found, err := s.GetDirectory(t.Context(), want.Path)
+	wantError(t, "get directory "+want.Path, err, nil)
+	equal(t, "directory found "+want.Path, found, true)
+	equal(t, "directory "+want.Path, got, want)
+}
+
+func wantRoot(t *testing.T, root store.DirectoryRecord) {
+	t.Helper()
+	equal(t, "root path", root.Path, "/")
+	equal(t, "root visibility", root.Visibility, store.VisibilityInternal)
+	equal(t, "root fence off", root.VaultFence, false)
+	equal(t, "root is not archived", root.ArchivedAt, nil)
+	for _, timestamp := range []time.Time{root.CreatedAt, root.UpdatedAt} {
+		equal(t, "root timestamp is populated", timestamp.IsZero(), false)
+		equal(t, "root timestamp is UTC microseconds", timestamp, utcMicro(timestamp))
+	}
+}
+
+func wantGrants(t *testing.T, s store.DirectoryStore, path string, records ...store.DirectoryGrant) {
+	t.Helper()
+	got, err := s.ListGrants(t.Context(), path)
+	wantError(t, "list grants at "+path, err, nil)
+	equal(t, "grants at "+path, got, normalizedGrants(records...))
+}
+
+func normalizedGrants(records ...store.DirectoryGrant) []store.DirectoryGrant {
+	want := make([]store.DirectoryGrant, 0, len(records))
+	for _, g := range records {
+		g.CreatedAt = utcMicro(g.CreatedAt)
+		want = append(want, g)
+	}
+	return want
+}
+
+// directoryStub identifies the test-author placeholders without hiding other errors.
+func directoryStub(err error) bool {
+	return err != nil && strings.HasSuffix(err.Error(), "directory support pending implementation")
 }

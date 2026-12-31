@@ -38,6 +38,8 @@ type UnitRecord struct {
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 	ArchivedAt   *time.Time `json:"archived_at,omitempty"`
+	DirPath      string     `json:"dir_path"`
+	Visibility   Visibility `json:"visibility,omitempty"`
 }
 
 func (u UnitRecord) Validate() error {
@@ -123,11 +125,78 @@ type ReminderStore interface {
 	ListDueReminders(ctx context.Context, now time.Time) ([]ReminderRecord, error)
 }
 
+// Visibility controls who can read a directory or unit.
+type Visibility string
+
+const (
+	VisibilityPublic   Visibility = "public"
+	VisibilityInternal Visibility = "internal"
+	VisibilityPrivate  Visibility = "private"
+)
+
+// PrincipalType distinguishes user and agent grants.
+type PrincipalType string
+
+const (
+	PrincipalUser  PrincipalType = "user"
+	PrincipalAgent PrincipalType = "agent"
+)
+
+// Role represents the permission level of a grant.
+type Role string
+
+const (
+	RoleViewer   Role = "viewer"
+	RoleOperator Role = "operator"
+	RoleOwner    Role = "owner"
+)
+
+// DirectoryRecord stores a directory's default visibility and inheritance fence.
+type DirectoryRecord struct {
+	Path       string     `json:"path"`
+	Visibility Visibility `json:"visibility"`
+	VaultFence bool       `json:"vault_fence"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ArchivedAt *time.Time `json:"archived_at,omitempty"`
+}
+
+// DirectoryGrant is keyed by directory path, principal type, and principal ID.
+type DirectoryGrant struct {
+	DirPath       string        `json:"dir_path"`
+	PrincipalType PrincipalType `json:"principal_type"`
+	PrincipalID   string        `json:"principal_id"`
+	Role          Role          `json:"role"`
+	CreatedAt     time.Time     `json:"created_at"`
+}
+
+// DirectoryStore persists directories and their grants.
+type DirectoryStore interface {
+	UpsertDirectory(ctx context.Context, rec DirectoryRecord) error
+	GetDirectory(ctx context.Context, path string) (DirectoryRecord, bool, error)
+	// ListDirectories returns a non-nil slice sorted by path.
+	ListDirectories(ctx context.Context) ([]DirectoryRecord, error)
+	UpsertGrant(ctx context.Context, grant DirectoryGrant) error
+	DeleteGrant(ctx context.Context, dirPath string, pType PrincipalType, pID string) error
+	// ListGrants returns a non-nil slice sorted by principal type, then principal ID.
+	ListGrants(ctx context.Context, dirPath string) ([]DirectoryGrant, error)
+}
+
+var errDirectoryPending = errors.New("store: directory support pending implementation")
+
+// NormalizeDirPath returns the canonical absolute directory path.
+func NormalizeDirPath(string) (string, error) { return "", errDirectoryPending }
+
+func (DirectoryRecord) Validate() error { return errDirectoryPending }
+
+func (DirectoryGrant) Validate() error { return errDirectoryPending }
+
 type Store interface {
 	StateStore
 	CursorStore
 	UnitStore
 	ReminderStore
+	DirectoryStore
 	Driver() string
 	Close() error
 }

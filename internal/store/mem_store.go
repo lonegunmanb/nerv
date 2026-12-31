@@ -440,3 +440,26 @@ func normalizeReminderRecord(rec ReminderRecord) ReminderRecord {
 	rec.UpdatedAt = normalizeTime(rec.UpdatedAt)
 	return rec
 }
+
+// DirectoryStore stubs for the Slice 038 contract tests.
+func (*MemStore) UpsertDirectory(context.Context, DirectoryRecord) error {
+	return errDirectoryPending
+}
+
+func (*MemStore) GetDirectory(context.Context, string) (DirectoryRecord, bool, error) {
+	return DirectoryRecord{}, false, errDirectoryPending
+}
+
+func (*MemStore) ListDirectories(context.Context) ([]DirectoryRecord, error) {
+	return nil, errDirectoryPending
+}
+
+func (*MemStore) UpsertGrant(context.Context, DirectoryGrant) error { return errDirectoryPending }
+
+func (*MemStore) DeleteGrant(context.Context, string, PrincipalType, string) error {
+	return errDirectoryPending
+}
+
+func (*MemStore) ListGrants(context.Context, string) ([]DirectoryGrant, error) {
+	return nil, errDirectoryPending
+}
