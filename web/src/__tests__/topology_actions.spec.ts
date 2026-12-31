@@ -98,8 +98,7 @@ describe('Slice 044 topology and actions / Adversarial', () => {
       ROW_GAP: 88, ROW_STRIDE: 164, CORRIDOR_MARGIN: 36, BUS_LANE_GAP: 24, CHAMFER: 8, GATE_PORT_GAP: 14 })
   })
 
-  // PENDING_IMPL: node placement and deterministic Sugiyama ordering.
-  it.skip('uses all five semantic columns, full box gaps and input-order-independent placement', () => {
+  it('uses all five semantic columns, full box gaps and input-order-independent placement', () => {
     const input = [...nodes, node('no-input-b', 'neuron'), node('no-input-a', 'neuron')]
     const result = layout(input, edges)
     assertBoxes(result, input)
@@ -108,8 +107,7 @@ describe('Slice 044 topology and actions / Adversarial', () => {
     expect(layout(input.slice().reverse(), edges.slice().reverse()).positions).toEqual(result.positions)
   })
 
-  // PENDING_IMPL: occupied and empty corridors, same-column routing, ordered gate ports and feedback lanes.
-  it.skip('routes around full boxes with ordered gate entrances and independent bottom lanes', () => {
+  it('routes around full boxes with ordered gate entrances and independent bottom lanes', () => {
     const result = layout(nodes, edges, fixturePositions)
     assertBoxes(result, nodes)
     assertPolylines(result, edges)
@@ -181,8 +179,7 @@ describe('Slice 044 topology and actions / Adversarial', () => {
     expect(lanes[2] - lanes[1]).toBeGreaterThanOrEqual(24)
   })
 
-  // PENDING_IMPL: empty skipped columns use the standard direct forward route.
-  it.skip('keeps cross-column routing finite and direct when the skipped columns are empty', () => {
+  it('keeps cross-column routing finite and direct when the skipped columns are empty', () => {
     const input = [node('only-signal', 'signal'), node('only-reflex', 'reflex')]
     const links = [edge('only-signal', 'only-reflex')]
     const result = layout(input, links)
@@ -193,8 +190,7 @@ describe('Slice 044 topology and actions / Adversarial', () => {
     expect(points.at(-1)!.x - points[0].x).toBeGreaterThanOrEqual(980)
   })
 
-  // PENDING_IMPL: forward and reverse barycenters reorder aligned lanes rather than just sorting IDs.
-  it.skip('aligns inverted pairs in both passes without crossing', () => {
+  it('aligns inverted pairs in both passes without crossing', () => {
     const input = [node('signal-a', 'signal'), node('signal-z', 'signal'),
       node('gate-a', 'gate'), node('gate-z', 'gate'), node('timeout-a', 'timeout'), node('timeout-z', 'timeout')]
     const links = [edge('signal-a', 'gate-z'), edge('signal-z', 'gate-a'),
@@ -209,8 +205,7 @@ describe('Slice 044 topology and actions / Adversarial', () => {
     expect(anchored.positions.get('signal-z')!.y).toBeLessThan(anchored.positions.get('signal-a')!.y)
   })
 
-  // PENDING_IMPL: each sweep uses the mean of all neighbors, independent of input order.
-  it.skip('orders both sweeps by mean rank when the first or minimum neighbor would reverse the order', () => {
+  it('orders both sweeps by mean rank when the first or minimum neighbor would reverse the order', () => {
     for (const direction of ['forward', 'reverse'] as const) {
       const forward = direction === 'forward'
       const anchors = Array.from({ length: 4 }, (_, i) => node(`fixed-${i}`, forward ? 'signal' : 'timeout'))
@@ -229,8 +224,7 @@ describe('Slice 044 topology and actions / Adversarial', () => {
     }
   })
 
-  // PENDING_IMPL: preserve off-grid coordinates and reuse only slots freed by deleted IDs.
-  it.skip('freezes exactly across refresh and X-Ray and fills the first unoccupied integer slots', () => {
+  it('freezes exactly across refresh and X-Ray and fills the first unoccupied integer slots', () => {
     const first = [node('old-z', 'signal'), node('old-a', 'signal'), node('gate', 'gate')]
     const saved = new Map([
       ['old-z', { x: 0, y: 0 }], ['old-a', { x: 0, y: 328.25 }], ['gate', { x: 380.125, y: 100.5 }],
@@ -589,8 +583,7 @@ describe('Slice 044 browser contracts', () => {
     expect(wire.calls(`${api}/whoami`)).toHaveLength(1)
   })
 
-  // PENDING_IMPL: routes visibly touch the actual SVG glyph contours, independently of layout boxes.
-  it.skip('anchors fan-in and all return routes on the drawn glyphs without going through them', async () => {
+  it('anchors fan-in and all return routes on the drawn glyphs without going through them', async () => {
     mockWire({ contour: true })
     const app = await open({ path: '/topology', query: { unit: publicUnit } })
     const positions = transforms(app)
@@ -620,8 +613,7 @@ describe('Slice 044 browser contracts', () => {
     }
   })
 
-  // PENDING_IMPL: directory tree, source tabs and read-only token rendering with unchanged SVG coordinates.
-  it.skip('opens same-named root and module HCL inside the selected unit tree', async () => {
+  it('opens same-named root and module HCL inside the selected unit tree', async () => {
     const wire = mockWire()
     const app = await open({ path: '/topology', query: { unit: publicUnit } })
     expect(wire.calls(dirs).length).toBeGreaterThan(0)
@@ -652,8 +644,7 @@ describe('Slice 044 browser contracts', () => {
     expect(transforms(app)).toEqual(before)
   })
 
-  // PENDING_IMPL: a live insert changes a fresh layout; the mounted view must carry positions until the unit changes.
-  it.skip('keeps existing SVG coordinates through live insertion, X-Ray and inspector changes, then resets for a new unit', async () => {
+  it('keeps existing SVG coordinates through live insertion, X-Ray and inspector changes, then resets for a new unit', async () => {
     const wire = mockWire({ freeze: true })
     const app = await open({ path: '/topology', query: { unit: publicUnit } })
     const before = transforms(app)
@@ -709,8 +700,7 @@ describe('Slice 044 browser contracts', () => {
     expect(switched).toEqual(new Map([[earlySignal, { x: 0, y: 0 }], [sharedSignal, { x: 0, y: 164 }]]))
   })
 
-  // PENDING_IMPL: a direct X-Ray link recovers when its public unit vanishes after discovery.
-  it.skip('clears the missing topology unit and instance after a post-discovery 404', async () => {
+  it('clears the missing topology unit and instance after a post-discovery 404', async () => {
     const wire = mockWire({ vanishingUnit: true })
     const app = await open({ path: '/topology', query: { unit: siblingUnit, instance } })
     expect(wire.calls(topology(siblingUnit)).at(-1)?.url.searchParams.get('instance')).toBe(instance)
@@ -726,8 +716,7 @@ describe('Slice 044 browser contracts', () => {
     expect(app.find(nodeGroup(gate)).exists()).toBe(true)
   })
 
-  // PENDING_IMPL: a late owner topology response is discarded even when transport cancellation loses the race.
-  it.skip('removes displayed vault source on a pruned viewpoint switch and ignores an in-flight owner refresh', async () => {
+  it('removes displayed vault source on a pruned viewpoint switch and ignores an in-flight owner refresh', async () => {
     const wire = mockWire()
     const app = await open({ path: '/topology', query: { unit: privateUnit, instance } })
     const branch = await expandUnit(app, privateUnit, vault)
@@ -758,8 +747,7 @@ describe('Slice 044 browser contracts', () => {
     expect(wire.calls(triage, 'POST')).toHaveLength(0)
   })
 
-  // PENDING_IMPL: grouped tabs and counts are computed from a scope-only actions response.
-  it.skip('filters all action groups locally, with exact badge counts and no status query', async () => {
+  it('filters all action groups locally, with exact badge counts and no status query', async () => {
     const wire = mockWire()
     const app = await open('/actions')
     await selectActionScope(app, dir, publicUnit)
@@ -787,8 +775,7 @@ describe('Slice 044 browser contracts', () => {
     expect(wire.calls(actions).every(c => !c.url.searchParams.has('status'))).toBe(true)
   })
 
-  // PENDING_IMPL: the real clear controls lift one filter at a time and recompute all local group counts.
-  it.skip('clears the unit and directory scopes and includes descendant actions in the parent scope', async () => {
+  it('clears the unit and directory scopes and includes descendant actions in the parent scope', async () => {
     const wire = mockWire()
     const app = await open('/actions')
     const readScope = () => wire.calls(actions).at(-1)!.url.searchParams
@@ -820,8 +807,7 @@ describe('Slice 044 browser contracts', () => {
     expect(wire.calls(actions).every(c => !c.url.searchParams.has('status'))).toBe(true)
   })
 
-  // PENDING_IMPL: an action scope can 404 after the unit was listed as readable.
-  it.skip('recovers from a scoped actions 404 for a public unit that disappeared after discovery', async () => {
+  it('recovers from a scoped actions 404 for a public unit that disappeared after discovery', async () => {
     const wire = mockWire({ vanishingUnit: true })
     const app = await open('/actions')
     await selectActionScope(app, dir, siblingUnit)
@@ -834,8 +820,7 @@ describe('Slice 044 browser contracts', () => {
     expect(actionIDs(app)).toEqual(snapshots.map(a => a.operation_id).sort())
   })
 
-  // PENDING_IMPL: changing viewpoint invalidates the selected action and its draft, even with late owner reads.
-  it.skip.each(['open draft', 'late scope response'] as const)('clears vault triage on a pruned viewpoint switch (%s)', async scenario => {
+  it.each(['open draft', 'late scope response'] as const)('clears vault triage on a pruned viewpoint switch (%s)', async scenario => {
     const wire = mockWire()
     const app = await open('/actions')
     await selectActionScope(app, vault, privateUnit)
@@ -870,8 +855,7 @@ describe('Slice 044 browser contracts', () => {
     expect(wire.calls(triage, 'POST')).toHaveLength(0)
   })
 
-  // PENDING_IMPL: use directory/unit discovery for production-shaped actions and fail closed without a mapping.
-  it.skip.each([{ viewer: true, id: operation }, { viewer: false, id: orphanAction.operation_id }])(
+  it.each([{ viewer: true, id: operation }, { viewer: false, id: orphanAction.operation_id }])(
     'shows guidance but no decisions without permission or a resolvable unit ($id)', async ({ viewer, id }) => {
       const wire = mockWire({ viewer, orphan: !viewer })
       const app = await open('/actions')
@@ -888,8 +872,7 @@ describe('Slice 044 browser contracts', () => {
     },
   )
 
-  // PENDING_IMPL: give operators decision criteria and audit history, while gating controls by action phase.
-  it.skip('shows distinct decision criteria for UNKNOWN and historical audit for ineligible actions', async () => {
+  it('shows distinct decision criteria for UNKNOWN and historical audit for ineligible actions', async () => {
     const wire = mockWire()
     const app = await open('/actions')
     await selectActionScope(app, dir, publicUnit)
@@ -921,8 +904,7 @@ describe('Slice 044 browser contracts', () => {
     expect(wire.calls(triage, 'POST')).toHaveLength(0)
   })
 
-  // PENDING_IMPL: when optional technical fields are supplied, expose them only inside folded trace.
-  it.skip('keeps supplied trace data exclusively inside the collapsed technical section', async () => {
+  it('keeps supplied trace data exclusively inside the collapsed technical section', async () => {
     mockWire({ trace: true })
     const app = await open('/actions')
     await click(app, opRow(operation))
@@ -942,8 +924,7 @@ describe('Slice 044 browser contracts', () => {
     expect(inspector.text()).toContain(guidance.trigger_summary)
   })
 
-  // PENDING_IMPL: revoked actions cannot force retry, and all decisions require exact ID and a trimmed audit reason.
-  it.skip('blocks revoked retry and sends exactly the confirmed decision and audit fields', async () => {
+  it('blocks revoked retry and sends exactly the confirmed decision and audit fields', async () => {
     const wire = mockWire()
     const app = await open('/actions')
     const inspector = () => app.get('[data-testid="inspector"]')
@@ -979,8 +960,7 @@ describe('Slice 044 browser contracts', () => {
       operation_id: operation, confirm_operation_id: operation, decision: 'confirm_succeeded', reason: '核实远端' })
   })
 
-  // PENDING_IMPL: each of the other operator controls maps to its own decision enum.
-  it.skip('maps abort and force retry to distinct confirmed wire decisions', async () => {
+  it('maps abort and force retry to distinct confirmed wire decisions', async () => {
     for (const [label, decision] of [['标记中止', 'abort'], ['强制单次补发', 'force_retry']]) {
       const wire = mockWire()
       const app = await open('/actions')

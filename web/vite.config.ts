@@ -1,11 +1,26 @@
 import vue from '@vitejs/plugin-vue'
+import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 
+const distDir = fileURLToPath(new URL('../internal/webui/dist/', import.meta.url))
+
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue(),
+    {
+      name: 'nerv-dist-rgignore',
+      apply: 'build',
+      closeBundle() {
+        writeFileSync(resolve(distDir, '.rgignore'), '!bundle/\n!bundle/**\n')
+      },
+    },
+  ],
   build: {
     outDir: '../internal/webui/dist',
     emptyOutDir: true,
+    assetsDir: 'bundle',
   },
   server: {
     proxy: {

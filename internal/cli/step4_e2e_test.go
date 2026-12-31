@@ -287,7 +287,12 @@ func step4AssertSPA(t *testing.T, d *step4Daemon) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/", "/topology", "/actions", "/directories"} {
+	root := d.get(t, "/", false)
+	root.expect(t, http.StatusOK, "text/html")
+	if !bytes.Equal(root.body, index) || root.header.Get("Location") != "" {
+		t.Fatal("/ did not serve the embedded SPA directly")
+	}
+	for _, path := range []string{"/topology", "/actions", "/directories"} {
 		r := d.get(t, path, false)
 		r.expect(t, http.StatusOK, "text/html")
 		if !bytes.Equal(r.body, index) || r.header.Get("Location") != "" {
@@ -295,23 +300,47 @@ func step4AssertSPA(t *testing.T, d *step4Daemon) {
 		}
 	}
 	step4NotFound(t, d.get(t, "/api/v1/does-not-exist", false))
-	t.Run("built SPA asset is served byte for byte", func(t *testing.T) {
-		// PENDING_IMPL: run with the Vite bundle embedded instead of the no-Node placeholder.
-		script := regexp.MustCompile(`<script[^>]+src="(/assets/[^" ]+\.js)"`).FindSubmatch(index)
-		if len(script) == 0 && bytes.Contains(index, []byte("NERV WebUI is not built")) {
-			t.Skip("pending implementation in next worker")
+	t.Run("every built SPA JS and CSS asset is served byte for byte", func(t *testing.T) {
+		references := regexp.MustCompile(`(?i)\b(?:src|href)\s*=\s*["']([^"']+)["']`).FindAllStringSubmatch(string(root.body), -1)
+		type asset struct {
+			path      string
+			mediaType string
 		}
-		if len(script) != 2 {
-			t.Fatal("built SPA index did not reference a JS asset")
+		var assets []asset
+		seenByType := map[string]int{}
+		for _, reference := range references {
+			path := reference[1]
+			if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+				continue
+			}
+			if i := strings.IndexAny(path, "?#"); i >= 0 {
+				path = path[:i]
+			}
+			var mediaType string
+			switch strings.ToLower(filepath.Ext(path)) {
+			case ".js":
+				mediaType = "text/javascript"
+			case ".css":
+				mediaType = "text/css"
+			default:
+				continue
+			}
+			assets = append(assets, asset{path: path, mediaType: mediaType})
+			seenByType[mediaType]++
 		}
-		path := string(script[1])
-		expected, err := fs.ReadFile(dist, strings.TrimPrefix(path, "/"))
-		if err != nil {
-			t.Fatal(err)
+		if seenByType["text/javascript"] == 0 || seenByType["text/css"] == 0 {
+			t.Fatalf("served SPA index must reference local JS and CSS assets, got %q", root.body)
 		}
-		actual := d.get(t, path, false)
-		if actual.status != http.StatusOK || !bytes.Equal(actual.body, expected) || len(expected) == 0 {
-			t.Fatalf("%s did not serve the embedded JavaScript bytes (HTTP %d)", path, actual.status)
+		for _, asset := range assets {
+			expected, err := fs.ReadFile(dist, strings.TrimPrefix(asset.path, "/"))
+			if err != nil || len(expected) == 0 {
+				t.Fatalf("built SPA asset %s is missing from the embedded dist: %v", asset.path, err)
+			}
+			actual := d.get(t, asset.path, false)
+			actual.expect(t, http.StatusOK, asset.mediaType)
+			if !bytes.Equal(actual.body, expected) {
+				t.Fatalf("%s did not serve the embedded %s bytes byte for byte", asset.path, asset.mediaType)
+			}
 		}
 	})
 }
