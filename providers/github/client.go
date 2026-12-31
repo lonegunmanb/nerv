@@ -1196,7 +1196,9 @@ type MergePRResult struct {
 	Message string `json:"message"`
 }
 
-// MergePullRequest is a fail-closed placeholder for the Slice 035 merge client.
+// MergePullRequest sends GitHub's conditional merge request. The expected head
+// SHA is always included in the wire body so the operation cannot become an
+// unconditional merge.
 func (c *Client) MergePullRequest(ctx context.Context, owner, repo string, prNumber int64, req MergePRRequest) (MergePRResult, int, error) {
 	if _, _, err := ValidateRepo(owner + "/" + repo); err != nil {
 		return MergePRResult{}, 0, err
@@ -1214,5 +1216,34 @@ func (c *Client) MergePullRequest(ctx context.Context, owner, repo string, prNum
 	if method != "merge" && method != "squash" && method != "rebase" {
 		return MergePRResult{}, 0, errors.New("github: invalid merge method")
 	}
-	return MergePRResult{}, 0, errors.New("github: MergePullRequest pending Slice 035 implementation")
+	u := *c.baseURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) + "/pulls/" + strconv.FormatInt(prNumber, 10) + "/merge"
+	u.RawQuery = ""
+	body, err := json.Marshal(struct {
+		SHA           string `json:"sha"`
+		MergeMethod   string `json:"merge_method"`
+		CommitTitle   string `json:"commit_title,omitempty"`
+		CommitMessage string `json:"commit_message,omitempty"`
+	}{req.ExpectedHeadSHA, method, req.CommitTitle, req.CommitMessage})
+	if err != nil {
+		return MergePRResult{}, 0, errors.New("github: encode merge request")
+	}
+	resp, err := c.do(ctx, requestSpec{method: http.MethodPut, url: &u, body: body})
+	status := resp.status
+	if resp.status != 0 {
+		if _, statusErr := c.checkStatus(resp); statusErr != nil {
+			return MergePRResult{}, status, statusErr
+		}
+	}
+	if err != nil {
+		return MergePRResult{}, status, err
+	}
+	if resp.status != http.StatusOK {
+		return MergePRResult{}, status, &statusError{StatusCode: resp.status}
+	}
+	var result MergePRResult
+	if err := json.Unmarshal(resp.body, &result); err != nil {
+		return MergePRResult{}, status, fmt.Errorf("github: decode merge response: %w", err)
+	}
+	return result, status, nil
 }
