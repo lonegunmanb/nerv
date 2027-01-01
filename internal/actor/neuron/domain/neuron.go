@@ -67,7 +67,7 @@ type NeuronDecision struct {
 	Kind              NeuronDecisionKind `json:"kind"`
 	Potential         float64            `json:"potential"`
 	CooldownRemaining time.Duration      `json:"cooldown_remaining,omitempty"`
-	TopEvidence       []EvidenceLineage  `json:"top_evidence,omitempty"`
+	TopEvidence       []EvidenceLineage  `json:"top_evidence"`
 }
 
 // NeuronState is the pure value state of a neuron actor.

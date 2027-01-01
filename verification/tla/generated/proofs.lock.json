@@ -6,6 +6,11 @@
       "distinct_states": 24,
       "verified_at": "2026-12-29T22:48:56Z"
     },
+    "Neuron": {
+      "fingerprint": "sha256:4d22f9febf136226ed81afa786f0bbc2a44e5d2a1644be6657ad3f39410e1f1e",
+      "distinct_states": 32,
+      "verified_at": "2027-01-01T16:45:25Z"
+    },
     "Reflex": {
       "fingerprint": "sha256:fea638b236ad6c0a5c64f49e9c0b57b1ed7c0eeff08860054047d5c317d03312",
       "distinct_states": 304,

@@ -16,6 +16,7 @@ type HandoffBoundary string
 const (
 	BoundaryGateToReflex       HandoffBoundary = "gate_to_reflex"
 	BoundaryTimeoutToReflex    HandoffBoundary = "timeout_to_reflex"
+	BoundaryNeuronToReflex     HandoffBoundary = "neuron_to_reflex"
 	BoundaryReflexToDownstream HandoffBoundary = "reflex_to_downstream"
 	BoundaryActorToSelf        HandoffBoundary = "actor_to_self"
 )
@@ -60,7 +61,7 @@ func (o OutboxEnvelope) Validate() error {
 
 func isValidHandoffBoundary(boundary HandoffBoundary) bool {
 	switch boundary {
-	case BoundaryGateToReflex, BoundaryTimeoutToReflex, BoundaryReflexToDownstream, BoundaryActorToSelf:
+	case BoundaryGateToReflex, BoundaryTimeoutToReflex, BoundaryNeuronToReflex, BoundaryReflexToDownstream, BoundaryActorToSelf:
 		return true
 	default:
 		return false

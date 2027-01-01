@@ -169,6 +169,7 @@ func TestOutboxBoundaryWireValues(t *testing.T) {
 	}{
 		{"gate_to_reflex", protocol.BoundaryGateToReflex},
 		{"timeout_to_reflex", protocol.BoundaryTimeoutToReflex},
+		{"neuron_to_reflex", protocol.BoundaryNeuronToReflex},
 		{"reflex_to_downstream", protocol.BoundaryReflexToDownstream},
 		{"actor_to_self", protocol.BoundaryActorToSelf},
 	} {
@@ -183,6 +184,8 @@ func TestOutboxBoundaryWireValues(t *testing.T) {
 				switch tc.wire {
 				case "timeout_to_reflex":
 					o.SourceActorType, o.SourceActorID = "timeout", "timeout/7"
+				case "neuron_to_reflex":
+					o.SourceActorType, o.SourceActorID = "neuron", "neuron/7"
 				case "reflex_to_downstream":
 					o.SourceActorType, o.SourceActorID = "reflex", "reflex/7"
 					o.TargetActorType, o.TargetActorID = "gate", "downstream"
