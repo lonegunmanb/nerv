@@ -1,0 +1,251 @@
+syntax = "proto3";
+
+package nerv.plugin.v1;
+
+option go_package = "github.com/lonegunmanb/nerv/pkg/plugin/rpc/proto;proto";
+
+import "google/protobuf/timestamp.proto";
+
+// ProviderService is the frozen eight-RPC wire contract between nerv and
+// out-of-process provider plugins.
+service ProviderService {
+  rpc GetMetadata(GetMetadataRequest) returns (GetMetadataResponse);
+  rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
+  rpc Poll(PollRequest) returns (PollResponse);
+  rpc ExecuteAction(ExecuteActionRequest) returns (ExecuteActionResponse);
+  rpc ReconcileAction(ReconcileActionRequest) returns (ReconcileActionResponse);
+  rpc PrepareJudge(PrepareJudgeRequest) returns (PrepareJudgeResponse);
+  rpc EvaluateJudge(EvaluateJudgeRequest) returns (EvaluateJudgeResponse);
+  rpc RunTask(RunTaskRequest) returns (RunTaskResponse);
+}
+
+message ErrorDetail {
+  string code = 1;
+  string message = 2;
+}
+
+message AttrSchema {
+  string name = 1;
+  bytes cty_type_json = 2;
+  bool required = 3;
+  bool secret_ref = 4;
+}
+
+message BlockSchema {
+  string kind = 1;
+  string provider = 2;
+  string type_name = 3;
+  string execution = 4;
+  string idempotency = 5;
+  int64 max_timeout_ns = 6;
+  map<string, AttrSchema> attributes = 7;
+  map<string, bytes> outputs = 8;
+  map<string, string> output_answers = 9;
+  string dynamic_answer_attr = 10;
+  string dynamic_answer_kind = 11;
+}
+
+message GetMetadataRequest {}
+
+message GetMetadataResponse {
+  string name = 1;
+  int32 protocol_version = 2;
+  repeated BlockSchema schemas = 3;
+  bool supports_judge = 4;
+  bool supports_task = 5;
+  repeated string config_secret_keys = 6;
+}
+
+message HealthCheckRequest {}
+
+message HealthCheckResponse {
+  bool ok = 1;
+  string message = 2;
+}
+
+message CausalEnvelope {
+  string resource_key = 1;
+  string event_id = 2;
+  string operation_id = 3;
+  string plan_revision = 4;
+  uint64 snapshot_revision = 5;
+  uint64 authz_epoch = 6;
+}
+
+message CollectorSpec {
+  string id = 1;
+  string provider = 2;
+  string signal_type = 3;
+  string execution = 4;
+  string guarantee = 5;
+  int64 poll_interval_ns = 6;
+  bytes config_json = 7;
+}
+
+message EventEnvelope {
+  string event_id = 1;
+  repeated string root_event_ids = 2;
+  string evidence_key = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+  google.protobuf.Timestamp observed_at = 5;
+  google.protobuf.Timestamp ingested_at = 6;
+  string signal_type = 7;
+  string signal_name = 8;
+  string resource_key = 9;
+  bytes payload = 10;
+  string payload_ref = 11;
+}
+
+message PollRequest {
+  CollectorSpec spec = 1;
+  string cursor = 2;
+  map<string, string> resolved_secrets = 3;
+}
+
+message PollResponse {
+  repeated EventEnvelope events = 1;
+  string next_cursor = 2;
+  int64 retry_after_ns = 3;
+}
+
+message ActionRequest {
+  CausalEnvelope causal = 1;
+  string provider = 2;
+  string action_type = 3;
+  string idempotency = 4;
+  string execution = 5;
+  int64 timeout_ns = 6;
+  bytes payload_json = 7;
+}
+
+message ActionReceipt {
+  string operation_id = 1;
+  string status = 2;
+  string remote_ref = 3;
+  string error_message = 4;
+  google.protobuf.Timestamp observed_at = 5;
+}
+
+message ExecuteActionRequest {
+  string action_type = 1;
+  bytes cfg_json = 2;
+  ActionRequest request = 3;
+  map<string, string> resolved_secrets = 4;
+}
+
+message ExecuteActionResponse {
+  ActionReceipt receipt = 1;
+}
+
+message ReconcileActionRequest {
+  string action_type = 1;
+  bytes cfg_json = 2;
+  string operation_id = 3;
+  string remote_ref = 4;
+  map<string, string> resolved_secrets = 5;
+}
+
+message ReconcileActionResponse {
+  ActionReceipt receipt = 1;
+}
+
+message JudgeRequest {
+  string operation_id = 1;
+  string provider = 2;
+  string judge_type = 3;
+  string kind = 4;
+  string model = 5;
+  string execution = 6;
+  int64 timeout_ns = 7;
+  string text = 8;
+  string criteria = 9;
+  repeated string options = 10;
+  map<string, string> questions = 11;
+  CausalEnvelope causal = 12;
+}
+
+message ProbAnswer {
+  optional double prob = 1;
+  map<string, double> probs = 2;
+}
+
+message ClassAnswer {
+  map<string, double> distribution = 1;
+  string top_label = 2;
+}
+
+message ScoreAnswer {
+  string kind = 1;
+  double value = 2;
+  double confidence = 3;
+  map<string, double> distribution = 4;
+}
+
+message JudgeAnswer {
+  ProbAnswer prob = 1;
+  ClassAnswer class = 2;
+  ScoreAnswer score = 3;
+}
+
+message JudgeResultEnvelope {
+  string operation_id = 1;
+  string model = 2;
+  string outcome = 3;
+  JudgeAnswer answer = 4;
+  string error_message = 5;
+  int64 latency_ms = 6;
+  int32 prompt_tokens = 7;
+  int32 completion_tokens = 8;
+  double cost_usd = 9;
+  google.protobuf.Timestamp observed_at = 10;
+}
+
+message PrepareJudgeRequest {
+  bytes cfg_json = 1;
+  map<string, string> resolved_secrets = 2;
+}
+
+message PrepareJudgeResponse {
+  string endpoint_trust = 1;
+  string endpoint_host = 2;
+  string judge_kind = 3;
+}
+
+message EvaluateJudgeRequest {
+  bytes cfg_json = 1;
+  JudgeRequest request = 2;
+  map<string, string> resolved_secrets = 3;
+}
+
+message EvaluateJudgeResponse {
+  JudgeResultEnvelope envelope = 1;
+}
+
+message TaskInvocation {
+  string operation_id = 1;
+  string provider = 2;
+  string task_type = 3;
+  string execution = 4;
+  int64 timeout_ns = 5;
+  bytes payload_json = 6;
+  CausalEnvelope causal = 7;
+}
+
+message TaskOutcome {
+  string operation_id = 1;
+  string status = 2;
+  bytes output_json = 3;
+  string error_message = 4;
+  google.protobuf.Timestamp observed_at = 5;
+}
+
+message RunTaskRequest {
+  string task_type = 1;
+  bytes cfg_json = 2;
+  TaskInvocation request = 3;
+  map<string, string> resolved_secrets = 4;
+}
+
+message RunTaskResponse {
+  TaskOutcome outcome = 1;
+}
