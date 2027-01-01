@@ -13,7 +13,7 @@
 1. **安全 Git 来源解析与纯 Go 拉取器（`internal/lang/modfetch/source.go`、`fetcher.go`）**：
    - 解析 `git::https://<host>/<org>/<repo>.git[//<subdir>]?ref=<tag-or-sha>`：
      - **强制安全白名单**：仅允许 `git::https://` 且必须显式固定 `?ref=<non-empty>`（严禁 `file://`、`ext::`、`http://` 明文、`git://`、`-` 开头标志注入、以及含 `..` 的越界 `subdir`！）；
-   - 引入纯 Go 零 CGo、零 `os/exec` 的 `github.com/go-git/go-git/v5` 实现窄接口 `RemoteFetcher`（支持测试期注入进程内 `FakeFetcher` 与可选 `HTTPClient` 零公网请求！），浅克隆后**仅提取目标目录内常规 `*.nerv.hcl` 文件**（剥离 `.git/`、拒绝符号链接、严守单文件 `<= 256 KiB` / 单模块 `<= 1 MiB` / `<= 64` 文件上限），原子落盘至 `<cacheDir>/modules/<canonicalKey>/`。
+   - 引入 `github.com/hashicorp/go-getter/v2`（零 CGo、不直接在 `modfetch` 中手写 `os/exec`）实现窄接口 `RemoteFetcher`（`GoGetterFetcher`，显式白名单仅启用 `getter.GitGetter`，支持测试期注入进程内 `FakeFetcher` 零公网请求！），拉取到临时目录后**仅提取目标目录内常规 `*.nerv.hcl` 文件**（剥离 `.git/`、拒绝符号链接、严守单文件 `<= 256 KiB` / 单模块 `<= 1 MiB` / `<= 64` 文件上限），原子落盘至 `<cacheDir>/modules/<canonicalKey>/`。
 2. **确定性锁文件与离线 `LockedModuleResolver`（`internal/lang/modfetch/lock.go`）**：
    - 读写 `<cacheDir>/modules.lock.json`（按 `raw_source` 字典序排列，记录 `canonical_key`、`repo_url`、`subdir`、`ref`、`commit_sha` 与对排序 `*.nerv.hcl` 计算的 LF 归一化 `content_sha256`）；
    - 实现 `lang.ModuleResolver` 的 `LockedModuleResolver`：本地 `./`/`../` 委托 `lang.LocalModuleResolver`；远程 `git::https://...` 纯离线读取 `modules.lock.json` + 重新计算缓存目录 `content_sha256`，缺失返回 `lang.ErrModuleNotInstalled`（提示执行 `nerv init`），篡改返回 `ErrModuleDigestMismatch` Fail-Closed！
@@ -22,7 +22,7 @@
    - 在 `cli.Options` 增量暴露可选 `ModuleFetcher modfetch.RemoteFetcher`，并为 `validate`/`plan`/`watch add`/`server` 统一注入 `modfetch.NewLockedModuleResolver` 离线解析器。
 
 - **绝对禁止事项**：
-  - **严禁**调用 `os/exec` 执行外部 `git` 命令（必须纯 Go `go-git/v5`，零 CGo、零外部二进制依赖）；
+  - **严禁**在 `internal/lang/modfetch` 中直接调用 `os/exec` 执行外部命令（统一委托 `github.com/hashicorp/go-getter/v2` 的 `GitGetter` 白名单，严禁 `file://`/`ext::`/`http://`/`ssh://` 协议逃逸）；
   - **严禁**在 `nerv validate`/`plan`/`replay`/`watch`/`server` 期间发起任何网络拉取；
   - **严禁**在 `cmd/` 下新增第二个二进制或在单测中发起真实公网请求。
 
@@ -32,11 +32,11 @@
 
 | 操作 | 相对路径 | 包名 | 职责说明 |
 | :---: | :--- | :--- | :--- |
-| Modify | `go.mod` | — | 新增纯 Go 依赖 `github.com/go-git/go-git/v5` |
+| Modify | `go.mod` | — | 新增依赖 `github.com/hashicorp/go-getter/v2` |
 | Modify | `go.sum` | — | 同步更新依赖校验和 |
 | Create | `internal/lang/modfetch/source.go` | `modfetch` | `GitSource`、`ParseGitSource`（严格 `git::https://` + 禁内嵌凭据 + 必填 `?ref=` + 防 `subdir` 穿越）与 `CanonicalKey` |
 | Create | `internal/lang/modfetch/lock.go` | `modfetch` | `LockFile`/`LockEntry`、LF 归一化 `ComputeDirDigest` 与离线 `LockedModuleResolver`（含防缓存越界） |
-| Create | `internal/lang/modfetch/fetcher.go` | `modfetch` | `RemoteFetcher` 接口、`GoGitFetcher`（`go-git/v5` 内存库浅克隆提取）与递归 `Installer`（Windows 安全原子替换） |
+| Create | `internal/lang/modfetch/fetcher.go` | `modfetch` | `RemoteFetcher` 接口、`GoGetterFetcher`（`hashicorp/go-getter/v2` 白名单 `GitGetter` 临时目录拉取与提取）与递归 `Installer`（Windows 安全原子替换） |
 | Create | `internal/lang/modfetch/modfetch_test.go` | `modfetch_test` | 解析安全边界、篡改/越界检测、嵌套递归安装与 5 探针对抗矩阵 `TestModFetch_Adversarial` |
 | Create | `internal/cli/init.go` | `cli` | `nerv init [dir]` 子命令（`--state-dir`/`--upgrade`/`--json`，退出码 `0`/`1`/`2`） |
 | Modify | `internal/cli/root.go` | `cli` | 挂载 `init` 子命令、`Options.ModuleFetcher` 并导出共享 `buildValidateOptions(baseDir, stateDir, nib)` |
@@ -68,13 +68,13 @@
   2. 否则经 `ParseGitSource(rawSource)` 校验，查 `<stateDir>/modules.lock.json`：未命中或缓存目录不存在返回 `lang.ErrModuleNotInstalled`；命中后调用 `ComputeDirDigest(<stateDir>/modules/<key>)`，若 `digest != entry.ContentSHA256` 返回 **`ErrModuleDigestMismatch` Fail-Closed**！
   3. 仅在摘要完全匹配时返回 `lang.ResolvedModule{CanonicalKey: entry.CanonicalKey, DisplayRoot: ".nerv/modules/" + entry.CanonicalKey, BaseDir: cacheDir, Files: files}`。
 
-### 3.3 `GoGitFetcher`、`Installer` 与 `nerv init`（`fetcher.go`、`init.go`、`root.go`）
+### 3.3 `GoGetterFetcher`、`Installer` 与 `nerv init`（`fetcher.go`、`init.go`、`root.go`）
 
 - 冻结拉取器接口：`type RemoteFetcher interface { Fetch(ctx context.Context, src GitSource, dstDir string) (commitSHA string, err error) }`；
-- `GoGitFetcher`（纯 Go `github.com/go-git/go-git/v5`，零 `os/exec`、零磁盘 `.git/`）：
-  - 全程使用 `memory.NewStorage()` + `memfs.New()` 在内存完成拉取（磁盘绝不落 `.git/`！）；
-  - 解析 `src.Ref`：先匹配远端引用 `refs/tags/<ref>` 或 `refs/heads/<ref>` 以 `Depth: 1` 浅拉取；若 `src.Ref` 为 40 位十六进制 Commit SHA，执行按 Hash 回退拉取并 `CheckoutOptions{Hash: plumbing.NewHash(src.Ref)}`；
-  - 仅从 `src.Subdir` 顶层提取常规 `*.nerv.hcl` 至 `dstDir`（校验单文件 `<= 256 KiB` / 总计 `<= 1 MiB` / `<= 64` 文件，拒绝符号链接），返回小写 40 字符 `commitSHA`；
+- `GoGetterFetcher`（`github.com/hashicorp/go-getter/v2`，显式仅启用 `&getter.GitGetter{}`，禁止自动启用 `FileGetter`/`HttpGetter`/其他内置 getter，零 CGo、零直接 `os/exec`）：
+  - 构造经 `ParseGitSource` 严格白名单校验后的 `git::https://<host>/<path>.git?ref=<ref>&depth=1`（若 `src.Ref` 为 40 位 hex SHA 则省略 `depth=1` 或交由 `GitGetter` 解析提交），经 `getter.Client{Getters: []getter.Getter{&getter.GitGetter{}}}` 拉取至独立隔离临时目录 `stageDir`（`defer os.RemoveAll(stageDir)`，确保目标缓存目录绝不落 `.git/`！）；
+  - 从 `stageDir/.git`（如存在 `HEAD` / packed-refs）或拉取元数据提取 40 位小写 `commitSHA`（若 `src.Ref` 本身为 40 位 hex SHA 则校验一致；无法解析时返回显式错误或 `src.Ref` 的规范化 SHA）；
+  - 仅从 `filepath.Join(stageDir, src.Subdir)` 顶层提取常规 `*.nerv.hcl` 至 `dstDir`（校验单文件 `<= 256 KiB` / 总计 `<= 1 MiB` / `<= 64` 文件，拒绝符号链接，目标目录不含 `.git/`），返回小写 40 字符 `commitSHA`；
 - `Installer.Install(ctx, rootDir, stateDir string, upgrade bool) (LockFile, error)`：
   - 使用 `lang.LoadDirectory`（而非安装前必定失败的 `ValidateModule`！）从 `rootDir` 递归发现所有 `module` 块（跟踪 `depth <= 4` 与 `callStack` 防环，**同时穿透本地 `./`/`../` 子模块**，确保 `root -> ./local_a -> git::https://...` 一并安装！）；
   - 对每个远程 `GitSource`：若 `!upgrade` 且现有锁项 + 缓存目录摘要已完全匹配则跳过零网络请求（幂等快路径！）；否则调用 `RemoteFetcher.Fetch(ctx, src, tmpDir)` 到同盘临时目录，校验 `ComputeDirDigest` 后以 **Windows 安全原子替换** 落入 `<stateDir>/modules/<key>/`（存在旧目录时先改名备份 → 移入新目录 → 删备份，失败自动回滚恢复旧目录！）；
