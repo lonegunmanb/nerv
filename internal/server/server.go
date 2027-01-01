@@ -21,6 +21,7 @@ type ServerConfig struct {
 	Store      store.Store
 	Observer   RuntimeObserver
 	Mover      UnitMover
+	Shadow     ShadowReader
 	DBDriver   string
 	StaticFS   fs.FS
 	Now        func() time.Time
@@ -68,6 +69,10 @@ func (s *Server) buildRootMux() http.Handler {
 		Store:    s.cfg.Store,
 		Observer: s.cfg.Observer,
 	}).RegisterObserveRoutes(apiMux)
+	NewShadowHandler(ShadowHandlerConfig{
+		Store:  s.cfg.Store,
+		Shadow: s.cfg.Shadow,
+	}).RegisterShadowRoutes(apiMux)
 	notFound := func(w http.ResponseWriter, _ *http.Request) { WriteNotFound(w) }
 	apiMux.HandleFunc("/api", notFound)
 	apiMux.HandleFunc("/api/", notFound)

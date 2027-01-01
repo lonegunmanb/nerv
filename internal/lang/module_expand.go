@@ -1284,6 +1284,12 @@ func (e *moduleExpander) buildHclwriteBlock(block *golden.HclBlock, labels []str
 		if name == "provider" {
 			hasProvider = true
 		}
+		if block.Type == "judge" && name == "shadow_of" {
+			if tokens, ok := e.shadowOfTokens(rw.scope, attr.Expr); ok {
+				out.Body().SetAttributeRaw(name, tokens)
+				continue
+			}
+		}
 		expr, rewriteDiags := e.rewriteExpr(attr.Expr, rw)
 		diags = append(diags, rewriteDiags...)
 		if rewriteDiags.HasErrors() {
@@ -1314,6 +1320,19 @@ func (e *moduleExpander) buildHclwriteBlock(block *golden.HclBlock, labels []str
 		}
 	}
 	return out, diags
+}
+
+func (e *moduleExpander) shadowOfTokens(sc *expandScope, expr hcl.Expression) (hclwrite.Tokens, bool) {
+	value, ok := staticStringLiteral(expr)
+	if !ok {
+		return nil, false
+	}
+	if sc != nil {
+		if mapped, exists := sc.mangles[value]; exists {
+			value = mapped
+		}
+	}
+	return hclwrite.TokensForValue(cty.StringVal(value)), true
 }
 
 func (sc *expandScope) evalContext(each *forEachBinding) *hcl.EvalContext {

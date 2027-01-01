@@ -59,6 +59,7 @@ func CheckStaticGates(mod ValidatedModule, opts ValidateOptions) hcl.Diagnostics
 	diags = append(diags, checkOffloadGate(mod, opts)...)
 	diags = append(diags, checkSecretGate(mod)...)
 	diags = append(diags, checkMergeGate(mod)...)
+	diags = append(diags, checkShadowGate(mod)...)
 	return sortModuleDiagnostics(diags)
 }
 
@@ -831,6 +832,249 @@ func checkMergeGate(mod ValidatedModule) hcl.Diagnostics {
 		}
 	}
 	return diags
+}
+
+type shadowConsumerExpr struct {
+	owner string
+	expr  hcl.Expression
+}
+
+func checkShadowGate(mod ValidatedModule) hcl.Diagnostics {
+	shadowSet, diags := validateShadowDeclarations(mod)
+	if len(shadowSet) == 0 {
+		return diags
+	}
+	consumers := collectShadowConsumers(mod)
+	diags = append(diags, checkShadowConsumers(mod, consumers, shadowSet)...)
+	return diags
+}
+
+func validateShadowDeclarations(mod ValidatedModule) (map[string]struct{}, hcl.Diagnostics) {
+	judgesByAddr := make(map[string]ExternalBlock, len(mod.External.Judges))
+	shadowSet := make(map[string]struct{})
+	for _, judge := range mod.External.Judges {
+		addr := judge.Address()
+		judgesByAddr[addr] = judge
+		if judge.Shadow {
+			shadowSet[addr] = struct{}{}
+		}
+	}
+	var diags hcl.Diagnostics
+	for _, judge := range mod.External.Judges {
+		diags = append(diags, validateShadowJudge(mod, judge, judgesByAddr)...)
+	}
+	return shadowSet, diags
+}
+
+func validateShadowJudge(mod ValidatedModule, judge ExternalBlock, judgesByAddr map[string]ExternalBlock) hcl.Diagnostics {
+	addr := judge.Address()
+	switch {
+	case judge.Shadow && strings.TrimSpace(judge.ShadowOf) == "":
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid shadow judge",
+			fmt.Sprintf("judge %q declares shadow = true but does not provide shadow_of", addr),
+			rangePtr(nonZeroRange(judge.ShadowRange, judge.Range)),
+		)}
+	case !judge.Shadow && strings.TrimSpace(judge.ShadowOf) != "":
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid shadow judge",
+			fmt.Sprintf("judge %q declares shadow_of without shadow = true", addr),
+			rangePtr(nonZeroRange(judge.ShadowOfRange, judge.Range)),
+		)}
+	case judge.Shadow:
+		return validateShadowTarget(mod, judge, judgesByAddr)
+	default:
+		return nil
+	}
+}
+
+func validateShadowTarget(mod ValidatedModule, judge ExternalBlock, judgesByAddr map[string]ExternalBlock) hcl.Diagnostics {
+	addr := judge.Address()
+	targetAddr := judge.ShadowOf
+	if targetAddr == addr {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid shadow judge",
+			fmt.Sprintf("judge %q shadow_of must not reference itself", addr),
+			rangePtr(judge.ShadowOfRange),
+		)}
+	}
+	target, found := judgesByAddr[targetAddr]
+	if !found {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid shadow judge",
+			fmt.Sprintf("judge %q shadow_of %q must reference an existing judge in the same module", addr, targetAddr),
+			rangePtr(judge.ShadowOfRange),
+		)}
+	}
+	if target.Shadow {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid shadow judge",
+			fmt.Sprintf("judge %q shadow_of %q must reference a non-shadow primary judge", addr, targetAddr),
+			rangePtr(judge.ShadowOfRange),
+		)}
+	}
+	if mod.ModulePaths[addr] != mod.ModulePaths[targetAddr] {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid shadow judge",
+			fmt.Sprintf("judge %q shadow_of %q must reference a primary judge in the same module", addr, targetAddr),
+			rangePtr(judge.ShadowOfRange),
+		)}
+	}
+	return nil
+}
+
+func nonZeroRange(preferred, fallback hcl.Range) hcl.Range {
+	if preferred.End.Byte <= preferred.Start.Byte {
+		return fallback
+	}
+	return preferred
+}
+
+func collectShadowConsumers(mod ValidatedModule) []shadowConsumerExpr {
+	consumers := make([]shadowConsumerExpr, 0, len(mod.External.Judges)*4)
+	for _, group := range [][]ExternalBlock{
+		mod.External.Signals,
+		mod.External.Judges,
+		mod.External.Tasks,
+		mod.External.Reflexes,
+	} {
+		for _, block := range group {
+			consumers = appendExternalShadowConsumers(consumers, block)
+		}
+	}
+	consumers = append(consumers, collectKernelShadowConsumers(mod)...)
+	consumers = append(consumers, collectNervShadowConsumers(mod)...)
+	consumers = append(consumers, collectDependsOnConsumers(mod.Loaded.Blocks)...)
+	return consumers
+}
+
+func appendExternalShadowConsumers(consumers []shadowConsumerExpr, block ExternalBlock) []shadowConsumerExpr {
+	owner := block.Address()
+	consumers = append(consumers,
+		shadowConsumerExpr{owner: owner, expr: block.OnExpr},
+		shadowConsumerExpr{owner: owner, expr: block.WhenExpr},
+	)
+	if block.Require != nil {
+		consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: block.Require.Condition})
+		for _, expr := range block.Require.Unchanged {
+			consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: expr})
+		}
+	}
+	for _, name := range sortedExpressionKeys(block.Attrs) {
+		consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: block.Attrs[name]})
+	}
+	return consumers
+}
+
+func collectKernelShadowConsumers(mod ValidatedModule) []shadowConsumerExpr {
+	consumers := make([]shadowConsumerExpr, 0)
+	for _, gate := range mod.Kernel.Gates {
+		owner := gate.Address()
+		for _, slot := range gate.OnSlots {
+			consumers = append(consumers,
+				shadowConsumerExpr{owner: owner, expr: slot.FromExpr},
+				shadowConsumerExpr{owner: owner, expr: slot.KeyExpr},
+				shadowConsumerExpr{owner: owner, expr: slot.WhenExpr},
+			)
+		}
+		for _, name := range sortedExpressionKeys(gate.Merge) {
+			consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: gate.Merge[name]})
+		}
+		for _, name := range sortedExpressionKeys(gate.Derived) {
+			consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: gate.Derived[name]})
+		}
+		if gate.GC != nil {
+			consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: gate.GC.WhenExpr})
+		}
+	}
+	for _, timeout := range mod.Kernel.Timeouts {
+		consumers = append(consumers, shadowConsumerExpr{owner: timeout.Address(), expr: timeout.WhileExpr})
+	}
+	for _, neuron := range mod.Kernel.Neurons {
+		owner := neuron.Address()
+		for _, input := range neuron.Inputs {
+			consumers = append(consumers,
+				shadowConsumerExpr{owner: owner, expr: input.FromExpr},
+				shadowConsumerExpr{owner: owner, expr: input.KeyExpr},
+				shadowConsumerExpr{owner: owner, expr: input.ScoreExpr},
+				shadowConsumerExpr{owner: owner, expr: input.WhenExpr},
+				shadowConsumerExpr{owner: owner, expr: input.EvidenceKeyExpr},
+			)
+		}
+		for _, emit := range neuron.Emits {
+			for _, name := range sortedExpressionKeys(emit.Attrs) {
+				consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: emit.Attrs[name]})
+			}
+		}
+	}
+	return consumers
+}
+
+func collectNervShadowConsumers(mod ValidatedModule) []shadowConsumerExpr {
+	if mod.Nerv == nil {
+		return nil
+	}
+	consumers := make([]shadowConsumerExpr, 0, len(mod.Nerv.RetireRules)*2)
+	for _, rule := range mod.Nerv.RetireRules {
+		owner := "retire." + rule.Reason
+		consumers = append(consumers,
+			shadowConsumerExpr{owner: owner, expr: rule.OnExpr},
+			shadowConsumerExpr{owner: owner, expr: rule.WhenExpr},
+		)
+	}
+	return consumers
+}
+
+func checkShadowConsumers(mod ValidatedModule, consumers []shadowConsumerExpr, shadowSet map[string]struct{}) hcl.Diagnostics {
+	var diags hcl.Diagnostics
+	seen := make(map[string]struct{})
+	for _, consumer := range consumers {
+		if consumer.expr == nil {
+			continue
+		}
+		refs, err := collectBlockRefs(mod.Locals, consumer.expr)
+		if err != nil {
+			continue
+		}
+		for ref := range refs {
+			if _, isShadow := shadowSet[ref]; !isShadow {
+				continue
+			}
+			key := consumer.owner + "->" + ref
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			diags = append(diags, diagnosticError(
+				"Shadow judge side-effect reference",
+				fmt.Sprintf("%q must not reference shadow judge %q directly or through locals", consumer.owner, ref),
+				rangePtr(consumer.expr.Range()),
+			))
+		}
+	}
+	return diags
+}
+
+func collectDependsOnConsumers(blocks []*golden.HclBlock) []shadowConsumerExpr {
+	var consumers []shadowConsumerExpr
+	var walk func(blocks []*golden.HclBlock)
+	walk = func(blocks []*golden.HclBlock) {
+		for _, block := range blocks {
+			if block == nil || block.Block == nil {
+				continue
+			}
+			if attr, ok := block.Attributes()["depends_on"]; ok && attr != nil && attr.Expr != nil {
+				owner, hasAddress := goldenBlockOwnerAddress(block)
+				if !hasAddress {
+					owner = block.Type
+				}
+				consumers = append(consumers, shadowConsumerExpr{owner: owner, expr: attr.Expr})
+			}
+			walk(block.NestedBlocks())
+		}
+	}
+	walk(blocks)
+	return consumers
 }
 
 func checkMergeExpr(expr hcl.Expression) hcl.Diagnostics {

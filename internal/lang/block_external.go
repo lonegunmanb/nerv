@@ -29,6 +29,11 @@ type ExternalBlock struct {
 	WhenExpr          hcl.Expression
 	Model             string
 	ModelRange        hcl.Range
+	Shadow            bool
+	ShadowSet         bool
+	ShadowRange       hcl.Range
+	ShadowOf          string
+	ShadowOfRange     hcl.Range
 	Timeout           time.Duration
 	TimeoutSet        bool
 	TimeoutRange      hcl.Range
@@ -277,6 +282,14 @@ func decodeExternalKernelAttr(kind BlockKind, name string, attr *golden.HclAttri
 		if kind == KindJudge {
 			return decodeModelAttr(attr, out)
 		}
+	case "shadow":
+		if kind == KindJudge {
+			return decodeShadowAttr(attr, out)
+		}
+	case "shadow_of":
+		if kind == KindJudge {
+			return decodeShadowOfAttr(attr, out)
+		}
 	case "timeout":
 		if kind == KindTask {
 			return decodeTimeoutAttr(attr, out)
@@ -313,6 +326,43 @@ func decodeModelAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagnost
 	out.Model = value
 	out.ModelRange = attr.SrcRange
 	return nil
+}
+
+func decodeShadowAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagnostics {
+	value, ok := staticBoolLiteral(attr.Expr)
+	if !ok {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid judge shadow",
+			fmt.Sprintf("judge %q attribute \"shadow\" must be a static bool literal", out.Address()),
+			rangePtr(attr.SrcRange),
+		)}
+	}
+	out.Shadow = value
+	out.ShadowSet = true
+	out.ShadowRange = attr.SrcRange
+	return nil
+}
+
+func decodeShadowOfAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagnostics {
+	value, ok := staticStringLiteral(attr.Expr)
+	if !ok || strings.TrimSpace(value) == "" {
+		return hcl.Diagnostics{diagnosticError(
+			"Invalid judge shadow_of",
+			fmt.Sprintf("judge %q attribute \"shadow_of\" must be a non-blank static string literal", out.Address()),
+			rangePtr(attr.SrcRange),
+		)}
+	}
+	out.ShadowOf = value
+	out.ShadowOfRange = attr.SrcRange
+	return nil
+}
+
+func staticBoolLiteral(expr hcl.Expression) (bool, bool) {
+	literal, ok := unwrapParenthesesExpr(expr).(*hclsyntax.LiteralValueExpr)
+	if !ok || literal.Val.IsNull() || !literal.Val.IsKnown() || !literal.Val.Type().Equals(cty.Bool) {
+		return false, false
+	}
+	return literal.Val.True(), true
 }
 
 func decodeTimeoutAttr(attr *golden.HclAttribute, out *ExternalBlock) hcl.Diagnostics {
@@ -504,6 +554,8 @@ func isExternalNonBusinessAttr(kind BlockKind, name string) bool {
 	case "on", "when":
 		return true
 	case "model":
+		return kind == KindJudge
+	case "shadow", "shadow_of":
 		return kind == KindJudge
 	case "timeout":
 		return kind == KindTask

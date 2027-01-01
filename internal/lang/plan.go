@@ -55,6 +55,8 @@ type PlanExternalNode struct {
 	OnExpr         string               `json:"on_expr,omitempty"`
 	WhenExpr       string               `json:"when_expr,omitempty"`
 	Model          string               `json:"model,omitempty"`
+	Shadow         bool                 `json:"shadow,omitempty"`
+	ShadowOf       string               `json:"shadow_of,omitempty"`
 	TimeoutNS      int64                `json:"timeout_ns,omitempty"`
 	CooldownNS     int64                `json:"cooldown_ns,omitempty"`
 	PollIntervalNS int64                `json:"poll_interval_ns,omitempty"`
@@ -492,6 +494,8 @@ func buildPlanExternalNode(block ExternalBlock, filesByPath map[string][]byte) (
 		OnExpr:         onExpr,
 		WhenExpr:       whenExpr,
 		Model:          block.Model,
+		Shadow:         block.Shadow,
+		ShadowOf:       block.ShadowOf,
 		TimeoutNS:      timeoutNS,
 		CooldownNS:     cooldownNS,
 		PollIntervalNS: pollIntervalNS,
