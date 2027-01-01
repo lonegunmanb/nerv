@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/nerv/contracts/actors"
 	gatedomain "github.com/lonegunmanb/nerv/internal/actor/gate/domain"
 	gategen "github.com/lonegunmanb/nerv/internal/actor/gen/gate"
+	neurongen "github.com/lonegunmanb/nerv/internal/actor/gen/neuron"
 	reflexgen "github.com/lonegunmanb/nerv/internal/actor/gen/reflex"
 	timeoutgen "github.com/lonegunmanb/nerv/internal/actor/gen/timeout"
 	reflexdomain "github.com/lonegunmanb/nerv/internal/actor/reflex/domain"
@@ -30,7 +31,9 @@ import (
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/relay"
 	"github.com/lonegunmanb/nerv/internal/replay"
+	"github.com/lonegunmanb/nerv/internal/runtime/blindspot"
 	"github.com/lonegunmanb/nerv/internal/runtime/judgepool"
+	"github.com/lonegunmanb/nerv/internal/runtime/thalamus"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
 )
@@ -89,6 +92,8 @@ type EngineConfig struct {
 	JudgePool            *judgepool.Pool
 	EgressPolicy         policy.EgressPolicy
 	JudgeResolver        func(unitID, judgeAddr, provider, judgeType string) (JudgeBinding, bool)
+	Router               *thalamus.HybridRouter
+	Blindspot            *blindspot.Reservoir
 }
 
 type Engine struct {
@@ -110,6 +115,14 @@ type Engine struct {
 	gateActors    map[string]*gategen.GateActor
 	timeoutActors map[string]*timeoutgen.TimeoutActor
 	reflexActors  map[string]*reflexgen.ReflexActor
+	neuronActors  map[string]*neurongen.NeuronActor
+
+	neuronMu              sync.Mutex
+	pendingNeuronTriggers map[string]neuronTrigger
+	neuronConfigs         map[string]map[string]lang.PlanNeuronNode
+
+	passiveWakeMu     sync.Mutex
+	passiveWakeErrors map[string]error
 
 	triggerMu           sync.Mutex
 	pendingGateTriggers map[string]gateTrigger
@@ -160,6 +173,7 @@ type loadedUnit struct {
 
 	gateByAddr     map[string]lang.PlanGateNode
 	timeoutByAddr  map[string]lang.PlanTimeoutNode
+	neuronByAddr   map[string]lang.PlanNeuronNode
 	reflexByAddr   map[string]lang.PlanExternalNode
 	reflexByRising map[string][]lang.PlanExternalNode
 	reflexByTimer  map[string][]lang.PlanExternalNode
@@ -773,25 +787,29 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	}
 	judgeCtx, judgeCancel := context.WithCancel(context.Background())
 	engine := &Engine{
-		cfg:                 cfg,
-		now:                 cfg.Now,
-		scheduler:           scheduler,
-		barrier:             newInflightBarrier(),
-		units:               make(map[string]*loadedUnit),
-		gateActors:          make(map[string]*gategen.GateActor),
-		timeoutActors:       make(map[string]*timeoutgen.TimeoutActor),
-		reflexActors:        make(map[string]*reflexgen.ReflexActor),
-		pendingGateTriggers: make(map[string]gateTrigger),
-		expectedSnapshots:   make(map[expectedSnapshotKey]map[string]map[string]replay.GateSnapshot),
-		judgeSeqs:           make(map[string]uint64),
-		judgeCommittedSeqs:  make(map[judgeStateKey]uint64),
-		judgeOrderLocks:     make(map[judgeStateKey]chan struct{}),
-		judgeWriteLocks:     make(map[judgeStateKey]chan struct{}),
-		judgeCtx:            judgeCtx,
-		judgeCancel:         judgeCancel,
-		judgeGate:           newJudgeTaskGate(),
-		drainSem:            make(chan struct{}, 1),
-		cutoverSems:         make(map[string]chan struct{}),
+		cfg:                   cfg,
+		now:                   cfg.Now,
+		scheduler:             scheduler,
+		barrier:               newInflightBarrier(),
+		units:                 make(map[string]*loadedUnit),
+		gateActors:            make(map[string]*gategen.GateActor),
+		timeoutActors:         make(map[string]*timeoutgen.TimeoutActor),
+		reflexActors:          make(map[string]*reflexgen.ReflexActor),
+		neuronActors:          make(map[string]*neurongen.NeuronActor),
+		pendingNeuronTriggers: make(map[string]neuronTrigger),
+		neuronConfigs:         make(map[string]map[string]lang.PlanNeuronNode),
+		passiveWakeErrors:     make(map[string]error),
+		pendingGateTriggers:   make(map[string]gateTrigger),
+		expectedSnapshots:     make(map[expectedSnapshotKey]map[string]map[string]replay.GateSnapshot),
+		judgeSeqs:             make(map[string]uint64),
+		judgeCommittedSeqs:    make(map[judgeStateKey]uint64),
+		judgeOrderLocks:       make(map[judgeStateKey]chan struct{}),
+		judgeWriteLocks:       make(map[judgeStateKey]chan struct{}),
+		judgeCtx:              judgeCtx,
+		judgeCancel:           judgeCancel,
+		judgeGate:             newJudgeTaskGate(),
+		drainSem:              make(chan struct{}, 1),
+		cutoverSems:           make(map[string]chan struct{}),
 	}
 	invoker := &engineInvoker{engine: engine}
 	turnInvoker, _ := relay.NewTurnLockedInvoker(invoker)
@@ -953,6 +971,14 @@ func (e *Engine) LoadUnit(ctx context.Context, unitID, sourcePath string, plan *
 		e.stopCollectorsDetached(ctx, started)
 		return fmt.Errorf("engine: persist unit marker %q: %w", unitID, err)
 	}
+	e.neuronMu.Lock()
+	e.neuronConfigs[unitID] = maps.Clone(unit.neuronByAddr)
+	e.neuronMu.Unlock()
+	if err := e.registerRouterUnit(unit); err != nil {
+		rollback()
+		e.stopCollectorsDetached(ctx, started)
+		return err
+	}
 	return nil
 }
 
@@ -1113,6 +1139,8 @@ func (e *Engine) UnloadUnit(ctx context.Context, unitID, reason string) error {
 	detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachOperationTimeout)
 	defer cancel()
 	errs := e.retireLoadedUnit(detachCtx, unit, reason)
+	e.syncRouterUnitStatus(unitID, store.UnitStatusArchived)
+	e.evictUnitNeuronState(unitID)
 	for _, collectorID := range collectorIDs {
 		if err := e.cfg.Collectors.Stop(detachCtx, collectorID); err != nil {
 			errs = append(errs, fmt.Errorf("engine: stop collector %q: %w", collectorID, err))
@@ -1155,7 +1183,7 @@ func (e *Engine) Recover(ctx context.Context) error {
 }
 
 func (e *Engine) recoverOutboxes(ctx context.Context) error {
-	for _, actorType := range []string{"gate", "timeout", "reflex"} {
+	for _, actorType := range []string{"gate", "timeout", "reflex", "neuron"} {
 		actorIDs, err := e.cfg.Store.ListActors(ctx, actorType)
 		if err != nil {
 			return err
@@ -1217,6 +1245,15 @@ func (e *Engine) recoverActorOutbox(ctx context.Context, actorType, actorID stri
 		}
 		var actor *reflexgen.ReflexActor
 		actor, actorErr = e.getReflexActor(unit, addr, key)
+		if actorErr == nil {
+			dispatchErr = actor.DispatchReminder(ctx, actorrt.DefaultAckReminderName)
+		}
+	case "neuron":
+		if _, exists := unit.neuronByAddr[addr]; !exists {
+			return nil
+		}
+		var actor *neurongen.NeuronActor
+		actor, actorErr = e.getNeuronActor(unit, addr, key)
 		if actorErr == nil {
 			dispatchErr = actor.DispatchReminder(ctx, actorrt.DefaultAckReminderName)
 		}
@@ -1336,6 +1373,12 @@ func (e *Engine) IngestEvent(ctx context.Context, unitID string, ev protocol.Eve
 	}
 	unit := e.getUnit(unitID)
 	if unit == nil {
+		return nil
+	}
+	if err := e.routeIngestEvent(ctx, ev); err != nil {
+		return err
+	}
+	if unit.lifecycleStatus() == store.UnitStatusDormant {
 		return nil
 	}
 	return e.ingestEventForUnit(ctx, unit, ev)
@@ -1607,6 +1650,9 @@ func (e *Engine) processEventForUnit(ctx context.Context, unit *loadedUnit, ev p
 		if err := e.processSignalReflexes(ctx, unit, ev, evMap, ov); err != nil {
 			return "", err
 		}
+		if err := e.processNeuronsForEvent(ctx, unit, ev, evMap, ov); err != nil {
+			return "", err
+		}
 		if err := e.pub.flushDeferred(ctx); err != nil {
 			return "", err
 		}
@@ -1617,6 +1663,9 @@ func (e *Engine) processEventForUnit(ctx context.Context, unit *loadedUnit, ev p
 		errs = append(errs, err)
 	}
 	if err := e.processSignalReflexes(ctx, unit, ev, evMap, ov); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.processNeuronsForEvent(ctx, unit, ev, evMap, ov); err != nil {
 		errs = append(errs, err)
 	}
 	if err := e.pub.flushDeferred(ctx); err != nil {
@@ -1932,6 +1981,14 @@ func (e *Engine) dispatchReminder(ctx context.Context, rec store.ReminderRecord)
 			return nil
 		}
 		return e.dispatchGateReminder(ctx, unit, addr, key, rec)
+	case "neuron":
+		if actorIDIncarnation(rec.ActorID) != unit.incarnation {
+			return nil
+		}
+		if _, exists := unit.neuronByAddr[addr]; !exists {
+			return nil
+		}
+		return e.dispatchNeuronReminder(ctx, unit, addr, key, rec)
 	default:
 		return nil
 	}
@@ -2023,10 +2080,15 @@ func expectedReflexDigests(unit *loadedUnit, address string, evalCtx replay.Eval
 }
 
 func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang.PlanExternalNode, key, boundGate, eventID string, evMap map[string]any, triggerKey string, expectedSnapshots map[string]map[string]replay.GateSnapshot, ov eventEvalOverrides) error {
+	return e.dispatchReflexWithExtras(ctx, unit, node, key, boundGate, eventID, evMap, triggerKey, expectedSnapshots, ov, nil)
+}
+
+func (e *Engine) dispatchReflexWithExtras(ctx context.Context, unit *loadedUnit, node lang.PlanExternalNode, key, boundGate, eventID string, evMap map[string]any, triggerKey string, expectedSnapshots map[string]map[string]replay.GateSnapshot, ov eventEvalOverrides, extras map[string]any) error {
+	selfEvent := mergeEvalMaps(evMap, extras)
 	evalCtx := ov.apply(replay.EvalContext{
 		SelfKey:   key,
 		BoundGate: boundGate,
-		SelfEvent: evMap,
+		SelfEvent: selfEvent,
 		Gates:     unit.copyGateSnapshots(),
 	})
 	if strings.TrimSpace(node.WhenExpr) != "" {
@@ -2050,6 +2112,7 @@ func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang
 	if err != nil {
 		return err
 	}
+	attrs = mergeEvalMaps(attrs, extras)
 	payload, err := json.Marshal(attrs)
 	if err != nil {
 		return err
@@ -2099,6 +2162,20 @@ func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang
 		return e.recordReflexCooldownSuppression(ctx, unit.unitID, node.Address, key)
 	}
 	return nil
+}
+
+func mergeEvalMaps(base, extras map[string]any) map[string]any {
+	if len(extras) == 0 {
+		return base
+	}
+	merged := make(map[string]any, len(base)+len(extras))
+	for name, value := range base {
+		merged[name] = value
+	}
+	for name, value := range extras {
+		merged[name] = value
+	}
+	return merged
 }
 
 func (e *Engine) buildReflexActionRequest(unit *loadedUnit, node lang.PlanExternalNode, key, eventID, triggerKey string, authzEpoch uint64, payload []byte) (spi.ActionRequest, error) {
@@ -2443,6 +2520,7 @@ func (e *Engine) retireLoadedUnit(ctx context.Context, unit *loadedUnit, reason 
 
 func (e *Engine) revokeUnitActors(ctx context.Context, unit *loadedUnit) []error {
 	var errs []error
+	errs = append(errs, e.revokeUnitNeurons(ctx, unit)...)
 	revokeEpoch := unit.record.AuthzEpoch + 1
 	if revokeEpoch <= 1 {
 		revokeEpoch = 2
@@ -2639,7 +2717,7 @@ func (e *Engine) invokeRealActor(ctx context.Context, actorType, actorID, method
 		}
 		return nil, nil
 	}
-	if actorType == "gate" || actorType == "timeout" {
+	if actorType == "gate" || actorType == "timeout" || actorType == "neuron" {
 		if incarnation != unit.incarnation {
 			if method == relay.AckOutboxMethod {
 				return nil, nil
@@ -2647,7 +2725,7 @@ func (e *Engine) invokeRealActor(ctx context.Context, actorType, actorID, method
 			return nil, actorrt.ErrPreconditionFailed
 		}
 	}
-	if method != relay.AckOutboxMethod && (actorType == "gate" && unit.gateByAddr[addr].Address == "" || actorType == "timeout" && unit.timeoutByAddr[addr].Address == "" || actorType == "reflex" && unit.reflexByAddr[addr].Address == "") {
+	if method != relay.AckOutboxMethod && (actorType == "gate" && unit.gateByAddr[addr].Address == "" || actorType == "timeout" && unit.timeoutByAddr[addr].Address == "" || actorType == "reflex" && unit.reflexByAddr[addr].Address == "" || actorType == "neuron" && unit.neuronByAddr[addr].Address == "") {
 		return nil, actorrt.ErrPreconditionFailed
 	}
 	switch actorType {
@@ -2665,6 +2743,12 @@ func (e *Engine) invokeRealActor(ctx context.Context, actorType, actorID, method
 		return actor.Invoke(ctx, method, payload)
 	case "reflex":
 		actor, err := e.getReflexActor(unit, addr, key)
+		if err != nil {
+			return nil, err
+		}
+		return actor.Invoke(ctx, method, payload)
+	case "neuron":
+		actor, err := e.getNeuronActor(unit, addr, key)
 		if err != nil {
 			return nil, err
 		}
@@ -2779,6 +2863,7 @@ func newLoadedUnit(unitID, sourcePath string, plan *lang.CompiledPlan, evaluator
 		record:         record,
 		gateByAddr:     make(map[string]lang.PlanGateNode, len(plan.Gates)),
 		timeoutByAddr:  make(map[string]lang.PlanTimeoutNode, len(plan.Timeouts)),
+		neuronByAddr:   make(map[string]lang.PlanNeuronNode, len(plan.Neurons)),
 		reflexByAddr:   make(map[string]lang.PlanExternalNode, len(plan.Reflexes)),
 		reflexByRising: make(map[string][]lang.PlanExternalNode),
 		reflexByTimer:  make(map[string][]lang.PlanExternalNode),
@@ -2796,6 +2881,9 @@ func newLoadedUnit(unitID, sourcePath string, plan *lang.CompiledPlan, evaluator
 				break
 			}
 		}
+	}
+	for _, neuronNode := range plan.Neurons {
+		unit.neuronByAddr[neuronNode.Address] = neuronNode
 	}
 	for _, reflexNode := range plan.Reflexes {
 		unit.reflexByAddr[reflexNode.Address] = reflexNode
@@ -2951,6 +3039,9 @@ func eventMatchesOn(expr string, ev protocol.EventEnvelope) bool {
 	if ev.SignalType == "judge" && normalized == normalizeExpr(ev.SignalName) {
 		return true
 	}
+	if ev.SignalType == "neuron" && normalized == normalizeExpr(ev.SignalName) {
+		return true
+	}
 	return normalized == normalizeExpr("signal."+ev.SignalType+"."+ev.SignalName)
 }
 
@@ -3035,7 +3126,7 @@ func injectOutboxFields(payload []byte, env protocol.OutboxEnvelope) ([]byte, er
 }
 
 func (p *routingPublisher) PublishOutbox(ctx context.Context, env protocol.OutboxEnvelope) error {
-	if env.SourceActorType == "gate" || env.SourceActorType == "timeout" {
+	if env.SourceActorType == "gate" || env.SourceActorType == "timeout" || env.SourceActorType == "neuron" {
 		p.mu.Lock()
 		p.deferred = append(p.deferred, env)
 		p.mu.Unlock()
@@ -3150,6 +3241,8 @@ func (i *engineInvoker) InvokeActor(ctx context.Context, actorType, actorID, met
 				return nil, engine.handleGateTrigger(ctx, sourceID, operationID)
 			case "timeout":
 				return nil, engine.handleTimeoutTrigger(ctx, sourceID, operationID)
+			case "neuron":
+				return nil, engine.handleNeuronTrigger(ctx, actorID, sourceID, operationID)
 			}
 		}
 	}
@@ -3180,7 +3273,7 @@ func (e *Engine) handleAckOutbox(ctx context.Context, actorType, actorID string,
 	if actorType != engineWakeActorType {
 		result, invokeErr = e.invokeRealActor(ctx, actorType, actorID, relay.AckOutboxMethod, jsonPayload)
 	}
-	if invokeErr == nil && (actorType == "gate" || actorType == "timeout") {
+	if invokeErr == nil && (actorType == "gate" || actorType == "timeout" || actorType == "neuron") {
 		invokeErr = e.pub.flushDeferred(ctx)
 	}
 	if e.releasePublished(actorType, actorID, req.Seq) {

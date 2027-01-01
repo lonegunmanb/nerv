@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	reflexgen "github.com/lonegunmanb/nerv/internal/actor/gen/reflex"
@@ -23,10 +25,12 @@ import (
 	"github.com/lonegunmanb/nerv/internal/policy"
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/replay"
+	"github.com/lonegunmanb/nerv/internal/runtime/blindspot"
 	"github.com/lonegunmanb/nerv/internal/runtime/engine"
 	"github.com/lonegunmanb/nerv/internal/runtime/judgepool"
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/runtime/shadow"
+	"github.com/lonegunmanb/nerv/internal/runtime/thalamus"
 	"github.com/lonegunmanb/nerv/internal/runtime/watch"
 	"github.com/lonegunmanb/nerv/internal/server"
 	"github.com/lonegunmanb/nerv/internal/spi"
@@ -93,6 +97,8 @@ type serverRuntime struct {
 	engine      *engine.Engine
 	watchMgr    *watch.Manager
 	collectors  *local.LocalCollectorHost
+	coalescer   *thalamus.VirtualSensorCoalescer
+	blindspot   *blindspot.Reservoir
 	loader      *planAwareUnitLoader
 	schemas     *lang.SchemaRegistry
 	judgePool   *judgepool.Pool
@@ -124,6 +130,7 @@ type serverComponents struct {
 	schemas    *lang.SchemaRegistry
 	blobs      *local.LocalCASBlobStore
 	collectors *local.LocalCollectorHost
+	cursors    *sensorCursorMirror
 	runner     *local.LocalActionRunner
 	bridge     *pluginActionBridge
 }
@@ -376,6 +383,8 @@ func newHTTPServer(cfg serverConfig, opts Options, st store.Store, runtime *serv
 		Observer:   runtime.engine,
 		Mover:      runtime.watchMgr,
 		Shadow:     runtime.shadowRec,
+		Neurons:    runtime.engine,
+		Blindspot:  runtime.blindspot,
 		DBDriver:   cfg.driver,
 		StaticFS:   staticFS,
 		Auth: server.AuthConfig{
@@ -456,15 +465,24 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 	rt := &serverRuntime{}
 	var watchMgr *watch.Manager
 	var loader *planAwareUnitLoader
+	router := thalamus.NewHybridRouter()
+	reservoir, err := blindspot.NewReservoir(st, blindspot.ReservoirConfig{Now: components.deps.Now})
+	if err != nil {
+		closeJudgePools(judgePool, shadowPool)
+		return nil, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: create blindspot reservoir: %w", err)}
+	}
+	collectorHost, coalescer := newCoalescedCollectorHost(components, st, router, reservoir)
 	eng, err := engine.NewEngine(engine.EngineConfig{
 		Store:                st,
 		Blobs:                components.blobs,
-		Collectors:           components.collectors,
+		Collectors:           collectorHost,
 		Runner:               components.runner,
 		ReminderPollInterval: cfg.reminderInterval,
 		Now:                  components.deps.Now,
 		JudgePool:            judgePool,
 		EgressPolicy:         policy.EgressPolicy{},
+		Router:               router,
+		Blindspot:            reservoir,
 		JudgeResolver: func(unitID, judgeAddr, provider, judgeType string) (engine.JudgeBinding, bool) {
 			if loader == nil {
 				return engine.JudgeBinding{}, false
@@ -480,16 +498,65 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		},
 	})
 	if err != nil {
-		_ = judgePool.Close(context.Background())
-		_ = shadowPool.Close(context.Background())
+		closeJudgePools(judgePool, shadowPool)
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
+	collectorHost.wakeUnit = eng.WakeUnit
 	loader = newPlanAwareUnitLoader(st, components, eng, judgePool, shadowPool, shadowRec)
+	loader.collectorHost = collectorHost
+	watchMgr, err = newServerWatchManager(cfg, components, st, loader)
+	if err != nil {
+		closeJudgePools(judgePool, shadowPool)
+		return nil, err
+	}
+	rt.engine = eng
+	rt.watchMgr = watchMgr
+	rt.collectors = components.collectors
+	rt.coalescer = coalescer
+	rt.blindspot = reservoir
+	rt.loader = loader
+	rt.schemas = components.schemas
+	rt.judgePool = judgePool
+	rt.shadowPool = shadowPool
+	rt.shadowRec = shadowRec
+	rt.shadowCoord = loader.shadow
+	return rt, nil
+}
+
+func newCoalescedCollectorHost(
+	components *serverComponents,
+	st store.Store,
+	router *thalamus.HybridRouter,
+	reservoir *blindspot.Reservoir,
+) (*configAwareCollectorHost, *thalamus.VirtualSensorCoalescer) {
+	collectorHost := &configAwareCollectorHost{
+		bridge:    components.bridge,
+		cursors:   components.cursors,
+		now:       components.deps.Now,
+		store:     st,
+		router:    router,
+		reservoir: reservoir,
+	}
+	coalescer := thalamus.NewVirtualSensorCoalescer(&virtualSensorTrackingHost{
+		CollectorHost: components.collectors,
+		mirror:        components.cursors,
+		ingress:       &physicalIngress{host: collectorHost},
+	})
+	collectorHost.coalescer = coalescer
+	return collectorHost, coalescer
+}
+
+func closeJudgePools(judgePool, shadowPool *judgepool.Pool) {
+	_ = judgePool.Close(context.Background())
+	_ = shadowPool.Close(context.Background())
+}
+
+func newServerWatchManager(cfg serverConfig, components *serverComponents, st store.Store, loader *planAwareUnitLoader) (*watch.Manager, error) {
 	moduleRoot := cfg.configDir
 	if moduleRoot == "" {
 		moduleRoot = "."
 	}
-	watchMgr, err = watch.NewManager(watch.ManagerOptions{
+	mgr, err := watch.NewManager(watch.ManagerOptions{
 		RootDir:        filepath.Join(cfg.stateDir, "watches"),
 		ModuleRoot:     moduleRoot,
 		Units:          st,
@@ -500,20 +567,9 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		Now:            components.deps.Now,
 	})
 	if err != nil {
-		_ = judgePool.Close(context.Background())
-		_ = shadowPool.Close(context.Background())
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	rt.engine = eng
-	rt.watchMgr = watchMgr
-	rt.collectors = components.collectors
-	rt.loader = loader
-	rt.schemas = components.schemas
-	rt.judgePool = judgePool
-	rt.shadowPool = shadowPool
-	rt.shadowRec = shadowRec
-	rt.shadowCoord = loader.shadow
-	return rt, nil
+	return mgr, nil
 }
 
 func newJudgePools(now func() time.Time) (*judgepool.Pool, *judgepool.Pool, error) {
@@ -580,8 +636,9 @@ func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serve
 	if err != nil {
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
+	cursors := newSensorCursorMirror(st)
 	collectors, err := local.NewLocalCollectorHost(local.CollectorHostOptions{
-		Cursors: st,
+		Cursors: cursors,
 		Blobs:   blobs,
 		Now:     deps.Now,
 	})
@@ -604,6 +661,7 @@ func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serve
 		schemas:    schemas,
 		blobs:      blobs,
 		collectors: collectors,
+		cursors:    cursors,
 		runner:     runner,
 		bridge:     bridge,
 	}, nil
@@ -686,8 +744,14 @@ func shutdownServer(runtime *serverRuntime, st store.Store, srv *server.Server) 
 			errs = append(errs, err)
 		}
 	}
-	if err := runtime.collectors.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-		errs = append(errs, err)
+	if runtime.coalescer != nil {
+		if err := runtime.coalescer.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	} else if runtime.collectors != nil {
+		if err := runtime.collectors.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
 	}
 	if err := st.Close(); err != nil {
 		errs = append(errs, err)
@@ -979,11 +1043,16 @@ func (b *pluginActionBridge) lookupOperationUnit(operationID string) string {
 func (b *pluginActionBridge) knownUnitIDs() map[string]struct{} {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if len(b.unitHandlers) == 0 {
+	if len(b.unitHandlers) == 0 && len(b.stagedUnits) == 0 {
 		return nil
 	}
-	known := make(map[string]struct{}, len(b.unitHandlers))
+	known := make(map[string]struct{}, len(b.unitHandlers)+len(b.stagedUnits))
 	for unitID := range b.unitHandlers {
+		if unitID != "" {
+			known[unitID] = struct{}{}
+		}
+	}
+	for unitID := range b.stagedUnits {
 		if unitID != "" {
 			known[unitID] = struct{}{}
 		}
@@ -1151,11 +1220,28 @@ func (b *pluginActionBridge) lookupExact(key actionHandlerKey) (plugin.ActionHan
 	return h, ok
 }
 
-func (b *pluginActionBridge) handlerEntry(key actionHandlerKey, handler plugin.ActionHandler) cachedActionHandler {
+// lookupExactOrStaged resolves a handler by exact key from the live bindings
+// or from a binding staged by an in-flight LoadUnit/CutoverUnit. Collectors for
+// a staged plan can emit events before the loader commits the binding, so the
+// exact PlanRevision-scoped key must remain resolvable during that window.
+func (b *pluginActionBridge) lookupExactOrStaged(key actionHandlerKey) (cachedActionHandler, bool) {
 	b.mu.RLock()
-	cfg := b.configs[key]
-	b.mu.RUnlock()
-	return cachedActionHandler{key: key, handler: handler, cfg: cfg}
+	defer b.mu.RUnlock()
+	if handler, ok := b.handlers[key]; ok {
+		return cachedActionHandler{key: key, handler: handler, cfg: b.configs[key]}, true
+	}
+	staged := b.stagedUnits[key.UnitID]
+	if staged == nil {
+		return cachedActionHandler{}, false
+	}
+	for _, entry := range staged.handlers {
+		entryKey := entry.key
+		entryKey.UnitID = staged.unitID
+		if entryKey == key {
+			return cachedActionHandler{key: key, handler: entry.handler, cfg: entry.cfg}, true
+		}
+	}
+	return cachedActionHandler{}, false
 }
 
 func (b *pluginActionBridge) rememberOperation(operationID string, handler plugin.ActionHandler) {
@@ -1776,8 +1862,8 @@ func (r *pluginActionRouter) resolveExecute(ctx context.Context, req plugin.Acti
 		PlanRevision: req.Causal.PlanRevision,
 		NodeAddress:  nodeAddress,
 	}
-	if handler, ok := r.bridge.lookupExact(key); ok {
-		return r.bridge.handlerEntry(key, handler), nil
+	if entry, ok := r.bridge.lookupExactOrStaged(key); ok {
+		return entry, nil
 	}
 	if isSyntheticJudgeExecute(req) {
 		if unitID != "" {
@@ -1932,23 +2018,24 @@ func parseReflexOperationID(operationID string) (planRevision, nodeAddress strin
 }
 
 type planAwareUnitLoader struct {
-	engine       *engine.Engine
-	bridge       *pluginActionBridge
-	store        store.Store
-	providers    *plugin.Registry
-	deps         plugin.ProviderDeps
-	now          func() time.Time
-	judgesMu     sync.RWMutex
-	generations  map[judgeGenerationKey]*judgeGeneration
-	plansMu      sync.RWMutex
-	plans        map[unitPlanKey]*lang.CompiledPlan
-	planEvals    map[unitPlanKey]*replay.ExprEvaluator
-	legacyRev    map[string]string
-	judgePool    *judgepool.Pool
-	shadowPool   *judgepool.Pool
-	shadowRec    *shadow.Recorder
-	shadow       *shadowCoordinator
-	egressPolicy policy.EgressPolicy
+	engine        *engine.Engine
+	bridge        *pluginActionBridge
+	collectorHost *configAwareCollectorHost
+	store         store.Store
+	providers     *plugin.Registry
+	deps          plugin.ProviderDeps
+	now           func() time.Time
+	judgesMu      sync.RWMutex
+	generations   map[judgeGenerationKey]*judgeGeneration
+	plansMu       sync.RWMutex
+	plans         map[unitPlanKey]*lang.CompiledPlan
+	planEvals     map[unitPlanKey]*replay.ExprEvaluator
+	legacyRev     map[string]string
+	judgePool     *judgepool.Pool
+	shadowPool    *judgepool.Pool
+	shadowRec     *shadow.Recorder
+	shadow        *shadowCoordinator
+	egressPolicy  policy.EgressPolicy
 }
 
 type unitPlanKey struct {
@@ -1972,6 +2059,13 @@ var _ watch.UnitCutoverLoader = (*planAwareUnitLoader)(nil)
 func (l *planAwareUnitLoader) LoadUnit(ctx context.Context, unitID, sourcePath string, plan *lang.CompiledPlan) error {
 	if plan == nil {
 		return errors.New("cli: compiled plan must not be nil")
+	}
+	resolved, err := l.unitResolved(ctx, unitID)
+	if err != nil {
+		return err
+	}
+	if resolved {
+		return nil
 	}
 	if unitID == staticUnitID {
 		if err := l.reactivateStatic(ctx); err != nil {
@@ -2009,6 +2103,13 @@ func (l *planAwareUnitLoader) LoadUnit(ctx context.Context, unitID, sourcePath s
 func (l *planAwareUnitLoader) CutoverUnit(ctx context.Context, unitID, sourcePath string, plan *lang.CompiledPlan) error {
 	if plan == nil {
 		return errors.New("cli: compiled plan must not be nil")
+	}
+	resolved, err := l.unitResolved(ctx, unitID)
+	if err != nil {
+		return err
+	}
+	if resolved {
+		return nil
 	}
 	binding, err := l.buildPlanBinding(unitID, plan, false)
 	if err != nil {
@@ -2050,8 +2151,22 @@ func isCutoverCommitted(err error) bool {
 func (l *planAwareUnitLoader) UnloadUnit(ctx context.Context, unitID, reason string) error {
 	err := l.engine.UnloadUnit(ctx, unitID, reason)
 	l.bridge.forgetUnit(unitID)
+	if l.collectorHost != nil {
+		l.collectorHost.forgetUnit(unitID)
+	}
 	l.forgetJudgeGeneration(unitID)
 	return err
+}
+
+func (l *planAwareUnitLoader) unitResolved(ctx context.Context, unitID string) (bool, error) {
+	if l == nil || l.store == nil {
+		return false, nil
+	}
+	rec, found, err := l.store.GetUnit(ctx, unitID)
+	if err != nil {
+		return false, err
+	}
+	return found && rec.Status == store.UnitStatusResolved, nil
 }
 
 func (l *planAwareUnitLoader) reactivateStatic(ctx context.Context) error {
@@ -3459,6 +3574,797 @@ func providerFromTypeName(typeName string) string {
 	return provider
 }
 
+const virtualSensorCollectorPrefix = "vs:"
+
+const coalescedReplayBufferLimit = 256
+
+func isVirtualSensorCollectorID(collectorID string) bool {
+	return strings.HasPrefix(collectorID, virtualSensorCollectorPrefix)
+}
+
+// signalNameForVirtualSensor picks a stable provider SignalName for a coalesced
+// physical collector. The shared sensor is configured by Provider + SignalType
+// + execution/interval/config, so the signal type is the only unit-independent
+// name available once individual unit subscriptions have been merged.
+func signalNameForVirtualSensor(spec plugin.CollectorSpec) string {
+	return spec.SignalType
+}
+
+type coalescedBufferedEvent struct {
+	seq        uint64
+	observedAt time.Time
+	event      protocol.EventEnvelope
+}
+
+type coalescedSensorBuffer struct {
+	mu      sync.Mutex
+	nextSeq uint64
+	events  []coalescedBufferedEvent
+	index   map[string]struct{}
+}
+
+func (b *coalescedSensorBuffer) record(raw protocol.EventEnvelope, observedAt time.Time) {
+	if b == nil || raw.EventID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.index == nil {
+		b.index = make(map[string]struct{})
+	}
+	if _, exists := b.index[raw.EventID]; exists {
+		return
+	}
+	for len(b.events) >= coalescedReplayBufferLimit {
+		evicted := b.events[0]
+		b.events = b.events[1:]
+		delete(b.index, evicted.event.EventID)
+	}
+	b.nextSeq++
+	b.events = append(b.events, coalescedBufferedEvent{seq: b.nextSeq, observedAt: observedAt, event: raw})
+	b.index[raw.EventID] = struct{}{}
+}
+
+func (b *coalescedSensorBuffer) latestSeq() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.nextSeq
+}
+
+func (b *coalescedSensorBuffer) snapshot() []coalescedBufferedEvent {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]coalescedBufferedEvent, len(b.events))
+	copy(out, b.events)
+	return out
+}
+
+// configAwareCollectorHost injects each unit's resolved provider config into
+// engine collector specs before coalescing. Engine specs carry only the
+// collector ID; the pluginActionBridge resolves the plan's provider attributes
+// for that ID, and the coalescer then keys and forwards the canonical config.
+//
+// Units become visible (ACTIVE) slightly before their collectors subscribe, so
+// a coalesced physical poll can consume an event in that window. Each sensor
+// therefore keeps a bounded buffer of recently observed events; a subscriber
+// joining the sensor replays events observed after the unit became active. This
+// preserves single-stream polling without starving late subscribers.
+type configAwareCollectorHost struct {
+	bridge    *pluginActionBridge
+	coalescer *thalamus.VirtualSensorCoalescer
+	cursors   *sensorCursorMirror
+	now       func() time.Time
+	store     store.Store
+	router    *thalamus.HybridRouter
+	reservoir *blindspot.Reservoir
+	wakeUnit  func(ctx context.Context, unitID, reason string) error
+
+	mu             sync.Mutex
+	buffers        map[string]*coalescedSensorBuffer
+	subscriberOf   map[string]string
+	sensorCount    map[string]int
+	cancels        map[string]context.CancelFunc
+	deliveries     map[string]*coalescedEventDelivery
+	lastStop       map[string]time.Time
+	lastStopSeq    map[string]uint64
+	unitsBySensor  map[string]map[string]struct{}
+	baselines      map[string]map[string]protocol.EventEnvelope
+	baselineLoaded map[string]bool
+
+	afterSnapshotBaseline func(sensorKey string)
+}
+
+var _ spi.CollectorHost = (*configAwareCollectorHost)(nil)
+
+func (h *configAwareCollectorHost) sensorBuffer(key string) *coalescedSensorBuffer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.buffers == nil {
+		h.buffers = make(map[string]*coalescedSensorBuffer)
+	}
+	buffer := h.buffers[key]
+	if buffer == nil {
+		buffer = &coalescedSensorBuffer{}
+		h.buffers[key] = buffer
+	}
+	return buffer
+}
+
+func coalescedSensorKey(spec spi.CollectorSpec) string {
+	return strings.Join([]string{
+		spec.Provider,
+		spec.SignalType,
+		string(spec.Execution),
+		string(spec.Guarantee),
+		spec.PollInterval.String(),
+		string(canonicalSensorConfigJSON(spec.ConfigJSON)),
+	}, "\x00")
+}
+
+type coalescedEventDelivery struct {
+	mu              sync.Mutex
+	joining         bool
+	baselinePending bool
+	pendingLive     []protocol.EventEnvelope
+	seen            map[string]struct{}
+	seenOrder       []string
+	observed        map[string]struct{}
+	observedOrder   []string
+	stopped         atomic.Bool
+	unitID          string
+	collectorID     string
+	label           string
+	observer        func(unitID, collectorID string, events []protocol.EventEnvelope)
+	sink            spi.EventSink
+}
+
+const coalescedDeliveryRetryAttempts = 60
+const coalescedDeliveryDedupLimit = coalescedReplayBufferLimit * 2
+
+func (d *coalescedEventDelivery) stop() {
+	if d != nil {
+		d.stopped.Store(true)
+	}
+}
+
+func (d *coalescedEventDelivery) deliver(ctx context.Context, raw protocol.EventEnvelope) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopped.Load() {
+		return nil
+	}
+	if d.baselinePending {
+		d.pendingLive = append(d.pendingLive, raw)
+		return nil
+	}
+	return d.deliverLocked(ctx, raw)
+}
+
+func (d *coalescedEventDelivery) deliverLocked(ctx context.Context, raw protocol.EventEnvelope) error {
+	if d.stopped.Load() {
+		return nil
+	}
+	if raw.EventID != "" {
+		if _, dup := d.seen[raw.EventID]; dup {
+			return nil
+		}
+	}
+	ev := d.prepareEventLocked(raw)
+	d.observeEventLocked(ev)
+	if err := d.sink(ctx, ev); err != nil {
+		return err
+	}
+	d.rememberSeenEventID(raw.EventID)
+	return nil
+}
+
+func (d *coalescedEventDelivery) observeEventLocked(ev protocol.EventEnvelope) {
+	if d.unitID == "" || d.observer == nil {
+		return
+	}
+	if ev.EventID != "" {
+		if _, seen := d.observed[ev.EventID]; seen {
+			return
+		}
+		d.rememberObservedEventID(ev.EventID)
+	}
+	d.observer(d.unitID, d.collectorID, []protocol.EventEnvelope{ev})
+}
+
+func (d *coalescedEventDelivery) rememberSeenEventID(eventID string) {
+	rememberBoundedEventID(&d.seen, &d.seenOrder, eventID)
+}
+
+func (d *coalescedEventDelivery) rememberObservedEventID(eventID string) {
+	rememberBoundedEventID(&d.observed, &d.observedOrder, eventID)
+}
+
+func rememberBoundedEventID(ids *map[string]struct{}, order *[]string, eventID string) {
+	if eventID == "" {
+		return
+	}
+	if *ids == nil {
+		*ids = make(map[string]struct{})
+	}
+	if _, exists := (*ids)[eventID]; exists {
+		return
+	}
+	if len(*order) >= coalescedDeliveryDedupLimit {
+		oldest := (*order)[0]
+		*order = (*order)[1:]
+		delete(*ids, oldest)
+	}
+	(*ids)[eventID] = struct{}{}
+	*order = append(*order, eventID)
+}
+
+func (d *coalescedEventDelivery) deliverBaseline(ctx context.Context, events []protocol.EventEnvelope) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, raw := range events {
+		if d.stopped.Load() {
+			d.baselinePending = false
+			d.pendingLive = nil
+			return
+		}
+		_ = d.deliverRetryLocked(ctx, raw)
+	}
+	d.baselinePending = false
+	pending := d.pendingLive
+	d.pendingLive = nil
+	for _, raw := range pending {
+		if d.stopped.Load() {
+			return
+		}
+		_ = d.deliverRetryLocked(ctx, raw)
+	}
+}
+
+func (d *coalescedEventDelivery) deliverRetry(ctx context.Context, raw protocol.EventEnvelope) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.deliverRetryLocked(ctx, raw)
+}
+
+func (d *coalescedEventDelivery) deliverRetryLocked(ctx context.Context, raw protocol.EventEnvelope) bool {
+	backoff := 5 * time.Millisecond
+	for attempt := 0; attempt < coalescedDeliveryRetryAttempts; attempt++ {
+		if d.stopped.Load() {
+			return false
+		}
+		if err := d.deliverLocked(ctx, raw); err == nil {
+			return true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if ctx != nil {
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return false
+			}
+		} else {
+			time.Sleep(backoff)
+		}
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+		}
+	}
+	return false
+}
+
+func (d *coalescedEventDelivery) prepareEventLocked(raw protocol.EventEnvelope) protocol.EventEnvelope {
+	ev := raw
+	if d.label != "" {
+		ev.SignalName = d.label
+	}
+	if d.unitID != "" {
+		if ev.EventID != "" {
+			ev.EventID = tagUnitEventID(d.unitID, ev.EventID)
+		}
+		if len(ev.RootEventIDs) > 0 {
+			roots := slices.Clone(ev.RootEventIDs)
+			for i := range roots {
+				roots[i] = tagUnitEventID(d.unitID, roots[i])
+			}
+			ev.RootEventIDs = roots
+		}
+	}
+	return ev
+}
+
+func (d *coalescedEventDelivery) finishJoin() {
+	d.mu.Lock()
+	d.joining = false
+	d.pendingLive = nil
+	d.baselinePending = false
+	d.mu.Unlock()
+}
+
+func (h *configAwareCollectorHost) resolveSignalSpec(spec spi.CollectorSpec) spi.CollectorSpec {
+	if len(bytes.TrimSpace(spec.ConfigJSON)) == 0 && h.bridge != nil {
+		if cfg, ok := h.bridge.signalConfig(spec.ID); ok {
+			spec.ConfigJSON = append([]byte(nil), cfg...)
+		}
+	}
+	return spec
+}
+
+func (h *configAwareCollectorHost) replayAnchor(ctx context.Context, unitID, collectorID string, freshSubscriber bool) (time.Time, uint64, bool, bool) {
+	collectorKey := logicalSignalKey(collectorID)
+	if freshSubscriber {
+		h.clearStopTime(collectorKey)
+		since, ok := h.readUnitUpdatedAt(ctx, unitID)
+		return since, 0, false, ok
+	}
+	since, stopSeq, hasStopSeq, ok := h.takeStopTime(collectorKey)
+	return since, stopSeq, hasStopSeq, ok
+}
+
+func (h *configAwareCollectorHost) Start(ctx context.Context, spec spi.CollectorSpec, sink spi.EventSink) error {
+	if h == nil || h.coalescer == nil {
+		return errors.New("cli: virtual sensor coalescer unavailable")
+	}
+	spec = h.resolveSignalSpec(spec)
+	collectorID := spec.ID
+	unitID, _, _ := strings.Cut(collectorID, ":")
+	sensorKey := coalescedSensorKey(spec)
+	buffer := h.sensorBuffer(sensorKey)
+	if h.cursors != nil {
+		h.cursors.attachAndHoldLogical(sensorKey, collectorID)
+	}
+	nowFn := h.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	delivery := h.newDelivery(unitID, collectorID, sink)
+	if spec.Guarantee == spi.DeliveryStateSnapshot {
+		delivery.baselinePending = true
+	}
+	pending, hasPending, err := h.loadUsablePendingCatchup(ctx, collectorID)
+	if err != nil {
+		h.abortJoin(collectorID, delivery)
+		return fmt.Errorf("cli: load pending catch-up for %q: %w", collectorID, err)
+	}
+	h.mu.Lock()
+	if h.deliveries == nil {
+		h.deliveries = make(map[string]*coalescedEventDelivery)
+	}
+	h.deliveries[collectorID] = delivery
+	h.mu.Unlock()
+	joinAt := nowFn().UTC()
+	if err := h.coalescer.Start(ctx, spec, delivery.deliver); err != nil {
+		h.abortJoin(collectorID, delivery)
+		return err
+	}
+	// The queueing sink is installed before the baseline is captured so a
+	// concurrent snapshot update cannot fall between the baseline copy and
+	// subscription registration. Updates arriving after this point are queued
+	// in pendingLive and delivered after the baseline, with duplicate event IDs
+	// collapsed by the delivery's bounded dedup window.
+	var baselineEvents []protocol.EventEnvelope
+	if spec.Guarantee == spi.DeliveryStateSnapshot {
+		baselineEvents = h.snapshotBaselineEvents(ctx, sensorKey)
+		if h.afterSnapshotBaseline != nil {
+			h.afterSnapshotBaseline(sensorKey)
+		}
+	}
+	// Fresh units may miss an event polled between activation and collector
+	// subscription. A cutover incarnation resumes from the cursor copied from
+	// its predecessor, so it only replays events that arrived after the old
+	// subscription stopped. Snapshot subscribers with a full baseline already
+	// receive current state and do not need incremental catch-up.
+	pending, hasPending, err = h.preparePendingCatchup(ctx, spec, collectorID, unitID, sensorKey, buffer, joinAt, baselineEvents, pending, hasPending)
+	if err != nil {
+		_ = h.coalescer.Stop(ctx, collectorID)
+		h.abortJoin(collectorID, delivery)
+		return fmt.Errorf("cli: persist pending catch-up for %q: %w", collectorID, err)
+	}
+	h.registerSubscriber(collectorID, spec)
+	h.registerUnitSensor(unitID, sensorKey)
+	if !hasPending {
+		if h.cursors != nil {
+			h.cursors.releaseLogical(ctx, collectorID)
+		}
+		h.startBaselineOrFinish(spec, unitID, collectorID, baselineEvents, delivery)
+		return nil
+	}
+	h.startPendingJoin(spec, collectorID, pending, baselineEvents, delivery)
+	return nil
+}
+
+func (h *configAwareCollectorHost) newDelivery(unitID, collectorID string, sink spi.EventSink) *coalescedEventDelivery {
+	return &coalescedEventDelivery{
+		joining:     true,
+		seen:        make(map[string]struct{}),
+		observed:    make(map[string]struct{}),
+		unitID:      unitID,
+		collectorID: collectorID,
+		label:       signalNameFromCollectorID(collectorID),
+		observer:    h.bridge.pollObserverSnapshot(),
+		sink:        sink,
+	}
+}
+
+func (h *configAwareCollectorHost) abortJoin(collectorID string, delivery *coalescedEventDelivery) {
+	h.mu.Lock()
+	delete(h.deliveries, collectorID)
+	h.mu.Unlock()
+	if h.cursors != nil {
+		h.cursors.detachLogical(collectorID)
+	}
+	delivery.stop()
+	go delivery.finishJoin()
+}
+
+func (h *configAwareCollectorHost) loadUsablePendingCatchup(ctx context.Context, collectorID string) (pendingCatchupRecord, bool, error) {
+	pending, hasPending, err := h.loadPendingCatchup(ctx, collectorID)
+	if err != nil || !hasPending {
+		return pending, hasPending, err
+	}
+	if len(pending.Events) == 0 {
+		_ = h.deletePendingCatchup(ctx, collectorID)
+		return pendingCatchupRecord{}, false, nil
+	}
+	if h.cursors != nil {
+		if logical, found, err := h.cursors.LoadCursor(ctx, collectorID); err == nil && found && logical == pending.TargetCursor {
+			_ = h.deletePendingCatchup(ctx, collectorID)
+			return pendingCatchupRecord{}, false, nil
+		}
+	}
+	return pending, true, nil
+}
+
+func (h *configAwareCollectorHost) preparePendingCatchup(
+	ctx context.Context,
+	spec spi.CollectorSpec,
+	collectorID, unitID, sensorKey string,
+	buffer *coalescedSensorBuffer,
+	joinAt time.Time,
+	baselineEvents []protocol.EventEnvelope,
+	pending pendingCatchupRecord,
+	hasPending bool,
+) (pendingCatchupRecord, bool, error) {
+	if unitID == "" || (spec.Guarantee == spi.DeliveryStateSnapshot && len(baselineEvents) > 0) {
+		return pending, hasPending, nil
+	}
+	freshSubscriber := !strings.Contains(collectorID, "#")
+	since, stopSeq, hasStopSeq, hasSince := h.replayAnchor(ctx, unitID, collectorID, freshSubscriber)
+	catchup := h.catchupEvents(buffer, joinAt, since, stopSeq, hasStopSeq, hasSince, freshSubscriber)
+	if len(catchup) == 0 {
+		return pending, hasPending, nil
+	}
+	merged, changed := mergePendingEvents(pending.Events, catchup)
+	if hasPending && !changed {
+		return pending, hasPending, nil
+	}
+	pending = pendingCatchupRecord{TargetCursor: h.physicalCursor(ctx, sensorKey), Events: merged}
+	if err := h.savePendingCatchup(ctx, collectorID, pending); err != nil {
+		return pendingCatchupRecord{}, false, err
+	}
+	return pending, true, nil
+}
+
+func (h *configAwareCollectorHost) startBaselineOrFinish(spec spi.CollectorSpec, unitID, collectorID string, baselineEvents []protocol.EventEnvelope, delivery *coalescedEventDelivery) {
+	if spec.Guarantee != spi.DeliveryStateSnapshot || unitID == "" {
+		// A live event may already be inside the engine sink waiting for
+		// cutover admission while holding the delivery lock. Never block
+		// Start (and therefore admission publication) on that lock.
+		go delivery.finishJoin()
+		return
+	}
+	replayCtx, cancelReplay := context.WithCancel(context.Background())
+	h.storeCancel(collectorID, cancelReplay)
+	go func() {
+		defer delivery.finishJoin()
+		delivery.deliverBaseline(replayCtx, baselineEvents)
+	}()
+}
+
+func (h *configAwareCollectorHost) startPendingJoin(spec spi.CollectorSpec, collectorID string, pending pendingCatchupRecord, baselineEvents []protocol.EventEnvelope, delivery *coalescedEventDelivery) {
+	replayCtx, cancelReplay := context.WithCancel(context.Background())
+	h.storeCancel(collectorID, cancelReplay)
+	go func() {
+		defer delivery.finishJoin()
+		if !h.deliverPendingCatchup(replayCtx, collectorID, pending, delivery) {
+			return
+		}
+		if spec.Guarantee == spi.DeliveryStateSnapshot {
+			delivery.deliverBaseline(replayCtx, baselineEvents)
+		}
+	}()
+}
+
+const (
+	pendingCatchupActorType = "cli_pending_catchup"
+	pendingCatchupStateKey  = "pending"
+)
+
+// pendingCatchupRecord persists catch-up events for a joining logical
+// subscriber together with the checkpoint they cover. The logical cursor is
+// published only after the subscriber's sink acknowledges every event, so a
+// shutdown or persistent sink failure can never strand an unacknowledged event
+// behind an already advanced durable cursor.
+type pendingCatchupRecord struct {
+	TargetCursor string                   `json:"target_cursor"`
+	Events       []protocol.EventEnvelope `json:"events"`
+}
+
+func pendingCatchupActorID(collectorID string) string {
+	sum := sha256.Sum256([]byte(collectorID))
+	return "collector:" + hex.EncodeToString(sum[:16])
+}
+
+func (h *configAwareCollectorHost) savePendingCatchup(ctx context.Context, collectorID string, rec pendingCatchupRecord) error {
+	if h == nil || h.store == nil || collectorID == "" {
+		return nil
+	}
+	sm, err := h.store.StateManager(pendingCatchupActorType, pendingCatchupActorID(collectorID))
+	if err != nil {
+		return err
+	}
+	if err := sm.Set(ctx, pendingCatchupStateKey, rec); err != nil {
+		return err
+	}
+	return sm.Save(ctx)
+}
+
+func (h *configAwareCollectorHost) loadPendingCatchup(ctx context.Context, collectorID string) (pendingCatchupRecord, bool, error) {
+	if h == nil || h.store == nil || collectorID == "" {
+		return pendingCatchupRecord{}, false, nil
+	}
+	sm, err := h.store.StateManager(pendingCatchupActorType, pendingCatchupActorID(collectorID))
+	if err != nil {
+		return pendingCatchupRecord{}, false, err
+	}
+	var rec pendingCatchupRecord
+	if err := sm.Get(ctx, pendingCatchupStateKey, &rec); err != nil {
+		if errors.Is(err, actorrt.ErrStateNotFound) {
+			return pendingCatchupRecord{}, false, nil
+		}
+		return pendingCatchupRecord{}, false, err
+	}
+	return rec, true, nil
+}
+
+func (h *configAwareCollectorHost) deletePendingCatchup(ctx context.Context, collectorID string) error {
+	if h == nil || h.store == nil || collectorID == "" {
+		return nil
+	}
+	sm, err := h.store.StateManager(pendingCatchupActorType, pendingCatchupActorID(collectorID))
+	if err != nil {
+		return err
+	}
+	if err := sm.Remove(ctx, pendingCatchupStateKey); err != nil && !errors.Is(err, actorrt.ErrStateNotFound) {
+		return err
+	}
+	return sm.Save(ctx)
+}
+
+func (h *configAwareCollectorHost) deliverPendingCatchup(ctx context.Context, collectorID string, pending pendingCatchupRecord, delivery *coalescedEventDelivery) bool {
+	for len(pending.Events) > 0 {
+		ev := pending.Events[0]
+		if !delivery.deliverRetry(ctx, ev) {
+			return false
+		}
+		pending.Events = pending.Events[1:]
+		if len(pending.Events) > 0 {
+			_ = h.savePendingCatchup(ctx, collectorID, pending)
+		}
+	}
+	finalizeCtx := context.WithoutCancel(ctx)
+	if h.cursors != nil {
+		h.cursors.publishLogicalAndRelease(finalizeCtx, collectorID, pending.TargetCursor)
+	}
+	_ = h.deletePendingCatchup(finalizeCtx, collectorID)
+	return true
+}
+
+func mergePendingEvents(existing, added []protocol.EventEnvelope) ([]protocol.EventEnvelope, bool) {
+	if len(added) == 0 {
+		return existing, false
+	}
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	for _, ev := range existing {
+		if ev.EventID != "" {
+			seen[ev.EventID] = struct{}{}
+		}
+	}
+	merged := slices.Clone(existing)
+	changed := false
+	for _, ev := range added {
+		if ev.EventID != "" {
+			if _, dup := seen[ev.EventID]; dup {
+				continue
+			}
+			seen[ev.EventID] = struct{}{}
+		}
+		merged = append(merged, ev)
+		changed = true
+	}
+	return merged, changed
+}
+
+func (h *configAwareCollectorHost) physicalCursor(ctx context.Context, sensorKey string) string {
+	if h == nil || h.cursors == nil {
+		return ""
+	}
+	return h.cursors.physicalCursor(ctx, sensorKey)
+}
+
+func (h *configAwareCollectorHost) clearStopTime(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.lastStop, key)
+	delete(h.lastStopSeq, key)
+}
+
+func (h *configAwareCollectorHost) takeStopTime(key string) (time.Time, uint64, bool, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at, ok := h.lastStop[key]
+	if ok {
+		delete(h.lastStop, key)
+	}
+	stopSeq, hasStopSeq := h.lastStopSeq[key]
+	if hasStopSeq {
+		delete(h.lastStopSeq, key)
+	}
+	return at, stopSeq, hasStopSeq, ok && !at.IsZero()
+}
+
+func (h *configAwareCollectorHost) storeCancel(collectorID string, cancel context.CancelFunc) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cancels == nil {
+		h.cancels = make(map[string]context.CancelFunc)
+	}
+	h.cancels[collectorID] = cancel
+}
+
+func (h *configAwareCollectorHost) registerSubscriber(collectorID string, spec spi.CollectorSpec) {
+	key := coalescedSensorKey(spec)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.subscriberOf == nil {
+		h.subscriberOf = make(map[string]string)
+	}
+	if h.sensorCount == nil {
+		h.sensorCount = make(map[string]int)
+	}
+	if _, exists := h.subscriberOf[collectorID]; !exists {
+		h.sensorCount[key]++
+	}
+	h.subscriberOf[collectorID] = key
+}
+
+func (h *configAwareCollectorHost) readUnitUpdatedAt(ctx context.Context, unitID string) (time.Time, bool) {
+	if h == nil || h.bridge == nil || unitID == "" {
+		return time.Time{}, false
+	}
+	h.bridge.mu.RLock()
+	st := h.bridge.store
+	h.bridge.mu.RUnlock()
+	if st == nil {
+		return time.Time{}, false
+	}
+	record, found, err := st.GetUnit(ctx, unitID)
+	if err != nil || !found || record.UpdatedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return record.UpdatedAt, true
+}
+
+func (h *configAwareCollectorHost) catchupEvents(buffer *coalescedSensorBuffer, joinAt, since time.Time, stopSeq uint64, hasStopSeq, hasSince, includeColdStart bool) []protocol.EventEnvelope {
+	var out []protocol.EventEnvelope
+	for _, rec := range buffer.snapshot() {
+		occurredAt := rec.observedAt
+		if rec.event.OccurredAt != nil && !rec.event.OccurredAt.IsZero() {
+			occurredAt = *rec.event.OccurredAt
+		}
+		coldStartVisible := includeColdStart && !occurredAt.Before(joinAt)
+		var observedAfterActivation bool
+		if hasStopSeq {
+			observedAfterActivation = rec.seq > stopSeq
+		} else {
+			observedAfterActivation = hasSince && !rec.observedAt.Before(since)
+		}
+		if !coldStartVisible && !observedAfterActivation {
+			continue
+		}
+		out = append(out, rec.event)
+	}
+	return out
+}
+
+func (h *configAwareCollectorHost) Stop(ctx context.Context, collectorID string) error {
+	if h == nil || h.coalescer == nil {
+		return nil
+	}
+	nowFn := h.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	h.mu.Lock()
+	sensorKey := h.subscriberOf[collectorID]
+	if anchorKey := logicalSignalKey(collectorID); anchorKey != "" {
+		if h.lastStop == nil {
+			h.lastStop = make(map[string]time.Time)
+		}
+		if h.lastStopSeq == nil {
+			h.lastStopSeq = make(map[string]uint64)
+		}
+		h.lastStop[anchorKey] = nowFn().UTC()
+		if buf := h.buffers[sensorKey]; buf != nil {
+			h.lastStopSeq[anchorKey] = buf.latestSeq()
+		} else {
+			delete(h.lastStopSeq, anchorKey)
+		}
+		h.pruneStopAnchorsLocked(nowFn().UTC())
+	}
+	if delivery := h.deliveries[collectorID]; delivery != nil {
+		delivery.stop()
+		delete(h.deliveries, collectorID)
+	}
+	if cancel := h.cancels[collectorID]; cancel != nil {
+		cancel()
+		delete(h.cancels, collectorID)
+	}
+	if sensorKey != "" {
+		delete(h.subscriberOf, collectorID)
+		h.sensorCount[sensorKey]--
+		if h.sensorCount[sensorKey] <= 0 {
+			delete(h.sensorCount, sensorKey)
+			delete(h.buffers, sensorKey)
+		}
+	}
+	h.mu.Unlock()
+	err := h.coalescer.Stop(ctx, collectorID)
+	if h.cursors != nil {
+		h.cursors.detachLogical(collectorID)
+	}
+	return err
+}
+
+func (h *configAwareCollectorHost) pruneStopAnchorsLocked(now time.Time) {
+	if len(h.lastStop) == 0 {
+		return
+	}
+	cutoff := now.Add(-stopAnchorRetention)
+	for key, at := range h.lastStop {
+		if at.Before(cutoff) {
+			delete(h.lastStop, key)
+			delete(h.lastStopSeq, key)
+		}
+	}
+	for len(h.lastStop) > maxStopAnchors {
+		var oldestKey string
+		var oldest time.Time
+		for key, at := range h.lastStop {
+			if oldestKey == "" || at.Before(oldest) {
+				oldestKey = key
+				oldest = at
+			}
+		}
+		delete(h.lastStop, oldestKey)
+		delete(h.lastStopSeq, oldestKey)
+	}
+}
+
+func (h *configAwareCollectorHost) Kind() string {
+	if h == nil || h.coalescer == nil {
+		return "thalamus:"
+	}
+	return h.coalescer.Kind()
+}
+
 func signalNameFromCollectorID(collectorID string) string {
 	_, address, found := strings.Cut(collectorID, ":")
 	if !found {
@@ -3577,6 +4483,14 @@ func registerSignalPoller(
 		collectorID := spec.ID
 		if cfg, ok := bridge.signalConfig(collectorID); ok {
 			spec.ConfigJSON = cfg
+		}
+		if isVirtualSensorCollectorID(collectorID) {
+			spec.ID = signalNameForVirtualSensor(spec)
+			poll, err := provider.NewPoller(spec, deps)
+			if err != nil {
+				return nil, err
+			}
+			return wrapPluginPoll("", collectorID, poll, nil), nil
 		}
 		unitID, _, hasUnit := strings.Cut(collectorID, ":")
 		if !hasUnit {

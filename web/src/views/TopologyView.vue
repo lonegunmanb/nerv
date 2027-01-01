@@ -23,6 +23,7 @@ import {
   type TopologyLayout,
 } from '../topology/layout'
 import ShadowPanel from '../components/ShadowPanel.vue'
+import NeuronBlindspotPanel from '../components/NeuronBlindspotPanel.vue'
 
 type GlyphKind = 'signal' | 'gate' | 'neuron' | 'timeout' | 'judge' | 'task' | 'reflex' | 'retire'
 
@@ -98,6 +99,8 @@ const layoutResult = ref<TopologyLayout>({ positions: new Map(), edges: [] })
 const showLegend = ref(true)
 const pulsing = ref(false)
 const shadowPanelActive = ref(false)
+const neuronPanelActive = ref(false)
+const inspectorDismissed = ref(false)
 
 let storedPositions = new Map<string, Point>()
 let initialRoutePending = initialUnit !== ''
@@ -267,9 +270,19 @@ function syncInspectorVisibility(open: boolean) {
   if (slot) slot.style.display = open ? '' : 'none'
 }
 
+function updateInspectorVisibility() {
+  syncInspectorVisibility(!inspectorDismissed.value
+    && (inspectorOpen.value || shadowPanelActive.value || neuronPanelActive.value))
+}
+
 function onShadowActive(active: boolean) {
   shadowPanelActive.value = active
-  syncInspectorVisibility(inspectorOpen.value || active)
+  updateInspectorVisibility()
+}
+
+function onNeuronActive(active: boolean) {
+  neuronPanelActive.value = active
+  updateInspectorVisibility()
 }
 
 function resetLayout() {
@@ -280,17 +293,22 @@ function resetLayout() {
 function closeInspector() {
   inspectorOpen.value = false
   selectedNodeID.value = ''
+  inspectorDismissed.value = true
+  updateInspectorVisibility()
 }
 
 function openInspector(address: string) {
+  inspectorDismissed.value = false
   selectedNodeID.value = address
   inspectorOpen.value = true
+  updateInspectorVisibility()
 }
 
 function resetForIdentity() {
   treeRequestID += 1
   topologyRequestID += 1
   shadowPanelActive.value = false
+  neuronPanelActive.value = false
   syncInspectorVisibility(false)
   unitGroups.value = []
   topology.value = null
@@ -300,17 +318,20 @@ function resetForIdentity() {
   expandedUnits.value = []
   expandedModules.value = []
   closeInspector()
+  inspectorDismissed.value = false
   resetLayout()
 }
 
 function resetForUnit() {
   shadowPanelActive.value = false
+  neuronPanelActive.value = false
   syncInspectorVisibility(false)
   topology.value = null
   sourceFiles.value = []
   selectedSourcePath.value = ''
   activeTab.value = 'topology'
   closeInspector()
+  inspectorDismissed.value = false
   resetLayout()
 }
 
@@ -401,12 +422,12 @@ async function loadTree(epoch: number) {
   const requestID = ++treeRequestID
   const stale = () => epoch !== sessionState.epoch || requestID !== treeRequestID
   try {
-    const response = await apiFetch<DirectoryListResponse>('/api/v1/directories')
+    const response = await apiFetch<DirectoryListResponse>('/api/v1/directories?include_dormant=1')
     if (stale()) return
     const active = response.directories.filter(directory => directory.active_unit_count > 0)
     const details = await Promise.all(active.map(async directory => {
       try {
-        return await apiFetch<DirectoryDetail>(`/api/v1/directories/detail?${directoryQuery(directory.path)}`)
+        return await apiFetch<DirectoryDetail>(`/api/v1/directories/detail?${directoryQuery(directory.path)}&include_dormant=1`)
       } catch {
         return null
       }
@@ -585,7 +606,8 @@ function nodeBadge(node: TopologyNode): string {
 }
 
 watch(inspectorOpen, open => {
-  syncInspectorVisibility(open || shadowPanelActive.value)
+  if (open) inspectorDismissed.value = false
+  updateInspectorVisibility()
 })
 
 watch(() => sessionState.ready, ready => {
@@ -623,7 +645,7 @@ onMounted(() => {
   unsubscribePulse = subscribePulse((event) => {
     refreshFromPulse(event.unit_id)
   })
-  void nextTick(() => syncInspectorVisibility(inspectorOpen.value || shadowPanelActive.value))
+  void nextTick(() => updateInspectorVisibility())
 })
 
 onBeforeUnmount(() => {
@@ -924,6 +946,12 @@ onBeforeUnmount(() => {
         :unit-id="selectedUnitID"
         :selected-judge="selectedJudgeAddress"
         @active="onShadowActive"
+      />
+      <NeuronBlindspotPanel
+        v-if="sessionState.ready && selectedUnitID"
+        :key="`neuron:${sessionState.epoch}:${selectedUnitID}`"
+        :unit-id="selectedUnitID"
+        @active="onNeuronActive"
       />
     </Teleport>
   </div>

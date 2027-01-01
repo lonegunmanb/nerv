@@ -651,25 +651,76 @@ func testReminderErrorBatch(t *testing.T, s store.Store) {
 }
 
 type collectorLog struct {
+	mu               sync.Mutex
 	started, stopped []string
 	specs            []spi.CollectorSpec
 	active           map[string]bool
 	failID           string
 	fault            error
+	attempts         map[string]int
+	failedAttempts   map[string]int
+	failNotify       map[string]chan struct{}
 }
 
 func (*collectorLog) Kind() string { return "fixture" }
+
+func (h *collectorLog) expectStartFailure(id string, fault error) <-chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failID = id
+	h.fault = fault
+	if h.failNotify == nil {
+		h.failNotify = make(map[string]chan struct{})
+	}
+	ch := make(chan struct{}, 1)
+	h.failNotify[id] = ch
+	return ch
+}
+
+func (h *collectorLog) attemptCount(id string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.attempts[id]
+}
+
+func (h *collectorLog) failedAttemptCount(id string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.failedAttempts[id]
+}
+
+func (h *collectorLog) activeCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.active)
+}
 
 func (h *collectorLog) Start(_ context.Context, spec spi.CollectorSpec, sink spi.EventSink) error {
 	if err := spec.Validate(); err != nil {
 		return err
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if sink == nil || h.active[spec.ID] {
 		return fmt.Errorf("invalid or duplicate collector start: %s", spec.ID)
 	}
+	if h.attempts == nil {
+		h.attempts = make(map[string]int)
+	}
+	h.attempts[spec.ID]++
 	h.started = append(h.started, spec.ID)
 	h.specs = append(h.specs, spec)
 	if spec.ID == h.failID {
+		if h.failedAttempts == nil {
+			h.failedAttempts = make(map[string]int)
+		}
+		h.failedAttempts[spec.ID]++
+		if ch := h.failNotify[spec.ID]; ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
 		return h.fault
 	}
 	if h.active == nil {
@@ -680,6 +731,8 @@ func (h *collectorLog) Start(_ context.Context, spec spi.CollectorSpec, sink spi
 }
 
 func (h *collectorLog) Stop(_ context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if !h.active[id] {
 		return fmt.Errorf("unexpected collector stop: %s", id)
 	}

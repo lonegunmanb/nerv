@@ -22,6 +22,8 @@ type ServerConfig struct {
 	Observer   RuntimeObserver
 	Mover      UnitMover
 	Shadow     ShadowReader
+	Neurons    NeuronObserver
+	Blindspot  BlindspotReader
 	DBDriver   string
 	StaticFS   fs.FS
 	Now        func() time.Time
@@ -73,6 +75,11 @@ func (s *Server) buildRootMux() http.Handler {
 		Store:  s.cfg.Store,
 		Shadow: s.cfg.Shadow,
 	}).RegisterShadowRoutes(apiMux)
+	NewNeuronHandler(NeuronHandlerConfig{
+		Store:     s.cfg.Store,
+		Neurons:   s.cfg.Neurons,
+		Blindspot: s.cfg.Blindspot,
+	}).RegisterNeuronRoutes(apiMux)
 	notFound := func(w http.ResponseWriter, _ *http.Request) { WriteNotFound(w) }
 	apiMux.HandleFunc("/api", notFound)
 	apiMux.HandleFunc("/api/", notFound)

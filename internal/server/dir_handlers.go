@@ -371,6 +371,18 @@ func (h *DirHandler) handleWhoami(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func includeDormantRequested(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return false
+	}
+	raw := strings.ToLower(strings.TrimSpace(values.Get("include_dormant")))
+	return raw == "1" || raw == "true" || raw == "yes"
+}
+
 func (h *DirHandler) handleListDirectories(w http.ResponseWriter, r *http.Request) {
 	principal, ok := requestPrincipal(w, r)
 	if !ok {
@@ -390,7 +402,7 @@ func (h *DirHandler) handleListDirectories(w http.ResponseWriter, r *http.Reques
 		writeStoreError(w, err)
 		return
 	}
-	activeCounts, archivedCount, err := h.unitCounts(r.Context(), st, principal, units)
+	activeCounts, archivedCount, err := h.unitCounts(r.Context(), st, principal, units, includeDormantRequested(r))
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -428,11 +440,12 @@ func (h *DirHandler) handleListDirectories(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-func (h *DirHandler) unitCounts(ctx context.Context, st store.Store, p authz.Principal, units []store.UnitRecord) (map[string]int, int, error) {
+func (h *DirHandler) unitCounts(ctx context.Context, st store.Store, p authz.Principal, units []store.UnitRecord, includeDormant bool) (map[string]int, int, error) {
 	activeCounts := make(map[string]int)
 	archivedCount := 0
 	for _, unit := range units {
-		if unit.Status != store.UnitStatusActive && unit.Status != store.UnitStatusArchived {
+		if unit.Status != store.UnitStatusActive && unit.Status != store.UnitStatusArchived &&
+			(!includeDormant || unit.Status != store.UnitStatusDormant) {
 			continue
 		}
 		normDir, err := store.NormalizeDirPath(unit.DirPath)
@@ -449,7 +462,7 @@ func (h *DirHandler) unitCounts(ctx context.Context, st store.Store, p authz.Pri
 		if !exists || !dec.CanRead {
 			continue
 		}
-		if unit.Status == store.UnitStatusActive {
+		if unit.Status == store.UnitStatusActive || (includeDormant && unit.Status == store.UnitStatusDormant) {
 			activeCounts[normDir]++
 		} else {
 			archivedCount++
@@ -560,7 +573,7 @@ func (h *DirHandler) handleGetDirectoryDetail(w http.ResponseWriter, r *http.Req
 		return
 	}
 	rec := chain[len(chain)-1]
-	units, err := h.readableActiveUnits(r.Context(), st, principal, normPath)
+	units, err := h.readableActiveUnits(r.Context(), st, principal, normPath, includeDormantRequested(r))
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -580,14 +593,14 @@ func (h *DirHandler) handleGetDirectoryDetail(w http.ResponseWriter, r *http.Req
 	})
 }
 
-func (h *DirHandler) readableActiveUnits(ctx context.Context, st store.Store, p authz.Principal, normPath string) ([]store.UnitRecord, error) {
+func (h *DirHandler) readableActiveUnits(ctx context.Context, st store.Store, p authz.Principal, normPath string, includeDormant bool) ([]store.UnitRecord, error) {
 	all, err := st.ListUnits(ctx)
 	if err != nil {
 		return nil, err
 	}
 	units := make([]store.UnitRecord, 0)
 	for _, unit := range all {
-		if unit.Status != store.UnitStatusActive {
+		if unit.Status != store.UnitStatusActive && (!includeDormant || unit.Status != store.UnitStatusDormant) {
 			continue
 		}
 		unitDir, normErr := store.NormalizeDirPath(unit.DirPath)
