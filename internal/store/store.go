@@ -25,7 +25,9 @@ type UnitStatus string
 
 const (
 	UnitStatusActive   UnitStatus = "ACTIVE"
+	UnitStatusDormant  UnitStatus = "DORMANT"
 	UnitStatusArchived UnitStatus = "ARCHIVED"
+	UnitStatusResolved UnitStatus = "RESOLVED"
 )
 
 // UnitRecord represents a managed unit. Stores normalize times to UTC microseconds.
@@ -51,13 +53,13 @@ func (u UnitRecord) Validate() error {
 		return fmt.Errorf("%w: plan revision must not be blank", ErrInvalidArgument)
 	}
 	switch u.Status {
-	case UnitStatusActive:
+	case UnitStatusActive, UnitStatusDormant:
 		if u.ArchivedAt != nil {
-			return fmt.Errorf("%w: active unit must not have archived_at", ErrInvalidArgument)
+			return fmt.Errorf("%w: %s unit must not have archived_at", ErrInvalidArgument, strings.ToLower(string(u.Status)))
 		}
-	case UnitStatusArchived:
+	case UnitStatusArchived, UnitStatusResolved:
 		if u.ArchivedAt == nil || u.ArchivedAt.IsZero() {
-			return fmt.Errorf("%w: archived unit requires archived_at", ErrInvalidArgument)
+			return fmt.Errorf("%w: %s unit requires archived_at", ErrInvalidArgument, strings.ToLower(string(u.Status)))
 		}
 	default:
 		return fmt.Errorf("%w: unknown unit status %q", ErrInvalidArgument, u.Status)

@@ -150,12 +150,13 @@ type Engine struct {
 }
 
 type loadedUnit struct {
-	unitID     string
-	sourcePath string
-	plan       *lang.CompiledPlan
-	eval       *replay.ExprEvaluator
-	record     store.UnitRecord
-	fenced     atomic.Bool
+	unitID         string
+	sourcePath     string
+	plan           *lang.CompiledPlan
+	eval           *replay.ExprEvaluator
+	record         store.UnitRecord
+	fenced         atomic.Bool
+	lifecycleState atomic.Pointer[store.UnitStatus]
 
 	gateByAddr     map[string]lang.PlanGateNode
 	timeoutByAddr  map[string]lang.PlanTimeoutNode
@@ -937,10 +938,13 @@ func (e *Engine) LoadUnit(ctx context.Context, unitID, sourcePath string, plan *
 		rollback()
 		return err
 	}
-	started, err := e.startUnitCollectors(ctx, unit, nil)
-	if err != nil {
-		rollback()
-		return err
+	var started []string
+	if record.Status == store.UnitStatusActive {
+		started, err = e.startUnitCollectors(ctx, unit, nil)
+		if err != nil {
+			rollback()
+			return err
+		}
 	}
 	unit.collectorIDs = started
 	nextMarker := unitRuntimeMarker{Incarnation: incarnation, AppliedRevision: plan.PlanRevision}
@@ -994,7 +998,7 @@ func (e *Engine) prepareUnitRecord(ctx context.Context, unitID, sourcePath strin
 	if err != nil {
 		return store.UnitRecord{}, err
 	}
-	if found && record.Status == store.UnitStatusArchived {
+	if found && (record.Status == store.UnitStatusArchived || record.Status == store.UnitStatusResolved) {
 		return store.UnitRecord{}, ErrUnitArchived
 	}
 	if !found {
@@ -1010,7 +1014,9 @@ func (e *Engine) prepareUnitRecord(ctx context.Context, unitID, sourcePath strin
 	} else {
 		record.PlanRevision = plan.PlanRevision
 		record.SourcePath = sourcePath
-		record.Status = store.UnitStatusActive
+		if record.Status != store.UnitStatusDormant {
+			record.Status = store.UnitStatusActive
+		}
 		if record.AuthzEpoch == 0 {
 			record.AuthzEpoch = 1
 		}
@@ -1123,6 +1129,9 @@ func (e *Engine) Recover(ctx context.Context) error {
 		return err
 	}
 	for _, unit := range e.activeUnitsSnapshot() {
+		if unit.lifecycleStatus() == store.UnitStatusResolved {
+			return ErrUnitArchived
+		}
 		if err := e.hydrateGateSnapshots(ctx, unit); err != nil {
 			return err
 		}
@@ -1244,6 +1253,9 @@ func (e *Engine) recoverTimeoutReminder(ctx context.Context, actorID string) err
 	unit := e.getUnit(unitID)
 	if unit == nil || actorIDIncarnation(actorID) != unit.incarnation {
 		return nil
+	}
+	if unit.lifecycleStatus() == store.UnitStatusDormant {
+		return e.scheduler.Cancel(ctx, "timeout", actorID, actors.TimeoutDueReminder)
 	}
 	state, err := e.readTimeoutState(ctx, actorID)
 	if errors.Is(err, actorrt.ErrStateNotFound) {
@@ -1893,6 +1905,12 @@ func (e *Engine) dispatchReminder(ctx context.Context, rec store.ReminderRecord)
 	}
 	unit := e.getUnit(unitID)
 	if unit == nil {
+		return nil
+	}
+	if unit.lifecycleStatus() == store.UnitStatusResolved {
+		return nil
+	}
+	if rec.ActorType == "timeout" && unit.lifecycleStatus() == store.UnitStatusDormant {
 		return nil
 	}
 	switch rec.ActorType {
@@ -2791,6 +2809,7 @@ func newLoadedUnit(unitID, sourcePath string, plan *lang.CompiledPlan, evaluator
 			}
 		}
 	}
+	unit.setLifecycleStatus(record.Status)
 	return unit
 }
 

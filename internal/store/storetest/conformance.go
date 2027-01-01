@@ -132,6 +132,20 @@ func unitLifecycle(t *testing.T, s store.Store) {
 	updated = normalizedUnit(updated)
 	wantLegacyUnit(t, s, updated)
 
+	dormant := updated
+	dormant.Status = store.UnitStatusDormant
+	dormant.ArchivedAt = nil
+	dormant.UpdatedAt = updated.UpdatedAt.Add(time.Minute)
+	wantError(t, "validate dormant unit", dormant.Validate(), nil)
+	wantError(t, "upsert dormant unit", s.UpsertUnit(ctx, dormant), nil)
+	wantLegacyUnit(t, s, normalizedUnit(dormant))
+	revived := dormant
+	revived.Status = store.UnitStatusActive
+	revived.UpdatedAt = dormant.UpdatedAt.Add(time.Minute)
+	wantError(t, "upsert revived unit", s.UpsertUnit(ctx, revived), nil)
+	wantLegacyUnit(t, s, normalizedUnit(revived))
+	updated = normalizedUnit(revived)
+
 	at := fixtureTime().Add(3 * time.Hour)
 	wantError(t, "archive active unit", s.ArchiveUnit(ctx, first.UnitID, "first reason", at), nil)
 	archivedAt := utcMicro(at)
@@ -148,6 +162,16 @@ func unitLifecycle(t *testing.T, s store.Store) {
 	wantLegacyUnit(t, s, normalizedUnit(replacement))
 	wantError(t, "upsert active record over archived record", s.UpsertUnit(ctx, first), nil)
 	wantLegacyUnit(t, s, normalizedUnit(first))
+
+	resolved := unitFixture("resolved-unit")
+	resolvedAt := utcMicro(at.Add(4 * time.Hour))
+	resolved.Status = store.UnitStatusResolved
+	resolved.RetireReason = "resolved"
+	resolved.ArchivedAt = &resolvedAt
+	resolved.UpdatedAt = resolvedAt
+	wantError(t, "validate resolved unit", resolved.Validate(), nil)
+	wantError(t, "upsert resolved unit", s.UpsertUnit(ctx, resolved), nil)
+	wantLegacyUnit(t, s, normalizedUnit(resolved))
 }
 
 func reminderUpsertAndDueOrder(t *testing.T, s store.Store) {
@@ -191,6 +215,13 @@ func coldRestartPersistence(t *testing.T, s store.Store, reopen func(*testing.T)
 	u := unitFixture(id)
 	u.Status, u.RetireReason, u.ArchivedAt = store.UnitStatusArchived, "retired", ptr(fixtureTime().Add(time.Hour))
 	unitErr := s.UpsertUnit(ctx, u)
+	dormant := unitFixture("dormant-unit")
+	dormant.Status, dormant.UpdatedAt = store.UnitStatusDormant, fixtureTime().Add(2*time.Hour)
+	dormantErr := s.UpsertUnit(ctx, dormant)
+	resolved := unitFixture("resolved-unit")
+	resolvedAt := utcMicro(fixtureTime().Add(3 * time.Hour))
+	resolved.Status, resolved.RetireReason, resolved.ArchivedAt, resolved.UpdatedAt = store.UnitStatusResolved, "resolved", &resolvedAt, resolvedAt
+	resolvedErr := s.UpsertUnit(ctx, resolved)
 	r := reminderFixture(actorType, id, "fire/'雪'", fixtureTime())
 	future := reminderFixture(actorType, id, "later", r.DueAt.Add(time.Microsecond))
 	r.TickGen = math.MaxInt64
@@ -203,11 +234,15 @@ func coldRestartPersistence(t *testing.T, s store.Store, reopen func(*testing.T)
 	wantStateAbsent(t, m, "draft")
 	wantCursor(t, s, id, cursor)
 	wantError(t, "upsert durable archived unit", unitErr, nil)
+	wantError(t, "upsert durable dormant unit", dormantErr, nil)
+	wantError(t, "upsert durable resolved unit", resolvedErr, nil)
 	wantError(t, "upsert durable reminder", reminderErr, nil)
 	wantError(t, "upsert future reminder", futureErr, nil)
 	wantActors(t, s, actorType, []string{id})
-	wantLegacyUnits(t, s, []store.UnitRecord{normalizedUnit(u)})
+	wantLegacyUnits(t, s, []store.UnitRecord{normalizedUnit(dormant), normalizedUnit(resolved), normalizedUnit(u)})
 	wantLegacyUnit(t, s, normalizedUnit(u))
+	wantLegacyUnit(t, s, normalizedUnit(dormant))
+	wantLegacyUnit(t, s, normalizedUnit(resolved))
 	wantDue(t, s, utcMicro(r.DueAt), r)
 	wantDue(t, s, utcMicro(future.DueAt), r, future)
 
@@ -216,6 +251,8 @@ func coldRestartPersistence(t *testing.T, s store.Store, reopen func(*testing.T)
 	s = reopen(t)
 	wantDue(t, s, future.DueAt, future)
 	wantLegacyUnit(t, s, normalizedUnit(u))
+	wantLegacyUnit(t, s, normalizedUnit(dormant))
+	wantLegacyUnit(t, s, normalizedUnit(resolved))
 	wantCursor(t, s, id, cursor)
 	wantState(t, actor(t, s, actorType, id), key, "committed")
 }
@@ -315,9 +352,16 @@ func checkRecordValidation(t *testing.T, s store.Store, u store.UnitRecord, r st
 		{"ZeroCreatedAt", func(u *store.UnitRecord) { u.CreatedAt = time.Time{} }},
 		{"ZeroUnitUpdatedAt", func(u *store.UnitRecord) { u.UpdatedAt = time.Time{} }},
 		{"ActiveWithArchivedAt", func(u *store.UnitRecord) { u.ArchivedAt = ptr(fixtureTime()) }},
+		{"DormantWithArchivedAt", func(u *store.UnitRecord) {
+			u.Status, u.ArchivedAt = store.UnitStatusDormant, ptr(fixtureTime())
+		}},
 		{"ArchivedWithoutArchivedAt", func(u *store.UnitRecord) { u.Status = store.UnitStatusArchived }},
 		{"ArchivedWithZeroArchivedAt", func(u *store.UnitRecord) {
 			u.Status, u.ArchivedAt = store.UnitStatusArchived, ptr(time.Time{})
+		}},
+		{"ResolvedWithoutArchivedAt", func(u *store.UnitRecord) { u.Status = store.UnitStatusResolved }},
+		{"ResolvedWithZeroArchivedAt", func(u *store.UnitRecord) {
+			u.Status, u.ArchivedAt = store.UnitStatusResolved, ptr(time.Time{})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
