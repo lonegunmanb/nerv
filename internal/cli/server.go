@@ -31,9 +31,11 @@ import (
 )
 
 const (
-	staticUnitID      = "static"
-	opHandlerCapacity = 1024
-	shutdownBudget    = 10 * time.Second
+	staticUnitID         = "static"
+	opHandlerCapacity    = 1024
+	shutdownBudget       = 10 * time.Second
+	actionRouteActorType = "action_route"
+	actionRouteStateKey  = "route"
 )
 
 func newServerCmd(opts Options) *cobra.Command {
@@ -465,6 +467,7 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 	}
 	watchMgr, err = watch.NewManager(watch.ManagerOptions{
 		RootDir:        filepath.Join(cfg.stateDir, "watches"),
+		ModuleRoot:     moduleRoot,
 		Units:          st,
 		Registry:       components.schemas,
 		Loader:         loader,
@@ -514,6 +517,7 @@ func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serve
 	}
 	bridge := newPluginActionBridge()
 	bridge.setStore(st)
+	bridge.setRouteRuntime(providers, deps)
 	if err := registerProviderBridges(providers, collectors, runner, bridge, deps); err != nil {
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
@@ -625,32 +629,38 @@ type candidateQuery struct {
 }
 
 type pluginActionBridge struct {
-	mu           sync.RWMutex
-	hydrated     bool
-	store        store.Store
-	handlers     map[actionHandlerKey]plugin.ActionHandler
-	configs      map[actionHandlerKey]map[string]string
-	unitHandlers map[string][]actionHandlerKey
-	signalCfgs   map[string][]byte
-	unitSignals  map[string][]string
-	remoteRefs   map[remoteRefKey]plugin.ActionHandler
-	opHandlers   map[string]plugin.ActionHandler
-	opUnits      map[string]string
-	opOrder      []string
-	opCapacity   int
+	mu            sync.RWMutex
+	hydrated      bool
+	store         store.Store
+	providers     *plugin.Registry
+	deps          plugin.ProviderDeps
+	handlers      map[actionHandlerKey]plugin.ActionHandler
+	configs       map[actionHandlerKey]map[string]string
+	unitHandlers  map[string][]actionHandlerKey
+	signalCfgs    map[string][]byte
+	unitSignals   map[string][]string
+	stagedSignals map[string][]byte
+	stagedUnits   map[string]*stagedUnitBinding
+	remoteRefs    map[remoteRefKey]plugin.ActionHandler
+	opHandlers    map[string]plugin.ActionHandler
+	opUnits       map[string]string
+	opOrder       []string
+	opCapacity    int
 }
 
 func newPluginActionBridge() *pluginActionBridge {
 	return &pluginActionBridge{
-		handlers:     make(map[actionHandlerKey]plugin.ActionHandler),
-		configs:      make(map[actionHandlerKey]map[string]string),
-		unitHandlers: make(map[string][]actionHandlerKey),
-		signalCfgs:   make(map[string][]byte),
-		unitSignals:  make(map[string][]string),
-		remoteRefs:   make(map[remoteRefKey]plugin.ActionHandler),
-		opHandlers:   make(map[string]plugin.ActionHandler),
-		opUnits:      make(map[string]string),
-		opCapacity:   opHandlerCapacity,
+		handlers:      make(map[actionHandlerKey]plugin.ActionHandler),
+		configs:       make(map[actionHandlerKey]map[string]string),
+		unitHandlers:  make(map[string][]actionHandlerKey),
+		signalCfgs:    make(map[string][]byte),
+		unitSignals:   make(map[string][]string),
+		stagedSignals: make(map[string][]byte),
+		stagedUnits:   make(map[string]*stagedUnitBinding),
+		remoteRefs:    make(map[remoteRefKey]plugin.ActionHandler),
+		opHandlers:    make(map[string]plugin.ActionHandler),
+		opUnits:       make(map[string]string),
+		opCapacity:    opHandlerCapacity,
 	}
 }
 
@@ -659,6 +669,140 @@ func (b *pluginActionBridge) setStore(st store.Store) {
 	defer b.mu.Unlock()
 	b.store = st
 	b.hydrated = false
+}
+
+func (b *pluginActionBridge) setRouteRuntime(providers *plugin.Registry, deps plugin.ProviderDeps) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.providers = providers
+	b.deps = deps
+}
+
+type durableActionRoute struct {
+	OperationID  string            `json:"operation_id"`
+	UnitID       string            `json:"unit_id,omitempty"`
+	Provider     string            `json:"provider"`
+	ActionType   string            `json:"action_type"`
+	PlanRevision string            `json:"plan_revision,omitempty"`
+	NodeAddress  string            `json:"node_address,omitempty"`
+	Config       map[string]string `json:"config,omitempty"`
+}
+
+func actionRouteActorID(operationID string) string {
+	sum := sha256.Sum256([]byte(operationID))
+	return "op:" + hex.EncodeToString(sum[:])
+}
+
+func sanitizeDurableRouteConfig(cfg map[string]string) map[string]string {
+	if len(cfg) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(cfg))
+	for key, value := range cfg {
+		lower := strings.ToLower(key)
+		if (strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password")) &&
+			lower != "token_ref" && !isSecretRefExpr(value) {
+			continue
+		}
+		out[key] = value
+	}
+	return out
+}
+
+func (b *pluginActionBridge) persistActionRoute(ctx context.Context, operationID string, route durableActionRoute) error {
+	if operationID == "" {
+		return nil
+	}
+	b.mu.RLock()
+	st := b.store
+	b.mu.RUnlock()
+	if st == nil {
+		return nil
+	}
+	if route.Provider == "" || route.ActionType == "" {
+		return errors.New("cli: durable action route requires provider and action type")
+	}
+	route.OperationID = operationID
+	route.Config = sanitizeDurableRouteConfig(route.Config)
+	sm, err := st.StateManager(actionRouteActorType, actionRouteActorID(operationID))
+	if err != nil {
+		return fmt.Errorf("cli: open durable action route %q: %w", operationID, err)
+	}
+	if err := sm.Set(ctx, actionRouteStateKey, route); err != nil {
+		return fmt.Errorf("cli: persist durable action route %q: %w", operationID, err)
+	}
+	if err := sm.Save(ctx); err != nil {
+		return fmt.Errorf("cli: save durable action route %q: %w", operationID, err)
+	}
+	return nil
+}
+
+func (b *pluginActionBridge) lookupDurableRoute(ctx context.Context, operationID string) (durableActionRoute, plugin.ActionHandler, bool, error) {
+	if operationID == "" {
+		return durableActionRoute{}, nil, false, nil
+	}
+	b.mu.RLock()
+	st := b.store
+	providers := b.providers
+	deps := b.deps
+	b.mu.RUnlock()
+	if st == nil {
+		return durableActionRoute{}, nil, false, nil
+	}
+	sm, err := st.StateManager(actionRouteActorType, actionRouteActorID(operationID))
+	if err != nil {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: open durable action route %q: %w", operationID, err)
+	}
+	var route durableActionRoute
+	err = sm.Get(ctx, actionRouteStateKey, &route)
+	if errors.Is(err, actorrt.ErrStateNotFound) {
+		return durableActionRoute{}, nil, false, nil
+	}
+	if err != nil {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: read durable action route %q: %w", operationID, err)
+	}
+	if route.Provider == "" || route.ActionType == "" {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: durable action route %q is incomplete", operationID)
+	}
+	if providers == nil {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: provider registry unavailable for durable action route %q", operationID)
+	}
+	provider, ok := providers.Get(route.Provider)
+	if !ok {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: provider %q unavailable for durable action route %q", route.Provider, operationID)
+	}
+	raw, err := json.Marshal(route.Config)
+	if err != nil {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: encode durable action route %q: %w", operationID, err)
+	}
+	handler, err := provider.NewActionHandler(route.ActionType, raw, deps)
+	if err != nil {
+		return durableActionRoute{}, nil, false, fmt.Errorf("cli: rebuild durable action route %q: %w", operationID, err)
+	}
+	return route, handler, true, nil
+}
+
+func (b *pluginActionBridge) deleteDurableRoute(ctx context.Context, operationID string) error {
+	if operationID == "" {
+		return nil
+	}
+	b.mu.RLock()
+	st := b.store
+	b.mu.RUnlock()
+	if st == nil {
+		return nil
+	}
+	sm, err := st.StateManager(actionRouteActorType, actionRouteActorID(operationID))
+	if err != nil {
+		return fmt.Errorf("cli: open durable action route %q for deletion: %w", operationID, err)
+	}
+	if err := sm.Remove(ctx, actionRouteStateKey); err != nil && !errors.Is(err, actorrt.ErrStateNotFound) {
+		return fmt.Errorf("cli: remove durable action route %q: %w", operationID, err)
+	}
+	if err := sm.Save(ctx); err != nil {
+		return fmt.Errorf("cli: save durable action route %q deletion: %w", operationID, err)
+	}
+	return nil
 }
 
 // hydrateOperationUnits recovers operation-to-unit ownership from persisted
@@ -744,6 +888,9 @@ func (b *pluginActionBridge) knownUnitIDs() map[string]struct{} {
 func (b *pluginActionBridge) signalConfig(collectorID string) ([]byte, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	if cfg, ok := b.stagedSignals[collectorID]; ok {
+		return cfg, true
+	}
 	cfg, ok := b.signalCfgs[collectorID]
 	return cfg, ok
 }
@@ -759,9 +906,78 @@ type cachedActionHandler struct {
 	cfg     map[string]string
 }
 
-func (b *pluginActionBridge) replaceUnit(unitID string, signals []cachedSignalConfig, handlers []cachedActionHandler) {
+// stagedUnitBinding holds a candidate plan's provider bindings until the
+// engine cutover commits. Live v1 bindings stay intact for rejected cutovers
+// and rollback restarts.
+type stagedUnitBinding struct {
+	unitID       string
+	signals      []cachedSignalConfig
+	handlers     []cachedActionHandler
+	collectorIDs []string
+}
+
+func (b *pluginActionBridge) stageUnit(binding *stagedUnitBinding) *stagedUnitBinding {
+	if binding == nil {
+		return nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.stagedUnits == nil {
+		b.stagedUnits = make(map[string]*stagedUnitBinding)
+	}
+	if b.stagedSignals == nil {
+		b.stagedSignals = make(map[string][]byte)
+	}
+	if prev := b.stagedUnits[binding.unitID]; prev != nil {
+		for _, collectorID := range prev.collectorIDs {
+			delete(b.stagedSignals, collectorID)
+		}
+	}
+	collectorIDs := make([]string, 0, len(binding.signals))
+	for _, signal := range binding.signals {
+		b.stagedSignals[signal.collectorID] = signal.raw
+		collectorIDs = append(collectorIDs, signal.collectorID)
+	}
+	staged := &stagedUnitBinding{
+		unitID:       binding.unitID,
+		signals:      slices.Clone(binding.signals),
+		handlers:     slices.Clone(binding.handlers),
+		collectorIDs: collectorIDs,
+	}
+	b.stagedUnits[binding.unitID] = staged
+	return staged
+}
+
+func (b *pluginActionBridge) commitStaged(staged *stagedUnitBinding) {
+	if staged == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, collectorID := range staged.collectorIDs {
+		delete(b.stagedSignals, collectorID)
+	}
+	if b.stagedUnits[staged.unitID] == staged {
+		delete(b.stagedUnits, staged.unitID)
+	}
+	b.replaceUnitLocked(staged.unitID, staged.signals, staged.handlers)
+}
+
+func (b *pluginActionBridge) discardStaged(staged *stagedUnitBinding) {
+	if staged == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, collectorID := range staged.collectorIDs {
+		delete(b.stagedSignals, collectorID)
+	}
+	if b.stagedUnits[staged.unitID] == staged {
+		delete(b.stagedUnits, staged.unitID)
+	}
+}
+
+func (b *pluginActionBridge) replaceUnitLocked(unitID string, signals []cachedSignalConfig, handlers []cachedActionHandler) {
 	for _, key := range b.unitHandlers[unitID] {
 		delete(b.handlers, key)
 		delete(b.configs, key)
@@ -800,6 +1016,12 @@ func (b *pluginActionBridge) replaceUnit(unitID string, signals []cachedSignalCo
 func (b *pluginActionBridge) forgetUnit(unitID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if staged := b.stagedUnits[unitID]; staged != nil {
+		for _, collectorID := range staged.collectorIDs {
+			delete(b.stagedSignals, collectorID)
+		}
+		delete(b.stagedUnits, unitID)
+	}
 	for _, key := range b.unitHandlers[unitID] {
 		delete(b.handlers, key)
 		delete(b.configs, key)
@@ -821,6 +1043,13 @@ func (b *pluginActionBridge) lookupExact(key actionHandlerKey) (plugin.ActionHan
 	defer b.mu.RUnlock()
 	h, ok := b.handlers[key]
 	return h, ok
+}
+
+func (b *pluginActionBridge) handlerEntry(key actionHandlerKey, handler plugin.ActionHandler) cachedActionHandler {
+	b.mu.RLock()
+	cfg := b.configs[key]
+	b.mu.RUnlock()
+	return cachedActionHandler{key: key, handler: handler, cfg: cfg}
 }
 
 func (b *pluginActionBridge) rememberOperation(operationID string, handler plugin.ActionHandler) {
@@ -1142,12 +1371,13 @@ func operationTriggerTail(operationID string) (string, bool) {
 	return nodePart[end+1:], true
 }
 
-func (b *pluginActionBridge) candidates(q candidateQuery) []plugin.ActionHandler {
+func (b *pluginActionBridge) candidates(q candidateQuery) []cachedActionHandler {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	type rankedCandidate struct {
 		key     actionHandlerKey
 		handler plugin.ActionHandler
+		cfg     map[string]string
 		rank    int
 	}
 	found := make([]rankedCandidate, 0, len(b.handlers))
@@ -1170,7 +1400,7 @@ func (b *pluginActionBridge) candidates(q candidateQuery) []plugin.ActionHandler
 		case exactNode:
 			rank = 2
 		}
-		found = append(found, rankedCandidate{key: key, handler: handler, rank: rank})
+		found = append(found, rankedCandidate{key: key, handler: handler, cfg: cfg, rank: rank})
 	}
 	slices.SortFunc(found, func(a, b rankedCandidate) int {
 		if c := cmp.Compare(a.rank, b.rank); c != 0 {
@@ -1187,9 +1417,9 @@ func (b *pluginActionBridge) candidates(q candidateQuery) []plugin.ActionHandler
 		}
 		return cmp.Compare(a.key.Provider, b.key.Provider)
 	})
-	out := make([]plugin.ActionHandler, len(found))
+	out := make([]cachedActionHandler, len(found))
 	for i, candidate := range found {
-		out[i] = candidate.handler
+		out[i] = cachedActionHandler{key: candidate.key, handler: candidate.handler, cfg: candidate.cfg}
 	}
 	return out
 }
@@ -1215,6 +1445,7 @@ func NewPluginActionHarness(providers *plugin.Registry, deps plugin.ProviderDeps
 		deps.Now = now
 	}
 	bridge := newPluginActionBridge()
+	bridge.setRouteRuntime(providers, deps)
 	runner, err := local.NewLocalActionRunner(local.ActionRunnerOptions{})
 	if err != nil {
 		return nil, err
@@ -1286,17 +1517,30 @@ type pluginActionRouter struct {
 func (r *pluginActionRouter) Execute(ctx context.Context, req plugin.ActionRequest) (plugin.ActionReceipt, error) {
 	originalOperationID := req.Causal.OperationID
 	unitID := r.bridge.unitIDForExecute(req)
-	handler, err := r.resolveExecute(req, unitID)
+	entry, err := r.resolveExecute(req, unitID)
 	if err != nil {
 		return plugin.ActionReceipt{}, err
 	}
 	r.bridge.rememberOperationUnit(originalOperationID, unitID)
-	r.bridge.rememberOperation(originalOperationID, handler)
+	r.bridge.rememberOperation(originalOperationID, entry.handler)
+	if err := r.bridge.persistActionRoute(ctx, originalOperationID, durableActionRoute{
+		UnitID:       unitID,
+		Provider:     entry.key.Provider,
+		ActionType:   entry.key.ActionType,
+		PlanRevision: entry.key.PlanRevision,
+		NodeAddress:  entry.key.NodeAddress,
+		Config:       entry.cfg,
+	}); err != nil {
+		return plugin.ActionReceipt{}, err
+	}
 	req.Causal.OperationID = markerSafeOperationID(originalOperationID)
-	receipt, execErr := handler.Execute(ctx, req)
+	receipt, execErr := entry.handler.Execute(ctx, req)
 	receipt.OperationID = originalOperationID
 	if execErr == nil {
-		r.bridge.rememberRemoteRef(unitID, receipt.RemoteRef, handler)
+		r.bridge.rememberRemoteRef(unitID, receipt.RemoteRef, entry.handler)
+		if receipt.Status == plugin.ActionStatusSucceeded || receipt.Status == plugin.ActionStatusFailed || receipt.Status == plugin.ActionStatusConflict {
+			_ = r.bridge.deleteDurableRoute(ctx, originalOperationID)
+		}
 	}
 	return receipt, execErr
 }
@@ -1304,36 +1548,42 @@ func (r *pluginActionRouter) Execute(ctx context.Context, req plugin.ActionReque
 func (r *pluginActionRouter) Reconcile(ctx context.Context, operationID, remoteRef string) (plugin.ActionReceipt, error) {
 	originalOperationID := operationID
 	reconcileOperationID := markerSafeOperationID(originalOperationID)
-	unitID, err := r.bridge.unitIDForReconcile(ctx, operationID)
-	if err != nil {
-		return plugin.ActionReceipt{}, err
-	}
-	if key, ok := r.operationKey(operationID, unitID); ok {
-		if handler, found := r.bridge.lookupExact(key); found {
-			receipt, err := handler.Reconcile(ctx, reconcileOperationID, remoteRef)
-			receipt.OperationID = originalOperationID
-			if err == nil {
-				r.bridge.rememberOperation(originalOperationID, handler)
-				r.bridge.rememberRemoteRef(unitID, receipt.RemoteRef, handler)
+	unitID, unitErr := r.bridge.unitIDForReconcile(ctx, operationID)
+	run := func(handler plugin.ActionHandler, ownerUnit string, durable bool) (plugin.ActionReceipt, error) {
+		receipt, err := handler.Reconcile(ctx, reconcileOperationID, remoteRef)
+		receipt.OperationID = originalOperationID
+		if err == nil {
+			if ownerUnit == "" {
+				ownerUnit = unitID
 			}
-			return receipt, err
+			r.bridge.rememberOperation(originalOperationID, handler)
+			r.bridge.rememberRemoteRef(ownerUnit, receipt.RemoteRef, handler)
+			if receipt.Status == plugin.ActionStatusSucceeded || receipt.Status == plugin.ActionStatusFailed || receipt.Status == plugin.ActionStatusConflict {
+				_ = r.bridge.deleteDurableRoute(ctx, originalOperationID)
+			}
 		}
+		return receipt, err
 	}
 	if handler, ok := r.bridge.lookupOperation(operationID); ok {
-		receipt, err := handler.Reconcile(ctx, reconcileOperationID, remoteRef)
-		receipt.OperationID = originalOperationID
-		if err == nil {
-			r.bridge.rememberRemoteRef(unitID, receipt.RemoteRef, handler)
+		return run(handler, "", false)
+	}
+	if unitErr == nil {
+		if key, ok := r.operationKey(operationID, unitID); ok {
+			if handler, found := r.bridge.lookupExact(key); found {
+				return run(handler, unitID, false)
+			}
 		}
-		return receipt, err
+	}
+	if route, handler, found, routeErr := r.bridge.lookupDurableRoute(ctx, operationID); routeErr != nil {
+		return plugin.ActionReceipt{}, routeErr
+	} else if found {
+		return run(handler, route.UnitID, true)
+	}
+	if unitErr != nil {
+		return plugin.ActionReceipt{}, unitErr
 	}
 	if handler, ok := r.bridge.lookupRemoteRef(unitID, remoteRef); ok {
-		receipt, err := handler.Reconcile(ctx, reconcileOperationID, remoteRef)
-		receipt.OperationID = originalOperationID
-		if err == nil {
-			r.bridge.rememberRemoteRef(unitID, receipt.RemoteRef, handler)
-		}
-		return receipt, err
+		return run(handler, unitID, false)
 	}
 	planRevision, nodeAddress, _ := parseReflexOperationID(operationID)
 	candidates := r.bridge.candidates(candidateQuery{
@@ -1348,12 +1598,9 @@ func (r *pluginActionRouter) Reconcile(ctx context.Context, operationID, remoteR
 		return plugin.ActionReceipt{}, local.ErrHandlerNotRegistered
 	}
 	var lastErr error
-	for _, handler := range candidates {
-		receipt, err := handler.Reconcile(ctx, reconcileOperationID, remoteRef)
-		receipt.OperationID = originalOperationID
+	for _, candidate := range candidates {
+		receipt, err := run(candidate.handler, unitID, false)
 		if err == nil {
-			r.bridge.rememberOperation(originalOperationID, handler)
-			r.bridge.rememberRemoteRef(unitID, receipt.RemoteRef, handler)
 			return receipt, nil
 		}
 		lastErr = err
@@ -1366,7 +1613,7 @@ func markerSafeOperationID(operationID string) string {
 	return "op:" + hex.EncodeToString(sum[:])
 }
 
-func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID string) (plugin.ActionHandler, error) {
+func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID string) (cachedActionHandler, error) {
 	nodeAddress := nodeAddressFromOperationID(req.Causal.OperationID)
 	key := actionHandlerKey{
 		UnitID:       unitID,
@@ -1376,7 +1623,7 @@ func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID str
 		NodeAddress:  nodeAddress,
 	}
 	if handler, ok := r.bridge.lookupExact(key); ok {
-		return handler, nil
+		return r.bridge.handlerEntry(key, handler), nil
 	}
 	candidates := r.bridge.candidates(candidateQuery{
 		UnitID:       unitID,
@@ -1388,7 +1635,7 @@ func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID str
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
-	return nil, local.ErrHandlerNotRegistered
+	return cachedActionHandler{}, local.ErrHandlerNotRegistered
 }
 
 func (r *pluginActionRouter) operationKey(operationID, unitID string) (actionHandlerKey, bool) {
@@ -1441,6 +1688,8 @@ type planAwareUnitLoader struct {
 	now       func() time.Time
 }
 
+var _ watch.UnitCutoverLoader = (*planAwareUnitLoader)(nil)
+
 func (l *planAwareUnitLoader) LoadUnit(ctx context.Context, unitID, sourcePath string, plan *lang.CompiledPlan) error {
 	if plan == nil {
 		return errors.New("cli: compiled plan must not be nil")
@@ -1450,11 +1699,46 @@ func (l *planAwareUnitLoader) LoadUnit(ctx context.Context, unitID, sourcePath s
 			return err
 		}
 	}
-	if err := l.cachePlanHandlers(unitID, plan); err != nil {
+	binding, err := l.buildPlanBinding(unitID, plan, true)
+	if err != nil {
 		return err
 	}
+	staged := l.bridge.stageUnit(binding)
+	defer l.bridge.discardStaged(staged)
 	sanitizePlanForRuntime(plan)
-	return l.engine.LoadUnit(ctx, unitID, sourcePath, plan)
+	if err := l.engine.LoadUnit(ctx, unitID, sourcePath, plan); err != nil {
+		return err
+	}
+	l.bridge.commitStaged(staged)
+	return nil
+}
+
+func (l *planAwareUnitLoader) CutoverUnit(ctx context.Context, unitID, sourcePath string, plan *lang.CompiledPlan) error {
+	if plan == nil {
+		return errors.New("cli: compiled plan must not be nil")
+	}
+	binding, err := l.buildPlanBinding(unitID, plan, false)
+	if err != nil {
+		return err
+	}
+	staged := l.bridge.stageUnit(binding)
+	defer l.bridge.discardStaged(staged)
+	sanitizePlanForRuntime(plan)
+	_, err = l.engine.CutoverUnit(ctx, unitID, sourcePath, plan)
+	if err != nil && !isCutoverCommitted(err) {
+		return err
+	}
+	l.bridge.commitStaged(staged)
+	return err
+}
+
+type cutoverCommittedError interface {
+	CutoverCommitted() bool
+}
+
+func isCutoverCommitted(err error) bool {
+	var committed cutoverCommittedError
+	return errors.As(err, &committed) && committed.CutoverCommitted()
 }
 
 func (l *planAwareUnitLoader) UnloadUnit(ctx context.Context, unitID, reason string) error {
@@ -1479,34 +1763,50 @@ func (l *planAwareUnitLoader) reactivateStatic(ctx context.Context) error {
 }
 
 func (l *planAwareUnitLoader) cachePlanHandlers(unitID string, plan *lang.CompiledPlan) error {
+	binding, err := l.buildPlanBinding(unitID, plan, true)
+	if err != nil {
+		return err
+	}
+	staged := l.bridge.stageUnit(binding)
+	l.bridge.commitStaged(staged)
+	return nil
+}
+
+func (l *planAwareUnitLoader) buildPlanBinding(unitID string, plan *lang.CompiledPlan, includeLegacy bool) (*stagedUnitBinding, error) {
 	providerAttrs := providerAttributes(plan)
-	signals := make([]cachedSignalConfig, 0, len(plan.Signals))
+	signals := make([]cachedSignalConfig, 0, len(plan.Signals)*2)
 	for _, signalNode := range plan.Signals {
 		cfg := mergeNodeConfig(providerAttrs, signalNode)
 		raw, err := json.Marshal(cfg)
 		if err != nil {
-			return fmt.Errorf("cli: encode signal config %s: %w", signalNode.Address, err)
+			return nil, fmt.Errorf("cli: encode signal config %s: %w", signalNode.Address, err)
 		}
 		signals = append(signals, cachedSignalConfig{
-			collectorID: unitID + ":" + signalNode.Address,
+			collectorID: engine.CutoverCollectorID(unitID, signalNode.Address, plan.PlanRevision),
 			raw:         raw,
 		})
+		if includeLegacy {
+			signals = append(signals, cachedSignalConfig{
+				collectorID: engine.UnitCollectorID(unitID, signalNode.Address),
+				raw:         raw,
+			})
+		}
 	}
 	handlers := make([]cachedActionHandler, 0, len(plan.Reflexes))
 	for _, reflexNode := range plan.Reflexes {
 		providerName := normalizeProviderName(reflexNode.Provider, reflexNode.TypeName)
 		provider, ok := l.providers.Get(providerName)
 		if !ok {
-			return fmt.Errorf("cli: provider %q not registered for reflex %s", providerName, reflexNode.Address)
+			return nil, fmt.Errorf("cli: provider %q not registered for reflex %s", providerName, reflexNode.Address)
 		}
 		cfg := mergeNodeConfig(providerAttrs, reflexNode)
 		raw, err := json.Marshal(cfg)
 		if err != nil {
-			return fmt.Errorf("cli: encode reflex config %s: %w", reflexNode.Address, err)
+			return nil, fmt.Errorf("cli: encode reflex config %s: %w", reflexNode.Address, err)
 		}
 		handler, err := provider.NewActionHandler(reflexNode.TypeName, raw, l.deps)
 		if err != nil {
-			return fmt.Errorf("cli: create action handler %s: %w", reflexNode.Address, err)
+			return nil, fmt.Errorf("cli: create action handler %s: %w", reflexNode.Address, err)
 		}
 		key := actionHandlerKey{
 			UnitID:       unitID,
@@ -1521,8 +1821,7 @@ func (l *planAwareUnitLoader) cachePlanHandlers(unitID string, plan *lang.Compil
 			cfg:     cfg,
 		})
 	}
-	l.bridge.replaceUnit(unitID, signals, handlers)
-	return nil
+	return &stagedUnitBinding{unitID: unitID, signals: signals, handlers: handlers}, nil
 }
 
 func providerAttributes(plan *lang.CompiledPlan) map[string]map[string]string {
@@ -1568,6 +1867,9 @@ func signalNameFromCollectorID(collectorID string) string {
 	_, address, found := strings.Cut(collectorID, ":")
 	if !found {
 		address = collectorID
+	}
+	if idx := strings.IndexByte(address, '#'); idx >= 0 {
+		address = address[:idx]
 	}
 	if idx := strings.LastIndex(address, "."); idx >= 0 && idx+1 < len(address) {
 		return address[idx+1:]

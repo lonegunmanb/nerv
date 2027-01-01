@@ -1248,3 +1248,260 @@ func forbiddenServerImport(path string) bool {
 	}
 	return false
 }
+
+type unitUpdateCall struct {
+	unitID string
+	src    []byte
+}
+
+type fakeUnitUpdater struct {
+	mu    sync.Mutex
+	calls []unitUpdateCall
+	entry watch.WatchEntry
+	err   error
+}
+
+func (u *fakeUnitUpdater) UpdateUnit(_ context.Context, unitID string, src []byte) (watch.WatchEntry, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.calls = append(u.calls, unitUpdateCall{unitID: unitID, src: append([]byte(nil), src...)})
+	if u.err != nil {
+		return watch.WatchEntry{}, u.err
+	}
+	entry := u.entry
+	if entry.UnitID == "" {
+		entry.UnitID = unitID
+	}
+	return entry, nil
+}
+
+func (u *fakeUnitUpdater) snapshot() []unitUpdateCall {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]unitUpdateCall(nil), u.calls...)
+}
+
+type combinedUnitMoverUpdater struct {
+	mu      sync.Mutex
+	updates int
+}
+
+func (m *combinedUnitMoverUpdater) MoveUnit(_ context.Context, unitID, _ string) (watch.WatchEntry, error) {
+	return watch.WatchEntry{UnitID: unitID, Status: store.UnitStatusActive}, nil
+}
+
+func (m *combinedUnitMoverUpdater) UpdateUnit(_ context.Context, unitID string, _ []byte) (watch.WatchEntry, error) {
+	m.mu.Lock()
+	m.updates++
+	m.mu.Unlock()
+	return watch.WatchEntry{UnitID: unitID, Status: store.UnitStatusActive, PlanRevision: "r2"}, nil
+}
+
+func TestUpdateUnitSource_Adversarial(t *testing.T) {
+	t.Parallel()
+	authCfg := server.AuthConfig{Tokens: []server.TokenEntry{
+		{Token: "alice-token", Principal: authz.Principal{Type: store.PrincipalUser, ID: "alice"}},
+		{Token: "bob-token", Principal: authz.Principal{Type: store.PrincipalUser, ID: "bob"}},
+		{Token: "stranger-token", Principal: authz.Principal{Type: store.PrincipalUser, ID: "stranger"}},
+		{Token: "operator-token", Principal: authz.Principal{Type: store.PrincipalUser, ID: "operator"}},
+	}}
+	alice := map[string]string{"Authorization": "Bearer alice-token"}
+	bob := map[string]string{"Authorization": "Bearer bob-token"}
+	stranger := map[string]string{"Authorization": "Bearer stranger-token"}
+	operator := map[string]string{"Authorization": "Bearer operator-token"}
+	seed := func(t *testing.T, st *store.MemStore) {
+		t.Helper()
+		putDir(t, st, "/", store.VisibilityPublic, false)
+		putDir(t, st, "/ops", store.VisibilityInternal, false)
+		putDir(t, st, "/secret", store.VisibilityPrivate, false)
+		putGrant(t, st, "/ops", store.PrincipalUser, "alice", store.RoleOwner)
+		putGrant(t, st, "/ops", store.PrincipalUser, "bob", store.RoleViewer)
+		putGrant(t, st, "/ops", store.PrincipalUser, "operator", store.RoleOperator)
+		putGrant(t, st, "/secret", store.PrincipalUser, "alice", store.RoleOwner)
+		putUnit(t, st, "ops-unit", "/ops", store.VisibilityPrivate, store.UnitStatusActive)
+		putUnit(t, st, "private-unit", "/secret", store.VisibilityPrivate, store.UnitStatusActive)
+		putUnit(t, st, "archived-unit", "/ops", store.VisibilityPrivate, store.UnitStatusArchived)
+		putUnit(t, st, "orphan-unit", "/missing", store.VisibilityPrivate, store.UnitStatusActive)
+	}
+	validBody := func(unitID string) string {
+		return `{"confirm_unit_id":"` + unitID + `","reason":"rotate policy","source_hcl":"nerv {}"}`
+	}
+
+	t.Run("auth_and_zero_leak", func(t *testing.T) {
+		t.Parallel()
+		updater := &fakeUnitUpdater{}
+		st, mux := newHarness(t, server.DirHandlerConfig{Updater: updater})
+		seed(t, st)
+		h := server.AuthMiddleware(authCfg)(mux)
+
+		unauth := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", validBody("ops-unit"), nil)
+		if unauth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated PUT status = %d, body=%s", unauth.Code, unauth.Body)
+		}
+		missing := serve(t, h, http.MethodPut, "/api/v1/units/missing/source", validBody("missing"), alice)
+		if missing.Code != http.StatusNotFound {
+			t.Fatalf("missing unit PUT status = %d, body=%s", missing.Code, missing.Body)
+		}
+		readDenied := serve(t, h, http.MethodPut, "/api/v1/units/private-unit/source", validBody("private-unit"), stranger)
+		if readDenied.Code != http.StatusNotFound {
+			t.Fatalf("read-denied PUT status = %d, body=%s", readDenied.Code, readDenied.Body)
+		}
+		orphan := serve(t, h, http.MethodPut, "/api/v1/units/orphan-unit/source", validBody("orphan-unit"), alice)
+		if orphan.Code != http.StatusNotFound {
+			t.Fatalf("missing-dir unit PUT status = %d, body=%s", orphan.Code, orphan.Body)
+		}
+		if !bytes.Equal(readDenied.Body.Bytes(), missing.Body.Bytes()) || !bytes.Equal(orphan.Body.Bytes(), missing.Body.Bytes()) {
+			t.Fatalf("404 bodies leak existence: missing=%s read_denied=%s orphan=%s", missing.Body, readDenied.Body, orphan.Body)
+		}
+
+		viewer := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", validBody("ops-unit"), bob)
+		if viewer.Code != http.StatusForbidden {
+			t.Fatalf("viewer PUT status = %d, body=%s", viewer.Code, viewer.Body)
+		}
+		if env := decodeErrorEnvelope(t, viewer); env.Error.Code != "forbidden" {
+			t.Fatalf("viewer error = %+v, want forbidden", env)
+		}
+		if calls := updater.snapshot(); len(calls) != 0 {
+			t.Fatalf("unauthorized PUT reached updater: %+v", calls)
+		}
+	})
+
+	t.Run("validation", func(t *testing.T) {
+		t.Parallel()
+		updater := &fakeUnitUpdater{}
+		st, mux := newHarness(t, server.DirHandlerConfig{Updater: updater})
+		seed(t, st)
+		h := server.AuthMiddleware(authCfg)(mux)
+		oversized := `{"confirm_unit_id":"ops-unit","reason":"rotate policy","source_hcl":"` + strings.Repeat("a", (256<<10)+1) + `"}`
+		for name, body := range map[string]string{
+			"missing_confirm": `{"reason":"rotate policy","source_hcl":"nerv {}"}`,
+			"wrong_confirm":   `{"confirm_unit_id":"other","reason":"rotate policy","source_hcl":"nerv {}"}`,
+			"trimmed_confirm": `{"confirm_unit_id":" ops-unit ","reason":"rotate policy","source_hcl":"nerv {}"}`,
+			"short_reason":    `{"confirm_unit_id":"ops-unit","reason":"abc","source_hcl":"nerv {}"}`,
+			"blank_reason":    `{"confirm_unit_id":"ops-unit","reason":"   ","source_hcl":"nerv {}"}`,
+			"blank_source":    `{"confirm_unit_id":"ops-unit","reason":"rotate policy","source_hcl":"  "}`,
+			"malformed_json":  `{"confirm_unit_id":`,
+			"trailing_json":   `{"confirm_unit_id":"ops-unit","reason":"rotate policy","source_hcl":"nerv {}"}{}`,
+			"oversized_body":  oversized,
+		} {
+			t.Run(name, func(t *testing.T) {
+				rr := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", body, alice)
+				if rr.Code != http.StatusBadRequest {
+					t.Fatalf("invalid body %s: status=%d body=%s", name, rr.Code, rr.Body)
+				}
+				if env := decodeErrorEnvelope(t, rr); env.Error.Code != "invalid_argument" {
+					t.Fatalf("invalid body %s: error=%+v", name, env)
+				}
+			})
+		}
+		if calls := updater.snapshot(); len(calls) != 0 {
+			t.Fatalf("invalid PUT reached updater: %+v", calls)
+		}
+	})
+
+	t.Run("archived_conflict", func(t *testing.T) {
+		t.Parallel()
+		updater := &fakeUnitUpdater{}
+		st, mux := newHarness(t, server.DirHandlerConfig{Updater: updater})
+		seed(t, st)
+		h := server.AuthMiddleware(authCfg)(mux)
+		rr := serve(t, h, http.MethodPut, "/api/v1/units/archived-unit/source", validBody("archived-unit"), alice)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("archived PUT status = %d, body=%s", rr.Code, rr.Body)
+		}
+		if env := decodeErrorEnvelope(t, rr); env.Error.Code != "conflict" {
+			t.Fatalf("archived error = %+v, want conflict", env)
+		}
+		if calls := updater.snapshot(); len(calls) != 0 {
+			t.Fatalf("archived PUT reached updater: %+v", calls)
+		}
+	})
+
+	t.Run("updater_unavailable", func(t *testing.T) {
+		t.Parallel()
+		st, mux := newHarness(t, server.DirHandlerConfig{})
+		seed(t, st)
+		h := server.AuthMiddleware(authCfg)(mux)
+		rr := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", validBody("ops-unit"), alice)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("nil updater PUT status = %d, body=%s", rr.Code, rr.Body)
+		}
+	})
+
+	t.Run("operator_success", func(t *testing.T) {
+		t.Parallel()
+		updater := &fakeUnitUpdater{entry: watch.WatchEntry{
+			UnitID: "ops-unit", PlanRevision: "r2", Status: store.UnitStatusActive,
+			SourcePath: "/state/watches/active/ops/ops-unit.nerv.hcl", AuthzEpoch: 2,
+		}}
+		st, mux := newHarness(t, server.DirHandlerConfig{Updater: updater})
+		seed(t, st)
+		h := server.AuthMiddleware(authCfg)(mux)
+		rr := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", validBody("ops-unit"), operator)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("operator PUT status = %d, body=%s", rr.Code, rr.Body)
+		}
+		var entry watch.WatchEntry
+		if err := json.Unmarshal(rr.Body.Bytes(), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry.UnitID != "ops-unit" || entry.PlanRevision != "r2" || entry.AuthzEpoch != 2 || entry.Status != store.UnitStatusActive {
+			t.Fatalf("operator PUT entry = %+v", entry)
+		}
+		calls := updater.snapshot()
+		if len(calls) != 1 || calls[0].unitID != "ops-unit" || string(calls[0].src) != "nerv {}" {
+			t.Fatalf("updater calls = %+v", calls)
+		}
+	})
+
+	t.Run("updater_error_mapping", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			err      error
+			status   int
+			errorKey string
+		}{
+			{"archived", watch.ErrWatchArchived, http.StatusConflict, "conflict"},
+			{"compile", errors.New("watch: compile unit: invalid"), http.StatusBadRequest, "invalid_argument"},
+			{"not_found", watch.ErrWatchNotFound, http.StatusNotFound, "not_found"},
+			{"invalid_id", watch.ErrInvalidUnitID, http.StatusBadRequest, "invalid_argument"},
+			{"internal", errors.New("store exploded"), http.StatusInternalServerError, "internal_error"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				updater := &fakeUnitUpdater{err: tc.err}
+				st, mux := newHarness(t, server.DirHandlerConfig{Updater: updater})
+				seed(t, st)
+				h := server.AuthMiddleware(authCfg)(mux)
+				rr := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", validBody("ops-unit"), alice)
+				if rr.Code != tc.status {
+					t.Fatalf("updater error %q status = %d, want %d, body=%s", tc.name, rr.Code, tc.status, rr.Body)
+				}
+				if env := decodeErrorEnvelope(t, rr); env.Error.Code != tc.errorKey {
+					t.Fatalf("updater error %q envelope = %+v, want code %q", tc.name, env, tc.errorKey)
+				}
+				if calls := updater.snapshot(); len(calls) != 1 {
+					t.Fatalf("updater error %q calls = %d, want 1", tc.name, len(calls))
+				}
+			})
+		}
+	})
+
+	t.Run("mover_auto_detected_as_updater", func(t *testing.T) {
+		t.Parallel()
+		combo := &combinedUnitMoverUpdater{}
+		st, mux := newHarness(t, server.DirHandlerConfig{Mover: combo})
+		seed(t, st)
+		h := server.AuthMiddleware(authCfg)(mux)
+		rr := serve(t, h, http.MethodPut, "/api/v1/units/ops-unit/source", validBody("ops-unit"), alice)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("mover/updater combined PUT status = %d, body=%s", rr.Code, rr.Body)
+		}
+		combo.mu.Lock()
+		updates := combo.updates
+		combo.mu.Unlock()
+		if updates != 1 {
+			t.Fatalf("combined mover/updater calls = %d, want 1", updates)
+		}
+	})
+}

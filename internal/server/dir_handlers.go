@@ -23,9 +23,14 @@ type UnitMover interface {
 	MoveUnit(ctx context.Context, unitID, targetDirPath string) (watch.WatchEntry, error)
 }
 
+type UnitUpdater interface {
+	UpdateUnit(ctx context.Context, unitID string, srcBytes []byte) (watch.WatchEntry, error)
+}
+
 type DirHandlerConfig struct {
 	Store                store.Store
 	Mover                UnitMover
+	Updater              UnitUpdater
 	DBDriver             string
 	DevMode              bool
 	AllowViewpointSwitch bool
@@ -38,6 +43,11 @@ type DirHandler struct {
 }
 
 func NewDirHandler(cfg DirHandlerConfig) *DirHandler {
+	if cfg.Updater == nil {
+		if updater, ok := cfg.Mover.(UnitUpdater); ok {
+			cfg.Updater = updater
+		}
+	}
 	return &DirHandler{cfg: cfg, mutationSem: make(chan struct{}, 1)}
 }
 
@@ -55,6 +65,7 @@ func (h *DirHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/directories/grants", h.handlePutDirectoryGrant)
 	mux.HandleFunc("DELETE /api/v1/directories/grants", h.handleDeleteDirectoryGrant)
 	mux.HandleFunc("POST /api/v1/units/move", h.handleMoveUnit)
+	mux.HandleFunc("PUT /api/v1/units/{id}/source", h.handleUpdateUnitSource)
 }
 
 // RegisterDirRoutes registers the Slice 040 route surface with an empty config.
@@ -135,6 +146,12 @@ type grantsResponse struct {
 type moveUnitRequest struct {
 	UnitID    string `json:"unit_id"`
 	TargetDir string `json:"target_dir"`
+}
+
+type updateUnitSourceRequest struct {
+	ConfirmUnitID string `json:"confirm_unit_id"`
+	Reason        string `json:"reason"`
+	SourceHCL     string `json:"source_hcl"`
 }
 
 type moveUnitResponse struct {
@@ -245,7 +262,11 @@ func queryPathOrDefault(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	return decodeJSONBodyLimit(w, r, dst, maxJSONBodyBytes)
+}
+
+func decodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	var raw json.RawMessage
@@ -900,6 +921,83 @@ func (h *DirHandler) handleMoveUnit(w http.ResponseWriter, r *http.Request) {
 		movedID = unitID
 	}
 	WriteJSON(w, http.StatusOK, moveUnitResponse{UnitID: movedID, DirPath: targetDir, Moved: true})
+}
+
+func (h *DirHandler) handleUpdateUnitSource(w http.ResponseWriter, r *http.Request) {
+	principal, ok := requestPrincipal(w, r)
+	if !ok {
+		return
+	}
+	st, ok := h.requireStore(w)
+	if !ok {
+		return
+	}
+	unitID := r.PathValue("id")
+	var req updateUnitSourceRequest
+	if err := decodeJSONBodyLimit(w, r, &req, 256<<10); err != nil {
+		writeInvalidArgument(w)
+		return
+	}
+	if strings.TrimSpace(unitID) == "" || req.ConfirmUnitID != unitID ||
+		len(strings.TrimSpace(req.Reason)) < 4 || strings.TrimSpace(req.SourceHCL) == "" {
+		writeInvalidArgument(w)
+		return
+	}
+	if !h.lockMutation(r.Context()) {
+		WriteError(w, http.StatusServiceUnavailable, "unavailable", "request canceled")
+		return
+	}
+	defer h.unlockMutation()
+	unit, found, err := st.GetUnit(r.Context(), unitID)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !found {
+		WriteNotFound(w)
+		return
+	}
+	_, _, _, dec, dirExists, err := resolveDirAccess(r.Context(), st, principal, unit.DirPath, unit.Visibility)
+	if err != nil {
+		writeDirAccessError(w, err)
+		return
+	}
+	if !dirExists || !dec.CanRead {
+		WriteNotFound(w)
+		return
+	}
+	if !dec.CanOperate {
+		WriteError(w, http.StatusForbidden, "forbidden", "unit operation permission required")
+		return
+	}
+	if unit.Status == store.UnitStatusArchived {
+		WriteError(w, http.StatusConflict, "conflict", "archived unit cannot be updated")
+		return
+	}
+	if h.cfg.Updater == nil {
+		WriteError(w, http.StatusServiceUnavailable, "unavailable", "unit updater unavailable")
+		return
+	}
+	entry, err := h.cfg.Updater.UpdateUnit(r.Context(), unitID, []byte(req.SourceHCL))
+	if err != nil {
+		h.writeUpdateUnitError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, entry)
+}
+
+func (h *DirHandler) writeUpdateUnitError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, watch.ErrWatchArchived):
+		WriteError(w, http.StatusConflict, "conflict", "archived unit cannot be updated")
+	case errors.Is(err, watch.ErrWatchNotFound):
+		WriteNotFound(w)
+	case errors.Is(err, watch.ErrInvalidUnitID), errors.Is(err, store.ErrInvalidArgument),
+		strings.Contains(err.Error(), "watch: compile"), strings.Contains(err.Error(), "watch: load"):
+		writeInvalidArgument(w)
+	default:
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to update unit")
+	}
 }
 
 func (h *DirHandler) writeMoveError(w http.ResponseWriter, ctx context.Context, st store.Store, unitID string, err error) {
