@@ -12,6 +12,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/lang/modfetch"
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
@@ -38,6 +39,7 @@ func (e *ExitError) Error() string { return e.Err.Error() }
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type Options struct {
+	ModuleFetcher modfetch.RemoteFetcher
 	Version       string
 	Registry      *lang.SchemaRegistry
 	Runner        spi.ActionRunner

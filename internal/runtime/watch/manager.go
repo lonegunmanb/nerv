@@ -77,13 +77,14 @@ type WatchEntry struct {
 }
 
 type ManagerOptions struct {
-	Dirs       store.DirectoryStore
-	RootDir    string
-	Units      store.UnitStore
-	Registry   *lang.SchemaRegistry
-	Loader     UnitLoader
-	NibEnabled bool
-	Now        func() time.Time
+	ModuleResolver lang.ModuleResolver
+	Dirs           store.DirectoryStore
+	RootDir        string
+	Units          store.UnitStore
+	Registry       *lang.SchemaRegistry
+	Loader         UnitLoader
+	NibEnabled     bool
+	Now            func() time.Time
 }
 
 type Manager struct {
