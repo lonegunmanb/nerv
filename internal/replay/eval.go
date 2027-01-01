@@ -43,14 +43,15 @@ type GateSnapshot struct {
 
 // EvalContext provides caller-owned inputs for one evaluation.
 type EvalContext struct {
-	SelfKey    string
-	BoundGate  string
-	SelfEvent  map[string]any
-	SelfResult map[string]any
-	OnSlot     map[string]map[string]any
-	Gates      map[string]map[string]GateSnapshot
-	EdgeMatch  map[string]bool
-	gateDefs   map[string]*compiledGate
+	SelfKey      string
+	BoundGate    string
+	SelfEvent    map[string]any
+	SelfResult   map[string]any
+	OnSlot       map[string]map[string]any
+	Gates        map[string]map[string]GateSnapshot
+	JudgeAnswers map[string]any
+	EdgeMatch    map[string]bool
+	gateDefs     map[string]*compiledGate
 }
 
 // ExprEvaluator is the expression evaluator for a compiled plan.
@@ -60,6 +61,7 @@ type ExprEvaluator struct {
 	gates       map[string]*compiledGate
 	timeouts    map[string]*compiledTimeout
 	reflexes    map[string]*compiledReflex
+	judges      map[string]*compiledJudge
 	retireRules []compiledRetireRule
 	functions   map[string]function.Function
 }
@@ -116,6 +118,12 @@ type compiledRetireRule struct {
 	whenExpr hclsyntax.Expression
 }
 
+type compiledJudge struct {
+	node     lang.PlanExternalNode
+	whenExpr hclsyntax.Expression
+	attrs    map[string]hclsyntax.Expression
+}
+
 // NewExprEvaluator constructs an evaluator from a compiled plan.
 func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 	if plan == nil {
@@ -126,6 +134,7 @@ func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 		gates:     make(map[string]*compiledGate, len(plan.Gates)),
 		timeouts:  make(map[string]*compiledTimeout, len(plan.Timeouts)),
 		reflexes:  make(map[string]*compiledReflex, len(plan.Reflexes)),
+		judges:    make(map[string]*compiledJudge, len(plan.Judges)),
 		functions: pureFunctions(),
 	}
 	var err error
@@ -152,6 +161,13 @@ func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 			return nil, reflexErr
 		}
 		e.reflexes[node.Address] = reflex
+	}
+	for _, node := range plan.Judges {
+		judge, judgeErr := compileJudge(node)
+		if judgeErr != nil {
+			return nil, judgeErr
+		}
+		e.judges[node.Address] = judge
 	}
 	e.retireRules = make([]compiledRetireRule, len(plan.RetireRules))
 	for i, node := range plan.RetireRules {
@@ -389,6 +405,28 @@ func compileReflex(node lang.PlanExternalNode) (*compiledReflex, error) {
 		expr, err := parseExpression(node.Attrs[name])
 		if err != nil {
 			return nil, fmt.Errorf("reflex %q attr %q: %w", node.Address, name, err)
+		}
+		out.attrs[name] = expr
+	}
+	return out, nil
+}
+
+func compileJudge(node lang.PlanExternalNode) (*compiledJudge, error) {
+	out := &compiledJudge{node: node, attrs: make(map[string]hclsyntax.Expression, len(node.Attrs))}
+	if strings.TrimSpace(node.WhenExpr) != "" {
+		expr, err := parseExpression(node.WhenExpr)
+		if err != nil {
+			return nil, fmt.Errorf("judge %q when: %w", node.Address, err)
+		}
+		out.whenExpr = expr
+	}
+	for _, name := range sortedMapKeys(node.Attrs) {
+		if strings.TrimSpace(node.Attrs[name]) == "" {
+			continue
+		}
+		expr, err := parseExpression(node.Attrs[name])
+		if err != nil {
+			return nil, fmt.Errorf("judge %q attr %q: %w", node.Address, name, err)
 		}
 		out.attrs[name] = expr
 	}
@@ -1921,7 +1959,61 @@ func (e *ExprEvaluator) buildBaseHCLContext(ctx EvalContext) (*hcl.EvalContext, 
 	}
 	hclCtx.Variables["gate"] = objectOrEmpty(gates)
 	hclCtx.Variables["local"] = cty.EmptyObjectVal
+	judgeVars, err := buildJudgeVariables(ctx.JudgeAnswers)
+	if err != nil {
+		return nil, err
+	}
+	hclCtx.Variables["judge"] = judgeVars
 	return hclCtx, nil
+}
+
+func buildJudgeVariables(answers map[string]any) (cty.Value, error) {
+	if len(answers) == 0 {
+		return cty.EmptyObjectVal, nil
+	}
+	nested := make(map[string]map[string]cty.Value)
+	for _, addr := range sortedMapKeys(answers) {
+		judgeType, name, ok := splitJudgeAddress(addr)
+		if !ok {
+			continue
+		}
+		leaf := map[string]any{}
+		switch typed := answers[addr].(type) {
+		case map[string]any:
+			for key, item := range typed {
+				if key != "answer" {
+					leaf[key] = item
+				}
+			}
+		case map[string]float64:
+			for key, item := range typed {
+				leaf[key] = item
+			}
+		}
+		leaf["answer"] = answers[addr]
+		val, err := toCtyValue(leaf)
+		if err != nil {
+			return cty.NilVal, fmt.Errorf("replay: judge %q: %w", addr, err)
+		}
+		if nested[judgeType] == nil {
+			nested[judgeType] = make(map[string]cty.Value)
+		}
+		nested[judgeType][name] = val
+	}
+	top := make(map[string]cty.Value, len(nested))
+	for _, judgeType := range sortedMapKeys(nested) {
+		top[judgeType] = cty.ObjectVal(nested[judgeType])
+	}
+	return objectOrEmpty(top), nil
+}
+
+func splitJudgeAddress(addr string) (string, string, bool) {
+	trimmed := strings.TrimPrefix(addr, "judge.")
+	idx := strings.IndexByte(trimmed, '.')
+	if idx <= 0 || idx == len(trimmed)-1 {
+		return "", "", false
+	}
+	return trimmed[:idx], trimmed[idx+1:], true
 }
 
 func (e *ExprEvaluator) selfKeyValue(ctx EvalContext) (cty.Value, error) {
@@ -2235,6 +2327,12 @@ func toCtyCollection(value any) (cty.Value, bool, error) {
 		return toCtyObject(typed)
 	case map[string]string:
 		return toCtyObject(typed)
+	case map[string]float64:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			out[key] = item
+		}
+		return toCtyObject(out)
 	default:
 		return cty.NilVal, false, nil
 	}
@@ -2429,6 +2527,10 @@ func (e *ExprEvaluator) findTimeout(addr string) *compiledTimeout {
 		return e.timeouts["timeout."+addr]
 	}
 	return e.timeouts[strings.TrimPrefix(addr, "timeout.")]
+}
+
+func (e *ExprEvaluator) findJudge(addr string) *compiledJudge {
+	return e.judges[addr]
 }
 
 func (e *ExprEvaluator) findReflex(addr string) *compiledReflex {
@@ -2890,6 +2992,43 @@ func (e *ExprEvaluator) EvalReflexAttrs(reflexAddr string, ctx EvalContext) (map
 		goVal, convErr := ctyToGo(val)
 		if convErr != nil {
 			return nil, fmt.Errorf("replay: reflex %q attr %q: %w", reflexAddr, name, convErr)
+		}
+		out[name] = goVal
+	}
+	return out, nil
+}
+
+// EvalJudgeWhen evaluates a judge when predicate. A missing when expression is true.
+func (e *ExprEvaluator) EvalJudgeWhen(judgeAddr string, ctx EvalContext) (bool, error) {
+	judge := e.findJudge(judgeAddr)
+	if judge == nil {
+		return false, fmt.Errorf("replay: unknown judge %q", judgeAddr)
+	}
+	if judge.whenExpr == nil {
+		return true, nil
+	}
+	return e.evalPredicate(judge.whenExpr, ctx)
+}
+
+// EvalJudgeAttrs evaluates all judge attributes in deterministic key order.
+func (e *ExprEvaluator) EvalJudgeAttrs(judgeAddr string, ctx EvalContext) (map[string]any, error) {
+	judge := e.findJudge(judgeAddr)
+	if judge == nil {
+		return nil, fmt.Errorf("replay: unknown judge %q", judgeAddr)
+	}
+	hclCtx, err := e.buildHCLContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(judge.attrs))
+	for _, name := range sortedMapKeys(judge.attrs) {
+		val, evalErr := evalValue(judge.attrs[name], hclCtx, ctx)
+		if evalErr != nil {
+			return nil, fmt.Errorf("replay: judge %q attr %q: %w", judgeAddr, name, evalErr)
+		}
+		goVal, convErr := ctyToGo(val)
+		if convErr != nil {
+			return nil, fmt.Errorf("replay: judge %q attr %q: %w", judgeAddr, name, convErr)
 		}
 		out[name] = goVal
 	}
