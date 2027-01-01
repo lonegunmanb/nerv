@@ -17,7 +17,9 @@ import (
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
+	"github.com/lonegunmanb/nerv/providers/erya"
 	"github.com/lonegunmanb/nerv/providers/github"
+	"github.com/lonegunmanb/nerv/providers/r42"
 	"github.com/lonegunmanb/nerv/providers/sofa"
 	"github.com/lonegunmanb/nerv/providers/typesafe"
 	"github.com/spf13/cobra"
@@ -121,7 +123,13 @@ func isSQLiteBusyError(err error) bool {
 // DefaultProviderRegistry returns a fresh registry with the built-in providers.
 func DefaultProviderRegistry() *plugin.Registry {
 	reg := plugin.NewRegistry()
-	for _, provider := range []plugin.Provider{github.NewProvider(), sofa.NewProvider(), typesafe.NewProvider()} {
+	for _, provider := range []plugin.Provider{
+		github.NewProvider(),
+		sofa.NewProvider(),
+		typesafe.NewProvider(),
+		erya.NewProvider(),
+		r42.NewProvider(),
+	} {
 		if err := reg.Register(provider); err != nil {
 			panic(fmt.Sprintf("cli: register default provider %s: %v", provider.Name(), err))
 		}

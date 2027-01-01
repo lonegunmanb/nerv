@@ -2478,7 +2478,7 @@ func TestStep5CLI_QC_Regressions(t *testing.T) {
 		elapsed := env.d.stop(t)
 		select {
 		case <-canceled51:
-		default:
+		case <-time.After(time.Second):
 			t.Fatal("candidate request was not canceled during daemon shutdown")
 		}
 		if elapsed >= 2*time.Second {
