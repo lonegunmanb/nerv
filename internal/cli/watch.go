@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -18,7 +19,7 @@ func newWatchCmd(opts Options) *cobra.Command {
 		Use:   "watch",
 		Short: "Manage dynamic one-shot nerv watches",
 	}
-	cmd.AddCommand(newWatchAddCmd(opts), newWatchListCmd(opts))
+	cmd.AddCommand(newWatchAddCmd(opts), newWatchListCmd(opts), newWatchUpdateCmd(opts))
 	return cmd
 }
 
@@ -59,6 +60,23 @@ func newWatchListCmd(opts Options) *cobra.Command {
 	return cmd
 }
 
+func newWatchUpdateCmd(opts Options) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "update <unit-id> <file.nerv.hcl>",
+		Short: "Update an existing single-file nerv watch in place",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runWatchUpdate(cmd, args, opts)
+		},
+	}
+	cmd.Flags().String("state-dir", ".nerv", "Directory for watch state and database")
+	cmd.Flags().String("db-driver", "sqlite", "Storage driver")
+	cmd.Flags().String("dsn", "", "Driver-specific data source name")
+	cmd.Flags().Bool("nib", false, "Allow rules requiring the nib adapter")
+	cmd.Flags().Bool("json", false, "Write JSON output")
+	return cmd
+}
+
 func runWatchAdd(cmd *cobra.Command, args []string, opts Options) error {
 	dirPath, visibility, err := watchPlacementFlags(cmd)
 	if err != nil {
@@ -91,6 +109,7 @@ func runWatchAdd(cmd *cobra.Command, args []string, opts Options) error {
 	}
 	mgr, err := watch.NewManager(watch.ManagerOptions{
 		RootDir:        filepath.Join(stateDir, "watches"),
+		ModuleRoot:     filepath.Dir(args[0]),
 		Units:          st,
 		Registry:       schemas,
 		Loader:         nil,
@@ -185,6 +204,65 @@ func runWatchList(cmd *cobra.Command, opts Options) error {
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", entry.UnitID, entry.Status, entry.PlanRevision, entry.SourcePath); err != nil {
 			return &ExitError{Code: ExitRuntimeError, Err: err}
 		}
+	}
+	return nil
+}
+
+func runWatchUpdate(cmd *cobra.Command, args []string, opts Options) error {
+	stateDir, driver, dsn, err := watchStoreConfig(cmd)
+	if err != nil {
+		return err
+	}
+	nib, err := cmd.Flags().GetBool("nib")
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	asJSON, err := cmd.Flags().GetBool("json")
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	srcBytes, err := os.ReadFile(args[1])
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: read watch source %q: %w", args[1], err)}
+	}
+	st, err := openCLIStore(cmd.Context(), opts, driver, dsn)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	schemas, err := buildSchemaRegistry(opts, opts.Providers)
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	mgr, err := watch.NewManager(watch.ManagerOptions{
+		RootDir:        filepath.Join(stateDir, "watches"),
+		ModuleRoot:     filepath.Dir(args[1]),
+		Units:          st,
+		Registry:       schemas,
+		Loader:         nil,
+		ModuleResolver: buildValidateOptions(filepath.Dir(args[1]), stateDir, nib).ModuleResolver,
+		NibEnabled:     nib,
+		Now:            opts.Now,
+	})
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	entry, err := mgr.UpdateUnit(cmd.Context(), args[0], srcBytes)
+	if err != nil {
+		code := ExitRuntimeError
+		if isWatchUsageError(err) {
+			code = ExitUsageOrValidationError
+		}
+		return &ExitError{Code: code, Err: err}
+	}
+	if asJSON {
+		if err := writeJSON(cmd.OutOrStdout(), entry); err != nil {
+			return &ExitError{Code: ExitRuntimeError, Err: err}
+		}
+		return nil
+	}
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "watch %s updated (%s)\n", entry.UnitID, entry.PlanRevision); err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	return nil
 }

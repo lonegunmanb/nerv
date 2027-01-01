@@ -4,6 +4,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +39,8 @@ var (
 	ErrUnitArchived          = errors.New("engine: unit archived")
 	ErrEngineAlreadyRunning  = errors.New("engine: already running")
 	ErrMaxDrainStepsExceeded = errors.New("engine: max drain steps exceeded")
+	errCollectorAborted      = errors.New("engine: collector admission aborted")
+	errUnitCutoverPending    = errors.New("engine: unit cutover cleanup pending")
 )
 
 const (
@@ -47,10 +51,23 @@ const (
 	engineWakeActorType         = "engine"
 	engineWakeActorID           = "wake"
 	keyReflexCooldown           = "nerv:reflex:cooldown"
+	unitIncarnationActorType    = "unit_incarnation"
+	keyUnitIncarnation          = "incarnation"
+	collectorIDHashLen          = 12
 )
+
+type unitRuntimeMarker struct {
+	Incarnation        uint64 `json:"incarnation"`
+	AppliedRevision    string `json:"applied_revision,omitempty"`
+	PendingTarget      string `json:"pending_target,omitempty"`
+	PendingIncarnation uint64 `json:"pending_incarnation,omitempty"`
+	PendingCleanup     bool   `json:"pending_cleanup,omitempty"`
+}
 
 type reflexCooldownRecord struct {
 	LastSucceededAt time.Time
+	Deadline        time.Time
+	CooldownNS      int64
 	SuppressedCount uint64
 	UpdatedAt       time.Time
 }
@@ -116,6 +133,19 @@ type Engine struct {
 
 	drainSem chan struct{}
 
+	cutoverMu   sync.Mutex
+	cutoverSems map[string]chan struct{}
+	lifecycleMu sync.Mutex
+	lifecycle   map[string]chan struct{}
+	eventGateMu sync.Mutex
+	eventGates  map[string]*unitEventGate
+	admissionMu sync.Mutex
+	pendingAdm  map[string]*collectorAdmission
+
+	outboxPublishHook func(context.Context, protocol.OutboxEnvelope) error
+	ackOutboxHook     func(context.Context, string, string, relay.AckOutboxRequest) error
+	drainInternalHook func(engineInternalEvent)
+
 	nextWakeSeq atomic.Uint64
 }
 
@@ -125,6 +155,7 @@ type loadedUnit struct {
 	plan       *lang.CompiledPlan
 	eval       *replay.ExprEvaluator
 	record     store.UnitRecord
+	fenced     atomic.Bool
 
 	gateByAddr     map[string]lang.PlanGateNode
 	timeoutByAddr  map[string]lang.PlanTimeoutNode
@@ -133,6 +164,10 @@ type loadedUnit struct {
 	reflexByTimer  map[string][]lang.PlanExternalNode
 	timeoutGate    map[string]string
 	collectorIDs   []string
+	collectorBySig map[string]string
+	collectorGuar  map[string]spi.DeliveryGuarantee
+	incarnation    uint64
+	admitted       atomic.Bool
 
 	snapshotsMu   sync.RWMutex
 	gateSnapshots map[string]map[string]replay.GateSnapshot
@@ -148,6 +183,7 @@ type gateTrigger struct {
 
 type engineInternalEvent struct {
 	unitID       string
+	unit         *loadedUnit
 	ev           protocol.EventEnvelope
 	selfEvent    map[string]any
 	selfResult   map[string]any
@@ -188,6 +224,341 @@ type inflightBarrier struct {
 	mu      sync.Mutex
 	n       int
 	waiters []chan struct{}
+}
+
+type unitEventGate struct {
+	mu      sync.Mutex
+	readers int
+	writer  bool
+	changed chan struct{}
+}
+
+func newUnitEventGate() *unitEventGate {
+	return &unitEventGate{changed: make(chan struct{})}
+}
+
+func (g *unitEventGate) acquire(ctx context.Context, exclusive bool) (func(), error) {
+	for {
+		g.mu.Lock()
+		if !exclusive && !g.writer {
+			g.readers++
+			g.mu.Unlock()
+			return g.releaseShared, nil
+		}
+		if exclusive && !g.writer && g.readers == 0 {
+			g.writer = true
+			g.mu.Unlock()
+			return g.releaseExclusive, nil
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (g *unitEventGate) releaseShared() {
+	g.mu.Lock()
+	if g.readers > 0 {
+		g.readers--
+	}
+	g.notifyLocked()
+	g.mu.Unlock()
+}
+
+func (g *unitEventGate) releaseExclusive() {
+	g.mu.Lock()
+	g.writer = false
+	g.notifyLocked()
+	g.mu.Unlock()
+}
+
+func (g *unitEventGate) notifyLocked() {
+	close(g.changed)
+	g.changed = make(chan struct{})
+}
+
+type collectorAdmission struct {
+	unit      *loadedUnit
+	engine    *Engine
+	published chan struct{}
+	aborted   chan struct{}
+	once      sync.Once
+}
+
+func newCollectorAdmission(engine *Engine, unit *loadedUnit) *collectorAdmission {
+	return &collectorAdmission{
+		unit:      unit,
+		engine:    engine,
+		published: make(chan struct{}),
+		aborted:   make(chan struct{}),
+	}
+}
+
+func (a *collectorAdmission) publish() {
+	a.once.Do(func() { close(a.published) })
+}
+
+func (a *collectorAdmission) abort() {
+	a.once.Do(func() { close(a.aborted) })
+}
+
+func (a *collectorAdmission) wait(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-a.published:
+		return nil
+	case <-a.aborted:
+		return errCollectorAborted
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *Engine) eventGateFor(unitID string) *unitEventGate {
+	e.eventGateMu.Lock()
+	defer e.eventGateMu.Unlock()
+	if e.eventGates == nil {
+		e.eventGates = make(map[string]*unitEventGate)
+	}
+	gate := e.eventGates[unitID]
+	if gate == nil {
+		gate = newUnitEventGate()
+		e.eventGates[unitID] = gate
+	}
+	return gate
+}
+
+func (e *Engine) acquireUnitEvent(ctx context.Context, unitID string, exclusive bool) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return e.eventGateFor(unitID).acquire(ctx, exclusive)
+}
+
+func (e *Engine) lifecycleFor(unitID string) chan struct{} {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	if e.lifecycle == nil {
+		e.lifecycle = make(map[string]chan struct{})
+	}
+	sem := e.lifecycle[unitID]
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		e.lifecycle[unitID] = sem
+	}
+	return sem
+}
+
+func (e *Engine) acquireUnitLifecycle(ctx context.Context, unitID string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sem := e.lifecycleFor(unitID)
+	select {
+	case sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-sem
+			return nil, err
+		}
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (e *Engine) setPendingAdmission(unitID string, admission *collectorAdmission) {
+	e.admissionMu.Lock()
+	if e.pendingAdm == nil {
+		e.pendingAdm = make(map[string]*collectorAdmission)
+	}
+	e.pendingAdm[unitID] = admission
+	e.admissionMu.Unlock()
+}
+
+func (e *Engine) clearPendingAdmission(unitID string, admission *collectorAdmission) {
+	e.admissionMu.Lock()
+	if current := e.pendingAdm[unitID]; admission == nil || current == admission {
+		delete(e.pendingAdm, unitID)
+	}
+	e.admissionMu.Unlock()
+}
+
+func (e *Engine) readUnitMarker(ctx context.Context, unitID string) (unitRuntimeMarker, error) {
+	sm, err := e.cfg.Store.StateManager(unitIncarnationActorType, unitID)
+	if err != nil {
+		return unitRuntimeMarker{}, err
+	}
+	var marker unitRuntimeMarker
+	if err := sm.Get(ctx, keyUnitIncarnation, &marker); err != nil {
+		if errors.Is(err, actorrt.ErrStateNotFound) {
+			return unitRuntimeMarker{}, nil
+		}
+		return unitRuntimeMarker{}, err
+	}
+	return marker, nil
+}
+
+func (e *Engine) writeUnitMarker(ctx context.Context, unitID string, marker unitRuntimeMarker) error {
+	sm, err := e.cfg.Store.StateManager(unitIncarnationActorType, unitID)
+	if err != nil {
+		return err
+	}
+	if marker == (unitRuntimeMarker{}) {
+		if err := sm.Remove(ctx, keyUnitIncarnation); err != nil && !errors.Is(err, actorrt.ErrStateNotFound) {
+			return err
+		}
+	} else if err := sm.Set(ctx, keyUnitIncarnation, marker); err != nil {
+		return err
+	}
+	return sm.Save(ctx)
+}
+
+// UnitCollectorID returns the legacy collector identifier used by the first
+// incarnation of a unit. Event-stream checkpoints persist under this ID.
+func UnitCollectorID(unitID, address string) string {
+	return unitID + ":" + address
+}
+
+// CutoverCollectorID returns a revision-scoped collector identifier for a
+// replacement incarnation. It isolates provider config staging and forces
+// snapshot pollers to bootstrap a fresh cursor.
+func CutoverCollectorID(unitID, address, planRevision string) string {
+	sum := sha256.Sum256([]byte(planRevision))
+	suffix := hex.EncodeToString(sum[:])[:collectorIDHashLen]
+	return unitID + ":" + address + "#" + suffix
+}
+
+func collectorGuarantee(signalType string) spi.DeliveryGuarantee {
+	if isSnapshotSignal(signalType) {
+		return spi.DeliveryStateSnapshot
+	}
+	return spi.DeliveryEvent
+}
+
+func isSnapshotSignal(signalType string) bool {
+	lower := strings.ToLower(signalType)
+	return strings.HasSuffix(lower, "_state") || strings.HasSuffix(lower, "_snapshot") ||
+		strings.HasSuffix(lower, "_rollup") || strings.HasSuffix(lower, "_review")
+}
+
+// PendingCutover reports whether loading planRevision for unitID will perform a
+// cutover transition instead of a first-time load.
+func (e *Engine) PendingCutover(ctx context.Context, unitID, planRevision string) (bool, error) {
+	marker, err := e.readUnitMarker(ctx, unitID)
+	if err != nil {
+		return false, err
+	}
+	if marker.PendingTarget != "" && marker.PendingTarget == planRevision {
+		return marker.PendingCleanup, nil
+	}
+	if marker.AppliedRevision != "" && marker.AppliedRevision != planRevision {
+		return true, nil
+	}
+	return false, nil
+}
+
+// encodeActorIDWithInc encodes an actor ID tagged with a unit incarnation.
+// Incarnation zero preserves the historical untagged encoding.
+func encodeActorIDWithInc(unitID, addr, key string, incarnation uint64) string {
+	base := encodeActorID(unitID, addr, key)
+	if incarnation == 0 {
+		return base
+	}
+	sep := strings.IndexByte(base, '|')
+	if sep < 0 {
+		return base
+	}
+	return base[:sep+1] + fmt.Sprintf("v%d|", incarnation) + base[sep+1:]
+}
+
+func decodeActorIDWithInc(actorID string) (unitID, addr, key string, incarnation uint64, ok bool) {
+	unitID, addr, key, ok = decodeActorID(actorID)
+	if !ok {
+		return "", "", "", 0, false
+	}
+	rest := actorID
+	first := strings.IndexByte(rest, '|')
+	if first < 0 {
+		return unitID, addr, key, 0, true
+	}
+	after := rest[first+1:]
+	if strings.HasPrefix(after, "v") {
+		next := strings.IndexByte(after, '|')
+		if next > 1 {
+			if parsed, err := strconv.ParseUint(after[1:next], 10, 64); err == nil {
+				incarnation = parsed
+			}
+		}
+	}
+	return unitID, addr, key, incarnation, true
+}
+
+func actorIDIncarnation(actorID string) uint64 {
+	_, _, _, inc, ok := decodeActorIDWithInc(actorID)
+	if !ok {
+		return 0
+	}
+	return inc
+}
+
+func (u *loadedUnit) actorID(addr, key string) string {
+	return encodeActorIDWithInc(u.unitID, addr, key, u.incarnation)
+}
+
+type epochFencedRunner struct {
+	engine *Engine
+	unitID string
+	next   spi.ActionRunner
+}
+
+var _ spi.ActionRunner = (*epochFencedRunner)(nil)
+var _ OperationBinder = (*epochFencedRunner)(nil)
+
+func (r *epochFencedRunner) Execute(ctx context.Context, req spi.ActionRequest) (spi.ActionReceipt, error) {
+	unit := r.engine.getUnit(r.unitID)
+	if unit == nil || unit.fenced.Load() {
+		return staleEpochReceipt(req), nil
+	}
+	active := r.engine.currentUnitAuthzEpoch(r.unitID, 1)
+	if req.Causal.AuthzEpoch < active {
+		return staleEpochReceipt(req), nil
+	}
+	return r.next.Execute(ctx, req)
+}
+
+func staleEpochReceipt(req spi.ActionRequest) spi.ActionReceipt {
+	return spi.ActionReceipt{
+		OperationID:  req.Causal.OperationID,
+		Status:       spi.ActionStatusConflict,
+		ErrorMessage: protocol.ErrStaleEpoch.Error(),
+	}
+}
+
+func (r *epochFencedRunner) Reconcile(ctx context.Context, operationID, remoteRef string) (spi.ActionReceipt, error) {
+	return r.next.Reconcile(ctx, operationID, remoteRef)
+}
+
+func (r *epochFencedRunner) BindOperation(operationID, provider, actionType string) error {
+	if binder, ok := r.next.(OperationBinder); ok {
+		return binder.BindOperation(operationID, provider, actionType)
+	}
+	return nil
+}
+
+func (r *epochFencedRunner) Kind() string {
+	if k, ok := r.next.(interface{ Kind() string }); ok {
+		return k.Kind()
+	}
+	return "epoch_fenced"
 }
 
 type backgroundTasks struct {
@@ -419,6 +790,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		judgeCancel:         judgeCancel,
 		judgeGate:           newJudgeTaskGate(),
 		drainSem:            make(chan struct{}, 1),
+		cutoverSems:         make(map[string]chan struct{}),
 	}
 	invoker := &engineInvoker{engine: engine}
 	turnInvoker, _ := relay.NewTurnLockedInvoker(invoker)
@@ -427,6 +799,27 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	return engine, nil
 }
 
+// SetOutboxPublishHookForTest intercepts outbox publication before relay delivery.
+func (e *Engine) SetOutboxPublishHookForTest(fn func(context.Context, protocol.OutboxEnvelope) error) {
+	e.outboxPublishHook = fn
+}
+
+// SetAckOutboxHookForTest intercepts relay ACK delivery to a source actor.
+func (e *Engine) SetAckOutboxHookForTest(fn func(context.Context, string, string, relay.AckOutboxRequest) error) {
+	e.ackOutboxHook = fn
+}
+
+// SetDrainInternalHookForTest intercepts an internal event after it is popped
+// from the queue and before unit admission/freshness checks run.
+func (e *Engine) SetDrainInternalHookForTest(fn func(isJudge bool)) {
+	if fn == nil {
+		e.drainInternalHook = nil
+		return
+	}
+	e.drainInternalHook = func(internal engineInternalEvent) { fn(internal.isJudge) }
+}
+
+//nolint:funlen,gocognit // LoadUnit coordinates install, rollback, and pending cleanup as one transactional boundary.
 func (e *Engine) LoadUnit(ctx context.Context, unitID, sourcePath string, plan *lang.CompiledPlan) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -444,28 +837,154 @@ func (e *Engine) LoadUnit(ctx context.Context, unitID, sourcePath string, plan *
 	if err != nil {
 		return err
 	}
+	marker, err := e.readUnitMarker(ctx, unitID)
+	if err != nil {
+		return err
+	}
 	record, err := e.prepareUnitRecord(ctx, unitID, sourcePath, plan)
 	if err != nil {
 		return err
 	}
-	unit := newLoadedUnit(unitID, sourcePath, plan, evaluator, record)
-	if err := e.hydrateGateSnapshots(ctx, unit); err != nil {
-		return err
-	}
-	started, err := e.startUnitCollectors(ctx, unit)
+	oldRecord, oldFound, err := e.cfg.Store.GetUnit(ctx, unitID)
 	if err != nil {
 		return err
 	}
-	unit.collectorIDs = started
-
+	if !oldFound {
+		oldRecord = record
+	}
+	incarnation := marker.Incarnation
+	needCutover := false
+	resuming := false
+	switch {
+	case marker.PendingTarget != "" && marker.PendingTarget == plan.PlanRevision && record.PlanRevision == plan.PlanRevision:
+		incarnation = marker.PendingIncarnation
+		resuming = marker.PendingCleanup
+		needCutover = true
+	case marker.AppliedRevision != "" && marker.AppliedRevision != plan.PlanRevision:
+		incarnation = marker.Incarnation + 1
+		needCutover = true
+	case marker.PendingCleanup:
+		resuming = true
+		needCutover = true
+	}
+	if needCutover {
+		if resuming {
+			if err := e.resumePersistedCutoverCleanup(ctx, unitID, oldRecord, incarnation); err != nil {
+				return err
+			}
+		} else {
+			newEpoch := record.AuthzEpoch
+			if newEpoch == 0 {
+				newEpoch = 1
+			}
+			if newEpoch <= oldRecord.AuthzEpoch {
+				newEpoch = oldRecord.AuthzEpoch + 1
+			}
+			record.AuthzEpoch = newEpoch
+			record.UpdatedAt = e.now().UTC().Truncate(time.Microsecond)
+			if err := record.Validate(); err != nil {
+				return err
+			}
+			applied := marker.AppliedRevision
+			if applied == "" {
+				applied = oldRecord.PlanRevision
+			}
+			pending := unitRuntimeMarker{
+				Incarnation:        marker.Incarnation,
+				AppliedRevision:    applied,
+				PendingTarget:      plan.PlanRevision,
+				PendingIncarnation: incarnation,
+				PendingCleanup:     true,
+			}
+			if err := e.writeUnitMarker(ctx, unitID, pending); err != nil {
+				return err
+			}
+			if err := e.cfg.Store.UpsertUnit(ctx, record); err != nil {
+				_ = e.writeUnitMarker(ctx, unitID, marker)
+				return err
+			}
+			legacy := &loadedUnit{unitID: unitID, record: oldRecord, incarnation: marker.Incarnation}
+			cleanup, cleanupErr := e.cleanupCutoverState(ctx, unitID, legacy, oldRecord, newEpoch)
+			_ = cleanup
+			if cleanupErr != nil {
+				return fmt.Errorf("engine: pending cutover cleanup for %q: %w", unitID, cleanupErr)
+			}
+		}
+	}
+	unit := newLoadedUnit(unitID, sourcePath, plan, evaluator, record)
+	unit.incarnation = incarnation
+	if needCutover && !resuming {
+		if err := e.copyEventCursors(ctx, unitID, marker, unit); err != nil {
+			return err
+		}
+	}
+	unit.admitted.Store(true)
 	e.mu.Lock()
 	if existing := e.units[unitID]; existing != nil {
 		e.mu.Unlock()
-		e.stopCollectorsDetached(ctx, started)
 		return fmt.Errorf("engine: unit %q is already loaded", unitID)
 	}
 	e.units[unitID] = unit
 	e.mu.Unlock()
+	rollback := func() {
+		e.mu.Lock()
+		if e.units[unitID] == unit {
+			delete(e.units, unitID)
+		}
+		e.mu.Unlock()
+	}
+	if err := e.hydrateGateSnapshots(ctx, unit); err != nil {
+		rollback()
+		return err
+	}
+	started, err := e.startUnitCollectors(ctx, unit, nil)
+	if err != nil {
+		rollback()
+		return err
+	}
+	unit.collectorIDs = started
+	nextMarker := unitRuntimeMarker{Incarnation: incarnation, AppliedRevision: plan.PlanRevision}
+	if err := e.writeUnitMarker(ctx, unitID, nextMarker); err != nil {
+		rollback()
+		e.stopCollectorsDetached(ctx, started)
+		return fmt.Errorf("engine: persist unit marker %q: %w", unitID, err)
+	}
+	return nil
+}
+
+func (e *Engine) resumePersistedCutoverCleanup(ctx context.Context, unitID string, oldRecord store.UnitRecord, incarnation uint64) error {
+	legacy := &loadedUnit{unitID: unitID, record: oldRecord, incarnation: 0}
+	if incarnation > 0 {
+		legacy.incarnation = incarnation - 1
+	}
+	_, err := e.cleanupCutoverState(ctx, unitID, legacy, oldRecord, oldRecord.AuthzEpoch)
+	return err
+}
+
+func (e *Engine) copyEventCursors(ctx context.Context, unitID string, marker unitRuntimeMarker, unit *loadedUnit) error {
+	if unit.incarnation == 0 {
+		return nil
+	}
+	for _, signalNode := range unit.plan.Signals {
+		if isSnapshotSignal(signalNode.TypeName) {
+			continue
+		}
+		oldID := UnitCollectorID(unitID, signalNode.Address)
+		if marker.Incarnation > 0 {
+			oldID = CutoverCollectorID(unitID, signalNode.Address, marker.AppliedRevision)
+		}
+		cursor, _, err := e.cfg.Store.LoadCursor(ctx, oldID)
+		if err != nil {
+			return err
+		}
+		if cursor == "" {
+			continue
+		}
+		newID := CutoverCollectorID(unitID, signalNode.Address, unit.plan.PlanRevision)
+		if err := e.cfg.Store.SaveCursor(ctx, newID, cursor); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -509,25 +1028,47 @@ func (e *Engine) prepareUnitRecord(ctx context.Context, unitID, sourcePath strin
 	return record, nil
 }
 
-func (e *Engine) startUnitCollectors(ctx context.Context, unit *loadedUnit) ([]string, error) {
+func (e *Engine) startUnitCollectors(ctx context.Context, unit *loadedUnit, admission *collectorAdmission) ([]string, error) {
 	started := make([]string, 0, len(unit.plan.Signals))
-	for _, signalNode := range unit.plan.Signals {
-		spec := spi.CollectorSpec{
-			ID:           unit.unitID + ":" + signalNode.Address,
-			Provider:     unit.providerName(signalNode.Provider),
-			SignalType:   signalNode.TypeName,
-			PollInterval: time.Duration(signalNode.PollIntervalNS),
-			Execution:    signalNode.Execution,
-			Guarantee:    spi.DeliveryEvent,
-		}
-		sink := e.collectorSink(unit.unitID)
+	for idx := range unit.plan.Signals {
+		spec := e.collectorSpecFor(unit, idx)
+		sink := e.collectorSinkForUnit(unit, admission)
 		if err := e.cfg.Collectors.Start(ctx, spec, sink); err != nil {
+			if admission != nil {
+				admission.abort()
+			}
 			e.stopCollectorsDetached(ctx, started)
 			return nil, fmt.Errorf("engine: start collector %q: %w", spec.ID, err)
 		}
 		started = append(started, spec.ID)
 	}
+	unit.collectorIDs = started
+	unit.collectorBySig = make(map[string]string, len(started))
+	unit.collectorGuar = make(map[string]spi.DeliveryGuarantee, len(started))
+	for _, signalNode := range unit.plan.Signals {
+		unit.collectorBySig[signalNode.Address] = e.collectorIDFor(unit, signalNode.Address)
+		unit.collectorGuar[signalNode.Address] = collectorGuarantee(signalNode.TypeName)
+	}
 	return started, nil
+}
+
+func (e *Engine) collectorIDFor(unit *loadedUnit, address string) string {
+	if unit.incarnation > 0 {
+		return CutoverCollectorID(unit.unitID, address, unit.plan.PlanRevision)
+	}
+	return UnitCollectorID(unit.unitID, address)
+}
+
+func (e *Engine) collectorSpecFor(unit *loadedUnit, idx int) spi.CollectorSpec {
+	signalNode := unit.plan.Signals[idx]
+	return spi.CollectorSpec{
+		ID:           e.collectorIDFor(unit, signalNode.Address),
+		Provider:     unit.providerName(signalNode.Provider),
+		SignalType:   signalNode.TypeName,
+		PollInterval: time.Duration(signalNode.PollIntervalNS),
+		Execution:    signalNode.Execution,
+		Guarantee:    collectorGuarantee(signalNode.TypeName),
+	}
 }
 
 func (e *Engine) stopCollectorsDetached(ctx context.Context, collectorIDs []string) {
@@ -545,7 +1086,18 @@ func (e *Engine) UnloadUnit(ctx context.Context, unitID, reason string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	releaseEvent, err := e.acquireUnitEvent(ctx, unitID, true)
+	if err != nil {
+		return err
+	}
+	releaseLife, err := e.acquireUnitLifecycle(ctx, unitID)
+	if err != nil {
+		releaseEvent()
+		return err
+	}
 	unit, collectorIDs, admitted := e.detachUnit(unitID)
+	releaseLife()
+	releaseEvent()
 	if unit == nil {
 		return nil
 	}
@@ -600,6 +1152,16 @@ func (e *Engine) recoverOutboxes(ctx context.Context) error {
 			return err
 		}
 		for _, actorID := range actorIDs {
+			if actorType != "reflex" {
+				unitID, _, _, ok := decodeActorID(actorID)
+				if !ok {
+					continue
+				}
+				unit := e.getUnit(unitID)
+				if unit == nil || actorIDIncarnation(actorID) != unit.incarnation {
+					continue
+				}
+			}
 			if err := e.recoverActorOutbox(ctx, actorType, actorID); err != nil {
 				return err
 			}
@@ -676,7 +1238,11 @@ func (e *Engine) recoverTimeouts(ctx context.Context) error {
 
 func (e *Engine) recoverTimeoutReminder(ctx context.Context, actorID string) error {
 	unitID, _, _, ok := decodeActorID(actorID)
-	if !ok || e.getUnit(unitID) == nil {
+	if !ok {
+		return nil
+	}
+	unit := e.getUnit(unitID)
+	if unit == nil || actorIDIncarnation(actorID) != unit.incarnation {
 		return nil
 	}
 	state, err := e.readTimeoutState(ctx, actorID)
@@ -756,15 +1322,48 @@ func (e *Engine) IngestEvent(ctx context.Context, unitID string, ev protocol.Eve
 	if err := ev.Validate(); err != nil {
 		return err
 	}
-	if e.getUnit(unitID) == nil {
+	unit := e.getUnit(unitID)
+	if unit == nil {
 		return nil
 	}
-	if err := e.processEvent(ctx, unitID, ev); err != nil {
+	return e.ingestEventForUnit(ctx, unit, ev)
+}
+
+func (e *Engine) ingestEventForUnit(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope) error {
+	if unit == nil {
+		return nil
+	}
+	if err := ev.Validate(); err != nil {
 		return err
 	}
-	e.dispatchJudges(ctx, unitID, ev)
+	release, err := e.acquireUnitEvent(ctx, unit.unitID, false)
+	if err != nil {
+		return err
+	}
+	current := e.getUnit(unit.unitID)
+	if current != unit || unit.fenced.Load() {
+		release()
+		return nil
+	}
+	if !unit.admitted.Load() {
+		release()
+		return errUnitCutoverPending
+	}
+	retireReason, err := e.processEventForUnit(ctx, unit, ev, eventEvalOverrides{}, false)
+	if err == nil {
+		e.dispatchJudges(ctx, unit.unitID, ev)
+	}
+	release()
+	if err != nil {
+		return err
+	}
+	if retireReason != "" {
+		if err := e.retireUnitFromIngest(ctx, unit.unitID, retireReason); err != nil {
+			return err
+		}
+	}
 	drainErr := e.drain(ctx)
-	if drainErr != nil && e.getUnit(unitID) == nil && errors.Is(drainErr, context.Canceled) {
+	if drainErr != nil && e.getUnit(unit.unitID) == nil && errors.Is(drainErr, context.Canceled) {
 		return nil
 	}
 	return drainErr
@@ -869,10 +1468,27 @@ func (e *Engine) TickNow(ctx context.Context) error {
 
 func (e *Engine) collectorSink(unitID string) spi.EventSink {
 	return func(ctx context.Context, ev protocol.EventEnvelope) error {
-		return e.IngestEvent(ctx, unitID, ev)
+		unit := e.getUnit(unitID)
+		if unit == nil {
+			return nil
+		}
+		return e.ingestEventForUnit(ctx, unit, ev)
 	}
 }
 
+func (e *Engine) collectorSinkForUnit(unit *loadedUnit, admission *collectorAdmission) spi.EventSink {
+	return func(ctx context.Context, ev protocol.EventEnvelope) error {
+		if err := admission.wait(ctx); err != nil {
+			return err
+		}
+		if unit == nil {
+			return nil
+		}
+		return e.ingestEventForUnit(ctx, unit, ev)
+	}
+}
+
+//nolint:gocognit // drain serializes admitted events and retirement with cutover publication.
 func (e *Engine) drain(ctx context.Context) error {
 	select {
 	case e.drainSem <- struct{}{}:
@@ -896,29 +1512,57 @@ func (e *Engine) drain(ctx context.Context) error {
 		if !ok {
 			return nil
 		}
+		if e.drainInternalHook != nil {
+			e.drainInternalHook(internal)
+		}
 		ov := eventEvalOverrides{
 			selfEvent:    internal.selfEvent,
 			selfResult:   internal.selfResult,
 			judgeAnswers: internal.judgeAnswers,
 		}
+		releaseEvent, err := e.acquireUnitEvent(ctx, internal.unitID, false)
+		if err != nil {
+			return err
+		}
+		unit := e.getUnit(internal.unitID)
+		if unit == nil || unit.fenced.Load() || !unit.admitted.Load() ||
+			(internal.unit != nil && internal.unit != unit) {
+			releaseEvent()
+			continue
+		}
 		if internal.isJudge {
-			release, err := e.acquireJudgeOrder(ctx, internal.judgeKey)
+			releaseOrder, err := e.acquireJudgeOrder(ctx, internal.judgeKey)
 			if err != nil {
+				releaseEvent()
 				return err
 			}
 			if !e.judgeCompletionFresh(internal) {
-				release()
+				releaseOrder()
+				releaseEvent()
 				continue
 			}
-			err = e.processEventWithOverrides(ctx, internal.unitID, internal.ev, ov, true)
-			release()
-			if err != nil {
-				return err
+			retireReason, processErr := e.processEventForUnit(ctx, unit, internal.ev, ov, true)
+			releaseOrder()
+			releaseEvent()
+			if processErr != nil {
+				return processErr
+			}
+			if retireReason != "" {
+				if err := e.retireUnitFromIngest(ctx, unit.unitID, retireReason); err != nil {
+					return err
+				}
 			}
 			continue
 		}
-		if err := e.processEventWithOverrides(ctx, internal.unitID, internal.ev, ov, false); err != nil {
-			return err
+		retireReason, processErr := e.processEventForUnit(ctx, unit, internal.ev, ov, false)
+		releaseEvent()
+		if processErr != nil {
+			return processErr
+		}
+		if retireReason != "" {
+			if err := e.retireUnitFromIngest(ctx, unit.unitID, retireReason); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -939,28 +1583,20 @@ func (o eventEvalOverrides) apply(base replay.EvalContext) replay.EvalContext {
 	return base
 }
 
-func (e *Engine) processEvent(ctx context.Context, unitID string, ev protocol.EventEnvelope) error {
-	return e.processEventWithOverrides(ctx, unitID, ev, eventEvalOverrides{}, false)
-}
-
-func (e *Engine) processEventWithOverrides(ctx context.Context, unitID string, ev protocol.EventEnvelope, ov eventEvalOverrides, isolateErrors bool) error {
-	unit := e.getUnit(unitID)
-	if unit == nil {
-		return nil
-	}
+func (e *Engine) processEventForUnit(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, ov eventEvalOverrides, isolateErrors bool) (string, error) {
 	evMap := buildEventMap(ev)
 	if ov.selfEvent != nil {
 		evMap = ov.selfEvent
 	}
 	if !isolateErrors {
 		if err := e.processGates(ctx, unit, ev, evMap, ov, false); err != nil {
-			return err
+			return "", err
 		}
 		if err := e.processSignalReflexes(ctx, unit, ev, evMap, ov); err != nil {
-			return err
+			return "", err
 		}
 		if err := e.pub.flushDeferred(ctx); err != nil {
-			return err
+			return "", err
 		}
 		return e.evaluateRetire(ctx, unit, ev, evMap, ov)
 	}
@@ -974,10 +1610,11 @@ func (e *Engine) processEventWithOverrides(ctx context.Context, unitID string, e
 	if err := e.pub.flushDeferred(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	if err := e.evaluateRetire(ctx, unit, ev, evMap, ov); err != nil {
-		errs = append(errs, err)
+	retireReason, retireErr := e.evaluateRetire(ctx, unit, ev, evMap, ov)
+	if retireErr != nil {
+		errs = append(errs, retireErr)
 	}
-	return errors.Join(errs...)
+	return retireReason, errors.Join(errs...)
 }
 
 func (e *Engine) processGates(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides, isolateErrors bool) error {
@@ -1128,7 +1765,7 @@ func (e *Engine) processSignalReflexes(ctx context.Context, unit *loadedUnit, ev
 }
 
 func (e *Engine) applyGateEvent(ctx context.Context, unit *loadedUnit, gateNode lang.PlanGateNode, key string, observations []gatedomain.SlotObservation, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) error {
-	actorID := encodeActorID(unit.unitID, gateNode.Address, key)
+	actorID := unit.actorID(gateNode.Address, key)
 	actor, err := e.getGateActor(unit, gateNode.Address, key)
 	if err != nil {
 		return err
@@ -1186,7 +1823,7 @@ func (e *Engine) applyTimeoutsForGate(ctx context.Context, unit *loadedUnit, gat
 }
 
 func (e *Engine) applyTimeoutCondition(ctx context.Context, unit *loadedUnit, node lang.PlanTimeoutNode, key string, active bool) error {
-	actorID := encodeActorID(unit.unitID, node.Address, key)
+	actorID := unit.actorID(node.Address, key)
 	state, err := e.readTimeoutState(ctx, actorID)
 	if err != nil && !errors.Is(err, actorrt.ErrStateNotFound) {
 		return err
@@ -1225,7 +1862,7 @@ func (e *Engine) applyTimeoutCondition(ctx context.Context, unit *loadedUnit, no
 	return nil
 }
 
-func (e *Engine) evaluateRetire(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) error {
+func (e *Engine) evaluateRetire(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) (string, error) {
 	for idx, rule := range unit.plan.RetireRules {
 		if !eventMatchesOn(rule.OnExpr, ev) {
 			continue
@@ -1238,15 +1875,15 @@ func (e *Engine) evaluateRetire(ctx context.Context, unit *loadedUnit, ev protoc
 			})
 			ok, err := unit.eval.EvalRetireWhen(idx, evalCtx)
 			if err != nil {
-				return err
+				return "", err
 			}
 			if !ok {
 				continue
 			}
 		}
-		return e.retireUnitFromIngest(ctx, unit.unitID, rule.Reason)
+		return rule.Reason, nil
 	}
-	return nil
+	return "", nil
 }
 
 func (e *Engine) dispatchReminder(ctx context.Context, rec store.ReminderRecord) error {
@@ -1260,10 +1897,22 @@ func (e *Engine) dispatchReminder(ctx context.Context, rec store.ReminderRecord)
 	}
 	switch rec.ActorType {
 	case "timeout":
+		if actorIDIncarnation(rec.ActorID) != unit.incarnation {
+			return nil
+		}
+		if unit.timeoutByAddr[addr].Address == "" {
+			return nil
+		}
 		return e.dispatchTimeoutReminder(ctx, unit, addr, key, rec)
 	case "reflex":
 		return e.dispatchReflexReminder(ctx, unit, addr, key, rec)
 	case "gate":
+		if actorIDIncarnation(rec.ActorID) != unit.incarnation {
+			return nil
+		}
+		if unit.gateByAddr[addr].Address == "" {
+			return nil
+		}
 		return e.dispatchGateReminder(ctx, unit, addr, key, rec)
 	default:
 		return nil
@@ -1342,6 +1991,19 @@ func (e *Engine) dispatchGateReminder(ctx context.Context, unit *loadedUnit, add
 	return flushErr
 }
 
+func expectedReflexDigests(unit *loadedUnit, address string, evalCtx replay.EvalContext, expectedSnapshots map[string]map[string]replay.GateSnapshot, currentDigests map[string]string) (map[string]string, error) {
+	if expectedSnapshots == nil {
+		return currentDigests, nil
+	}
+	expectedCtx := evalCtx
+	expectedCtx.Gates = expectedSnapshots
+	_, expected, err := unit.eval.EvalReflexRequire(address, expectedCtx)
+	if err != nil {
+		return nil, err
+	}
+	return expected, nil
+}
+
 func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang.PlanExternalNode, key, boundGate, eventID string, evMap map[string]any, triggerKey string, expectedSnapshots map[string]map[string]replay.GateSnapshot, ov eventEvalOverrides) error {
 	evalCtx := ov.apply(replay.EvalContext{
 		SelfKey:   key,
@@ -1362,15 +2024,9 @@ func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang
 	if err != nil {
 		return err
 	}
-	expectedDigests := currentDigests
-	if expectedSnapshots != nil {
-		expectedCtx := evalCtx
-		expectedCtx.Gates = expectedSnapshots
-		_, expected, expectedErr := unit.eval.EvalReflexRequire(node.Address, expectedCtx)
-		if expectedErr != nil {
-			return expectedErr
-		}
-		expectedDigests = expected
+	expectedDigests, err := expectedReflexDigests(unit, node.Address, evalCtx, expectedSnapshots, currentDigests)
+	if err != nil {
+		return err
 	}
 	attrs, err := unit.eval.EvalReflexAttrs(node.Address, evalCtx)
 	if err != nil {
@@ -1392,6 +2048,15 @@ func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang
 	actor, err := e.getReflexActor(unit, node.Address, actorKey)
 	if err != nil {
 		return err
+	}
+	if persisted, stateErr := e.readPersistedReflex(ctx, encodeActorID(unit.unitID, node.Address, actorKey)); stateErr == nil {
+		if persisted.State.OperationID != "" &&
+			persisted.State.Causal.EventID == eventID &&
+			persisted.State.Causal.ResourceKey == key {
+			request.Causal.OperationID = persisted.State.OperationID
+		}
+	} else if !errors.Is(stateErr, actorrt.ErrStateNotFound) {
+		return stateErr
 	}
 	require, err := e.reflexRequireSnapshot(ctx, unit.unitID, node.Address, key, node, reflexdomain.RequireSnapshot{
 		ActiveAuthzEpoch: authzEpoch,
@@ -1443,28 +2108,35 @@ func (e *Engine) buildReflexActionRequest(unit *loadedUnit, node lang.PlanExtern
 }
 
 func (e *Engine) reflexRequireSnapshot(ctx context.Context, unitID, reflexAddr, resourceKey string, node lang.PlanExternalNode, base reflexdomain.RequireSnapshot) (reflexdomain.RequireSnapshot, error) {
-	if node.CooldownNS <= 0 {
-		return base, nil
-	}
 	record, err := e.readReflexCooldown(ctx, unitID, reflexAddr, resourceKey)
 	if err != nil {
 		return reflexdomain.RequireSnapshot{}, err
 	}
-	base.Cooldown = time.Duration(node.CooldownNS)
+	cooldown := time.Duration(node.CooldownNS)
 	if !record.LastSucceededAt.IsZero() {
 		lastSucceededAt := record.LastSucceededAt
 		base.LastSucceededAt = &lastSucceededAt
+		deadline := record.Deadline
+		if deadline.IsZero() && record.CooldownNS > 0 {
+			deadline = lastSucceededAt.Add(time.Duration(record.CooldownNS))
+		}
+		if !deadline.IsZero() {
+			if remaining := deadline.Sub(e.now()); remaining > cooldown {
+				cooldown = remaining
+			}
+		}
 	}
+	base.Cooldown = cooldown
 	return base, nil
 }
 
 func (e *Engine) handleGateTrigger(ctx context.Context, sourceGateID, outboxOperationID string) error {
-	unitID, gateAddr, key, ok := decodeActorID(sourceGateID)
+	unitID, gateAddr, key, incarnation, ok := decodeActorIDWithInc(sourceGateID)
 	if !ok {
 		return nil
 	}
 	unit := e.getUnit(unitID)
-	if unit == nil {
+	if unit == nil || incarnation != unit.incarnation || unit.gateByAddr[gateAddr].Address == "" {
 		return nil
 	}
 	trigger, hasTrigger := e.takePendingGateTrigger(sourceGateID)
@@ -1504,12 +2176,12 @@ func (e *Engine) handleGateTrigger(ctx context.Context, sourceGateID, outboxOper
 }
 
 func (e *Engine) handleTimeoutTrigger(ctx context.Context, sourceTimeoutID, outboxOperationID string) error {
-	unitID, timeoutAddr, key, ok := decodeActorID(sourceTimeoutID)
+	unitID, timeoutAddr, key, incarnation, ok := decodeActorIDWithInc(sourceTimeoutID)
 	if !ok {
 		return nil
 	}
 	unit := e.getUnit(unitID)
-	if unit == nil {
+	if unit == nil || incarnation != unit.incarnation || unit.timeoutByAddr[timeoutAddr].Address == "" {
 		return nil
 	}
 	state, err := e.readTimeoutState(ctx, sourceTimeoutID)
@@ -1567,12 +2239,13 @@ func (e *Engine) handleReflexDownstream(ctx context.Context, payload []byte) err
 	if err := e.recordReflexCooldownSuccess(ctx, unitID, reflexAddr, resourceKey, succeededAt); err != nil {
 		return err
 	}
+	unit := e.getUnit(unitID)
 	e.internalMu.Lock()
-	e.internalEvents = append(e.internalEvents, engineInternalEvent{unitID: unitID, ev: synthetic})
+	e.internalEvents = append(e.internalEvents, engineInternalEvent{unitID: unitID, unit: unit, ev: synthetic})
 	hook := e.internalHook
 	e.internalMu.Unlock()
 	if hook != nil {
-		hook(engineInternalEvent{unitID: unitID, ev: synthetic})
+		hook(engineInternalEvent{unitID: unitID, unit: unit, ev: synthetic})
 	}
 	return nil
 }
@@ -1601,7 +2274,14 @@ func (e *Engine) recordReflexCooldownSuccess(ctx context.Context, unitID, reflex
 	if err != nil {
 		return err
 	}
+	duration := e.reflexCooldownDuration(unitID, reflexAddr)
 	record.LastSucceededAt = succeededAt.UTC()
+	record.CooldownNS = int64(duration)
+	if duration > 0 {
+		record.Deadline = succeededAt.UTC().Add(duration)
+	} else {
+		record.Deadline = time.Time{}
+	}
 	record.UpdatedAt = e.now().UTC()
 	return e.saveReflexCooldown(ctx, unitID, reflexAddr, resourceKey, record)
 }
@@ -1684,6 +2364,8 @@ func (e *Engine) detachUnit(unitID string) (*loadedUnit, []string, bool) {
 	if unit == nil {
 		return nil, nil, false
 	}
+	unit.fenced.Store(true)
+	unit.admitted.Store(false)
 	delete(e.units, unitID)
 	collectorIDs := slices.Clone(unit.collectorIDs)
 	unit.collectorIDs = nil
@@ -1691,7 +2373,12 @@ func (e *Engine) detachUnit(unitID string) (*loadedUnit, []string, bool) {
 }
 
 func (e *Engine) retireUnitFromIngest(ctx context.Context, unitID, reason string) error {
+	releaseLife, err := e.acquireUnitLifecycle(ctx, unitID)
+	if err != nil {
+		return err
+	}
 	unit, collectorIDs, admitted := e.detachUnit(unitID)
+	releaseLife()
 	if unit == nil {
 		return nil
 	}
@@ -1807,7 +2494,7 @@ func (e *Engine) getUnit(unitID string) *loadedUnit {
 }
 
 func (e *Engine) getGateActor(unit *loadedUnit, gateAddr, key string) (*gategen.GateActor, error) {
-	actorID := encodeActorID(unit.unitID, gateAddr, key)
+	actorID := unit.actorID(gateAddr, key)
 	e.actorsMu.Lock()
 	existing := e.gateActors[actorID]
 	e.actorsMu.Unlock()
@@ -1841,7 +2528,7 @@ func (e *Engine) getGateActor(unit *loadedUnit, gateAddr, key string) (*gategen.
 	if epoch == 0 {
 		epoch = 1
 	}
-	cfg.AuthzEpoch = func(gategen.GateControl) uint64 { return epoch }
+	cfg.AuthzEpoch = func(gategen.GateControl) uint64 { return e.currentUnitAuthzEpoch(unit.unitID, epoch) }
 	actor := gategen.NewGateActor(actorID, cfg)
 	e.actorsMu.Lock()
 	if current := e.gateActors[actorID]; current != nil {
@@ -1854,7 +2541,7 @@ func (e *Engine) getGateActor(unit *loadedUnit, gateAddr, key string) (*gategen.
 }
 
 func (e *Engine) getTimeoutActor(unit *loadedUnit, timeoutAddr, key string) (*timeoutgen.TimeoutActor, error) {
-	actorID := encodeActorID(unit.unitID, timeoutAddr, key)
+	actorID := unit.actorID(timeoutAddr, key)
 	e.actorsMu.Lock()
 	existing := e.timeoutActors[actorID]
 	e.actorsMu.Unlock()
@@ -1874,7 +2561,7 @@ func (e *Engine) getTimeoutActor(unit *loadedUnit, timeoutAddr, key string) (*ti
 		Publisher:  e.pub,
 		Reminders:  e.scheduler,
 		Domain:     timeoutgen.TimeoutDomainAdapter{State: state},
-		AuthzEpoch: func(timeoutgen.TimeoutControl) uint64 { return epoch },
+		AuthzEpoch: func(timeoutgen.TimeoutControl) uint64 { return e.currentUnitAuthzEpoch(unit.unitID, epoch) },
 	})
 	e.actorsMu.Lock()
 	if current := e.timeoutActors[actorID]; current != nil {
@@ -1902,14 +2589,15 @@ func (e *Engine) getReflexActor(unit *loadedUnit, reflexAddr, key string) (*refl
 	if epoch == 0 {
 		epoch = 1
 	}
-	effects := (&reflexgen.ReflexEffectsAdapter{State: state, Runner: e.cfg.Runner}).ActorEffects()
+	runner := &epochFencedRunner{engine: e, unitID: unit.unitID, next: e.cfg.Runner}
+	effects := (&reflexgen.ReflexEffectsAdapter{State: state, Runner: runner}).ActorEffects()
 	actor := reflexgen.NewReflexActor(actorID, reflexgen.ReflexActorConfig{
 		State:      state,
 		Publisher:  e.pub,
 		Reminders:  e.scheduler,
 		Domain:     reflexgen.ReflexDomainAdapter{State: state, LogicalNow: e.now},
 		Effects:    effects,
-		AuthzEpoch: func(reflexgen.ReflexControl) uint64 { return epoch },
+		AuthzEpoch: func(reflexgen.ReflexControl) uint64 { return e.currentUnitAuthzEpoch(unit.unitID, epoch) },
 	})
 	e.actorsMu.Lock()
 	if current := e.reflexActors[actorID]; current != nil {
@@ -1922,7 +2610,7 @@ func (e *Engine) getReflexActor(unit *loadedUnit, reflexAddr, key string) (*refl
 }
 
 func (e *Engine) invokeRealActor(ctx context.Context, actorType, actorID, method string, payload []byte) ([]byte, error) {
-	unitID, addr, key, ok := decodeActorID(actorID)
+	unitID, addr, key, incarnation, ok := decodeActorIDWithInc(actorID)
 	if !ok {
 		return nil, fmt.Errorf("engine: invalid actor ID %q", actorID)
 	}
@@ -1931,8 +2619,17 @@ func (e *Engine) invokeRealActor(ctx context.Context, actorType, actorID, method
 		if method != relay.AckOutboxMethod {
 			return nil, actorrt.ErrPreconditionFailed
 		}
-		unit = &loadedUnit{unitID: unitID, record: store.UnitRecord{AuthzEpoch: 1}}
-	} else if method != relay.AckOutboxMethod && (actorType == "gate" && unit.gateByAddr[addr].Address == "" || actorType == "timeout" && unit.timeoutByAddr[addr].Address == "" || actorType == "reflex" && unit.reflexByAddr[addr].Address == "") {
+		return nil, nil
+	}
+	if actorType == "gate" || actorType == "timeout" {
+		if incarnation != unit.incarnation {
+			if method == relay.AckOutboxMethod {
+				return nil, nil
+			}
+			return nil, actorrt.ErrPreconditionFailed
+		}
+	}
+	if method != relay.AckOutboxMethod && (actorType == "gate" && unit.gateByAddr[addr].Address == "" || actorType == "timeout" && unit.timeoutByAddr[addr].Address == "" || actorType == "reflex" && unit.reflexByAddr[addr].Address == "") {
 		return nil, actorrt.ErrPreconditionFailed
 	}
 	switch actorType {
@@ -2030,6 +2727,9 @@ func (e *Engine) hydrateGateSnapshots(ctx context.Context, unit *loadedUnit) err
 		if !ok || unitID != unit.unitID {
 			continue
 		}
+		if actorIDIncarnation(actorID) != unit.incarnation {
+			continue
+		}
 		if _, exists := unit.gateByAddr[gateAddr]; !exists {
 			continue
 		}
@@ -2043,7 +2743,7 @@ func (e *Engine) hydrateGateSnapshots(ctx context.Context, unit *loadedUnit) err
 }
 
 func (e *Engine) refreshGateSnapshot(ctx context.Context, unit *loadedUnit, gateAddr, key string, result gatedomain.ApplyResult) error {
-	actorID := encodeActorID(unit.unitID, gateAddr, key)
+	actorID := unit.actorID(gateAddr, key)
 	state, err := e.readGateState(ctx, actorID)
 	if err != nil {
 		return err
@@ -2259,6 +2959,13 @@ func decodeActorID(actorID string) (string, string, string, bool) {
 	}
 	unitID := rest[:unitLen]
 	rest = rest[unitLen+1:]
+	if strings.HasPrefix(rest, "v") {
+		if next := strings.IndexByte(rest, '|'); next > 1 {
+			if _, err := strconv.ParseUint(rest[1:next], 10, 64); err == nil {
+				rest = rest[next+1:]
+			}
+		}
+	}
 	addrLen, rest, ok := parseLengthPrefix(rest)
 	if !ok || len(rest) < addrLen+1 || rest[addrLen] != '|' {
 		return "", "", "", false
@@ -2304,6 +3011,7 @@ func injectOutboxFields(payload []byte, env protocol.OutboxEnvelope) ([]byte, er
 	fields["source_actor_type"] = env.SourceActorType
 	fields["boundary"] = string(env.Boundary)
 	fields["operation_id"] = env.OperationID
+	fields["authz_epoch"] = env.AuthzEpoch
 	return json.Marshal(fields)
 }
 
@@ -2350,6 +3058,14 @@ func (e *Engine) publishOutboxNow(ctx context.Context, env protocol.OutboxEnvelo
 	}
 	e.pub.published[key] = struct{}{}
 	e.pub.mu.Unlock()
+	if e.outboxPublishHook != nil {
+		if err := e.outboxPublishHook(ctx, cloned); err != nil {
+			e.pub.mu.Lock()
+			delete(e.pub.published, key)
+			e.pub.mu.Unlock()
+			return err
+		}
+	}
 	e.barrier.add()
 	if err := e.bus.PublishOutbox(ctx, cloned); err != nil {
 		e.pub.mu.Lock()
@@ -2432,6 +3148,11 @@ func (e *Engine) handleAckOutbox(ctx context.Context, actorType, actorID string,
 	var req relay.AckOutboxRequest
 	if err := json.Unmarshal(jsonPayload, &req); err != nil {
 		return nil, err
+	}
+	if e.ackOutboxHook != nil {
+		if err := e.ackOutboxHook(ctx, actorType, actorID, req); err != nil {
+			return nil, err
+		}
 	}
 	var (
 		result    []byte

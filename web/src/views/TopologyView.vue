@@ -22,6 +22,7 @@ import {
   type Point,
   type TopologyLayout,
 } from '../topology/layout'
+import ShadowPanel from '../components/ShadowPanel.vue'
 
 type GlyphKind = 'signal' | 'gate' | 'neuron' | 'timeout' | 'judge' | 'task' | 'reflex' | 'retire'
 
@@ -96,6 +97,7 @@ const expandedModules = ref<string[]>([])
 const layoutResult = ref<TopologyLayout>({ positions: new Map(), edges: [] })
 const showLegend = ref(true)
 const pulsing = ref(false)
+const shadowPanelActive = ref(false)
 
 let storedPositions = new Map<string, Point>()
 let initialRoutePending = initialUnit !== ''
@@ -108,6 +110,11 @@ let unsubscribePulse: (() => void) | null = null
 const units = computed(() => unitGroups.value.flatMap(group => group.units))
 const selectedUnit = computed(() => units.value.find(unit => unit.unit_id === selectedUnitID.value) ?? null)
 const selectedPlanRevision = computed(() => topology.value?.plan_revision ?? selectedUnit.value?.plan_revision ?? '')
+const selectedNodeKind = computed(() => {
+  if (!selectedNodeID.value) return ''
+  return topology.value?.nodes?.find(node => node.address === selectedNodeID.value)?.kind ?? ''
+})
+const selectedJudgeAddress = computed(() => selectedNodeKind.value === 'judge' ? selectedNodeID.value : '')
 
 const instances = computed<InstanceSnapshot[]>(() => {
   const response = topology.value
@@ -260,6 +267,11 @@ function syncInspectorVisibility(open: boolean) {
   if (slot) slot.style.display = open ? '' : 'none'
 }
 
+function onShadowActive(active: boolean) {
+  shadowPanelActive.value = active
+  syncInspectorVisibility(inspectorOpen.value || active)
+}
+
 function resetLayout() {
   storedPositions = new Map()
   layoutResult.value = { positions: new Map(), edges: [] }
@@ -278,6 +290,8 @@ function openInspector(address: string) {
 function resetForIdentity() {
   treeRequestID += 1
   topologyRequestID += 1
+  shadowPanelActive.value = false
+  syncInspectorVisibility(false)
   unitGroups.value = []
   topology.value = null
   sourceFiles.value = []
@@ -290,6 +304,8 @@ function resetForIdentity() {
 }
 
 function resetForUnit() {
+  shadowPanelActive.value = false
+  syncInspectorVisibility(false)
   topology.value = null
   sourceFiles.value = []
   selectedSourcePath.value = ''
@@ -298,13 +314,27 @@ function resetForUnit() {
   resetLayout()
 }
 
+function normalizeTopologyNodes(response: TopologyResponse): TopologyNode[] {
+  const nodes = [...(response.nodes ?? [])]
+  const seen = new Set(nodes.map(node => node.address))
+  for (const edge of response.edges ?? []) {
+    for (const address of [edge.from, edge.to]) {
+      if (!address || seen.has(address) || !address.startsWith('judge.')) continue
+      seen.add(address)
+      nodes.push({ address, kind: 'judge', col: 2, in_flight_count: 0 })
+    }
+  }
+  return nodes
+}
+
 function applyTopologyResponse(response: TopologyResponse, instance: string) {
-  topology.value = response
+  const normalized: TopologyResponse = { ...response, nodes: normalizeTopologyNodes(response) }
+  topology.value = normalized
   sourceFiles.value = [...(response.source_files ?? [])]
   if (selectedSourcePath.value && !sourceFiles.value.some(file => file.path === selectedSourcePath.value)) {
     selectedSourcePath.value = ''
   }
-  const nodes = response.nodes ?? []
+  const nodes = normalized.nodes ?? []
   const edges = response.edges ?? []
   const next = computeTopologyLayout(
     nodes.map(node => ({ id: node.address, kind: node.kind, col: node.col })),
@@ -555,7 +585,7 @@ function nodeBadge(node: TopologyNode): string {
 }
 
 watch(inspectorOpen, open => {
-  syncInspectorVisibility(open)
+  syncInspectorVisibility(open || shadowPanelActive.value)
 })
 
 watch(() => sessionState.ready, ready => {
@@ -593,7 +623,7 @@ onMounted(() => {
   unsubscribePulse = subscribePulse((event) => {
     refreshFromPulse(event.unit_id)
   })
-  void nextTick(() => syncInspectorVisibility(inspectorOpen.value))
+  void nextTick(() => syncInspectorVisibility(inspectorOpen.value || shadowPanelActive.value))
 })
 
 onBeforeUnmount(() => {
@@ -888,6 +918,13 @@ onBeforeUnmount(() => {
           <button v-if="isXray" type="button" @click="exitXray">✕ 退出透视</button>
         </div>
       </div>
+      <ShadowPanel
+        v-if="sessionState.ready && selectedUnitID"
+        :key="`${sessionState.epoch}:${selectedUnitID}`"
+        :unit-id="selectedUnitID"
+        :selected-judge="selectedJudgeAddress"
+        @active="onShadowActive"
+      />
     </Teleport>
   </div>
 </template>

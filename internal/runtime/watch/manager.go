@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/internal/lang"
 	"github.com/lonegunmanb/nerv/internal/store"
 )
@@ -27,19 +28,43 @@ var (
 	ErrInvalidUnitID      = errors.New("watch: invalid unit ID")
 	ErrWatchAlreadyExists = errors.New("watch: unit already exists")
 	ErrWatchNotFound      = errors.New("watch: unit not found")
+	ErrWatchArchived      = errors.New("watch: unit is already archived")
 	ErrNilLoader          = errors.New("watch: loader is nil")
 )
 
 const (
-	activeDirName   = "active"
-	archivedDirName = "archived"
-	stagingDirName  = ".staging"
-	claimsDirName   = ".claims"
-	metaSuffix      = ".meta.json"
-	claimSuffix     = ".claim"
-	detachTimeout   = 10 * time.Second
-	addRollbackWhy  = "watch add rollback"
+	activeDirName            = "active"
+	archivedDirName          = "archived"
+	stagingDirName           = ".staging"
+	claimsDirName            = ".claims"
+	metaSuffix               = ".meta.json"
+	claimSuffix              = ".claim"
+	detachTimeout            = 10 * time.Second
+	addRollbackWhy           = "watch add rollback"
+	unitIncarnationActorType = "unit_incarnation"
+	keyUnitIncarnation       = "incarnation"
 )
+
+type unitRuntimeMarker struct {
+	Incarnation        uint64 `json:"incarnation"`
+	AppliedRevision    string `json:"applied_revision,omitempty"`
+	PendingTarget      string `json:"pending_target,omitempty"`
+	PendingIncarnation uint64 `json:"pending_incarnation,omitempty"`
+	PendingCleanup     bool   `json:"pending_cleanup,omitempty"`
+}
+
+type watchStateProvider interface {
+	StateManager(actorType, actorID string) (actorrt.StateManager, error)
+}
+
+type cutoverCommittedError interface {
+	CutoverCommitted() bool
+}
+
+func isCutoverCommitted(err error) bool {
+	var committed cutoverCommittedError
+	return errors.As(err, &committed) && committed.CutoverCommitted()
+}
 
 var unitIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
@@ -62,6 +87,10 @@ type UnitLoader interface {
 	UnloadUnit(ctx context.Context, unitID, reason string) error
 }
 
+type UnitCutoverLoader interface {
+	CutoverUnit(ctx context.Context, unitID, sourcePath string, plan *lang.CompiledPlan) error
+}
+
 type WatchEntry struct {
 	DirPath      string           `json:"dir_path"`
 	Visibility   store.Visibility `json:"visibility,omitempty"`
@@ -80,6 +109,7 @@ type ManagerOptions struct {
 	ModuleResolver lang.ModuleResolver
 	Dirs           store.DirectoryStore
 	RootDir        string
+	ModuleRoot     string
 	Units          store.UnitStore
 	Registry       *lang.SchemaRegistry
 	Loader         UnitLoader
@@ -89,7 +119,9 @@ type ManagerOptions struct {
 
 type Manager struct {
 	rootDir        string
+	moduleRoot     string
 	units          store.UnitStore
+	states         watchStateProvider
 	reg            *lang.SchemaRegistry
 	loader         UnitLoader
 	moduleResolver lang.ModuleResolver
@@ -98,8 +130,9 @@ type Manager struct {
 	opSem          chan struct{}
 	tmpSeq         atomic.Uint64
 
-	mu     sync.Mutex
-	loaded map[string]bool
+	mu        sync.Mutex
+	loaded    map[string]bool
+	loadedRev map[string]string
 }
 
 type archiveMetadata struct {
@@ -148,9 +181,23 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if now == nil {
 		now = time.Now
 	}
+	var states watchStateProvider
+	if provider, ok := opts.Units.(watchStateProvider); ok {
+		states = provider
+	}
+	moduleRoot := strings.TrimSpace(opts.ModuleRoot)
+	if moduleRoot != "" {
+		if abs, absErr := filepath.Abs(moduleRoot); absErr == nil {
+			moduleRoot = filepath.Clean(abs)
+		} else {
+			moduleRoot = filepath.Clean(moduleRoot)
+		}
+	}
 	return &Manager{
 		rootDir:        filepath.Clean(opts.RootDir),
+		moduleRoot:     moduleRoot,
 		units:          opts.Units,
+		states:         states,
 		reg:            opts.Registry,
 		loader:         opts.Loader,
 		moduleResolver: opts.ModuleResolver,
@@ -158,6 +205,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		now:            now,
 		opSem:          make(chan struct{}, 1),
 		loaded:         make(map[string]bool),
+		loadedRev:      make(map[string]string),
 	}, nil
 }
 
@@ -183,6 +231,102 @@ func (m *Manager) AddWithOptions(ctx context.Context, opts AddOptions) (WatchEnt
 		err = errors.Join(err, m.compensateUnload(ctx, unloadID, addRollbackWhy))
 	}
 	return entry, err
+}
+
+//nolint:funlen,gocognit // UpdateUnit keeps rejection, commit, and pending-cleanup outcomes explicit.
+func (m *Manager) UpdateUnit(ctx context.Context, unitID string, srcBytes []byte) (WatchEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := m.acquireOp(ctx); err != nil {
+		return WatchEntry{}, err
+	}
+	defer m.releaseOp()
+	if err := ValidateUnitID(unitID); err != nil {
+		return WatchEntry{}, err
+	}
+	rec, found, err := m.units.GetUnit(ctx, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	if !found {
+		return WatchEntry{}, fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
+	}
+	if rec.Status == store.UnitStatusArchived {
+		return WatchEntry{}, fmt.Errorf("%w: %q", ErrWatchArchived, unitID)
+	}
+	targetRel, err := activeRelPath(rec.DirPath, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	targetPath, err := activeFilePath(m.rootDir, rec.DirPath, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	plan, err := m.compileWatchBytes(filepath.Base(targetPath), srcBytes)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	root, err := m.openRoot()
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	defer func() { _ = root.Close() }()
+	oldBytes, err := root.ReadFile(targetRel)
+	if err != nil {
+		return WatchEntry{}, fmt.Errorf("watch: read active source %q: %w", targetRel, err)
+	}
+	if cutter, ok := m.loader.(UnitCutoverLoader); ok {
+		if err := m.writeRootFileAtomic(root, activeDirName, ".watch-update-", targetRel, srcBytes); err != nil {
+			return WatchEntry{}, err
+		}
+		cutErr := cutter.CutoverUnit(ctx, unitID, targetPath, plan)
+		if cutErr != nil && !isCutoverCommitted(cutErr) {
+			if m.unitArchivedDetached(ctx, unitID) {
+				return WatchEntry{}, fmt.Errorf("%w: %q", ErrWatchArchived, unitID)
+			}
+			rollbackErr := m.writeRootFileAtomic(root, activeDirName, ".watch-rollback-", targetRel, oldBytes)
+			return WatchEntry{}, errors.Join(cutErr, rollbackErr)
+		}
+		m.setLoadedRevision(unitID, plan.PlanRevision)
+		if cutErr != nil {
+			if resumeErr := m.resumeCutoverCleanup(ctx, unitID, targetPath, plan); resumeErr != nil {
+				cutErr = errors.Join(cutErr, resumeErr)
+			} else {
+				cutErr = nil
+			}
+		}
+		latest, readErr := m.readUnitDetached(ctx, unitID)
+		if readErr != nil {
+			if cutErr != nil {
+				return WatchEntry{}, errors.Join(cutErr, readErr)
+			}
+			return WatchEntry{}, readErr
+		}
+		return entryFromRecord(latest), cutErr
+	}
+	prevMarker, err := m.readUnitMarker(ctx, unitID)
+	if err != nil {
+		return WatchEntry{}, err
+	}
+	if err := m.markPendingOfflineUpdate(ctx, unitID, rec.PlanRevision, plan.PlanRevision); err != nil {
+		return WatchEntry{}, err
+	}
+	if err := m.writeRootFileAtomic(root, activeDirName, ".watch-update-", targetRel, srcBytes); err != nil {
+		_ = m.writeUnitMarker(ctx, unitID, prevMarker)
+		return WatchEntry{}, err
+	}
+	latest, err := m.updateUnitRevisionDetached(ctx, unitID, plan.PlanRevision, targetPath)
+	if err != nil {
+		if errors.Is(err, ErrWatchArchived) {
+			return WatchEntry{}, err
+		}
+		rollbackErr := m.writeRootFileAtomic(root, activeDirName, ".watch-rollback-", targetRel, oldBytes)
+		restoreErr := m.writeUnitMarker(ctx, unitID, prevMarker)
+		return WatchEntry{}, errors.Join(err, rollbackErr, restoreErr)
+	}
+	m.setLoadedRevision(unitID, plan.PlanRevision)
+	return entryFromRecord(latest), nil
 }
 
 func (m *Manager) MoveUnit(ctx context.Context, unitID, targetDirPath string) (WatchEntry, error) {
@@ -330,6 +474,7 @@ func (m *Manager) addOffline(ctx context.Context, root *os.Root, id, dirPath str
 	if err := m.publishStaged(root, id, dirPath); err != nil {
 		return WatchEntry{}, err
 	}
+	m.setLoadedRevision(id, plan.PlanRevision)
 	return entryFromRecord(rec), nil
 }
 
@@ -347,6 +492,7 @@ func (m *Manager) addOnline(ctx context.Context, root *os.Root, id, dirPath stri
 	}
 	outcome := m.activateUnit(ctx, id, activePath, dirPath, visibility, plan)
 	if outcome.err == nil {
+		m.setLoadedRevision(id, plan.PlanRevision)
 		return entryFromRecord(outcome.rec), "", nil
 	}
 	if !outcome.loaded {
@@ -369,6 +515,7 @@ func (m *Manager) activateUnit(ctx context.Context, unitID, activePath, dirPath 
 		return activationOutcome{err: fmt.Errorf("watch: load unit %q: %w", unitID, err)}
 	}
 	m.setLoaded(unitID, true)
+	m.setLoadedRevision(unitID, plan.PlanRevision)
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
 	defer cancel()
 	rec, found, err := m.units.GetUnit(readCtx, unitID)
@@ -534,9 +681,6 @@ func (m *Manager) syncActivePath(ctx context.Context, root *os.Root, relPath str
 	if archivedExists {
 		return WatchEntry{}, false, fmt.Errorf("%w: %q (archived source exists)", ErrWatchAlreadyExists, unitID)
 	}
-	if m.isLoaded(unitID) {
-		return WatchEntry{}, false, nil
-	}
 	relNative := filepath.FromSlash(relPath)
 	src, err := root.ReadFile(relNative)
 	if err != nil {
@@ -550,10 +694,14 @@ func (m *Manager) syncActivePath(ctx context.Context, root *os.Root, relPath str
 	if err != nil {
 		return WatchEntry{}, false, err
 	}
+	if m.isLoaded(unitID) {
+		return WatchEntry{}, false, m.syncLoadedUnitRevision(ctx, unitID, activePath, plan)
+	}
 	if err := m.loader.LoadUnit(ctx, unitID, activePath, plan); err != nil {
 		return WatchEntry{}, false, fmt.Errorf("watch: load unit %q: %w", unitID, err)
 	}
 	m.setLoaded(unitID, true)
+	m.setLoadedRevision(unitID, plan.PlanRevision)
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
 	defer cancel()
 	latest, ok, getErr := m.units.GetUnit(readCtx, unitID)
@@ -571,6 +719,36 @@ func (m *Manager) syncActivePath(ctx context.Context, root *os.Root, relPath str
 		return entryFromRecord(latest), true, nil
 	}
 	return entryFromRecord(m.bestEffortRecord(unitID, activePath, dirPath, "", plan)), true, nil
+}
+
+func (m *Manager) syncLoadedUnitRevision(ctx context.Context, unitID, activePath string, plan *lang.CompiledPlan) error {
+	if pending, err := m.markerPendingCleanup(ctx, unitID); err != nil {
+		return err
+	} else if pending {
+		if err := m.resumeCutoverCleanup(ctx, unitID, activePath, plan); err != nil {
+			return fmt.Errorf("watch: resume pending cutover cleanup for %q: %w", unitID, err)
+		}
+	}
+	revision, known := m.loadedRevision(unitID)
+	if known && revision == plan.PlanRevision {
+		return nil
+	}
+	cutter, ok := m.loader.(UnitCutoverLoader)
+	if !ok {
+		return nil
+	}
+	if err := cutter.CutoverUnit(ctx, unitID, activePath, plan); err != nil {
+		if !isCutoverCommitted(err) {
+			return fmt.Errorf("watch: cutover unit %q: %w", unitID, err)
+		}
+		m.setLoadedRevision(unitID, plan.PlanRevision)
+		if resumeErr := m.resumeCutoverCleanup(ctx, unitID, activePath, plan); resumeErr != nil {
+			return fmt.Errorf("watch: cutover unit %q committed with pending cleanup: %w", unitID, errors.Join(err, resumeErr))
+		}
+		return nil
+	}
+	m.setLoadedRevision(unitID, plan.PlanRevision)
+	return nil
 }
 
 func (m *Manager) Archive(ctx context.Context, unitID, reason string) error {
@@ -1307,25 +1485,29 @@ func readClaimInfo(root *os.Root, unitID string) (claimInfo, bool) {
 }
 
 func (m *Manager) compileWatchBytes(filename string, src []byte) (*lang.CompiledPlan, error) {
-	loaded, loadDiags, err := lang.LoadSourceBytes(filename, src)
+	loadPath := filename
+	if m.moduleRoot != "" {
+		loadPath = filepath.Join(m.moduleRoot, filepath.Base(filename))
+	}
+	loaded, loadDiags, err := lang.LoadSourceBytes(loadPath, src)
 	if err != nil {
-		return nil, fmt.Errorf("watch: load %s: %w", filename, err)
+		return nil, fmt.Errorf("watch: load %s: %w", loadPath, err)
 	}
 	if loadDiags.HasErrors() {
-		return nil, fmt.Errorf("watch: compile %s: %s", filename, lang.FormatDiagnostics(loadDiags))
+		return nil, fmt.Errorf("watch: compile %s: %s", loadPath, lang.FormatDiagnostics(loadDiags))
 	}
 	plan, compileDiags, err := lang.CompileModule(loaded, m.reg, lang.ValidateOptions{
 		NibEnabled:     m.nibEnabled,
 		ModuleResolver: m.moduleResolver,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("watch: compile %s: %w", filename, err)
+		return nil, fmt.Errorf("watch: compile %s: %w", loadPath, err)
 	}
 	if compileDiags.HasErrors() {
-		return nil, fmt.Errorf("watch: compile %s: %s", filename, lang.FormatDiagnostics(compileDiags))
+		return nil, fmt.Errorf("watch: compile %s: %s", loadPath, lang.FormatDiagnostics(compileDiags))
 	}
 	if plan == nil {
-		return nil, fmt.Errorf("watch: compile %s: compiler returned nil plan", filename)
+		return nil, fmt.Errorf("watch: compile %s: compiler returned nil plan", loadPath)
 	}
 	return plan, nil
 }
@@ -1344,6 +1526,23 @@ func (m *Manager) setLoaded(unitID string, loaded bool) {
 		return
 	}
 	delete(m.loaded, unitID)
+	delete(m.loadedRev, unitID)
+}
+
+func (m *Manager) loadedRevision(unitID string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	revision, ok := m.loadedRev[unitID]
+	return revision, ok
+}
+
+func (m *Manager) setLoadedRevision(unitID, revision string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.loadedRev == nil {
+		m.loadedRev = make(map[string]string)
+	}
+	m.loadedRev[unitID] = revision
 }
 
 func (m *Manager) nowUTC() time.Time {
@@ -1374,12 +1573,14 @@ func (m *Manager) writeRootFileAtomic(root *os.Root, dir, prefix, targetRel stri
 	if err := root.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("watch: create directory %q: %w", dir, err)
 	}
-	if parent := filepath.Dir(targetRel); parent != "." {
-		if err := root.MkdirAll(parent, 0o700); err != nil {
-			return fmt.Errorf("watch: create directory %q: %w", parent, err)
-		}
+	parent := filepath.Dir(targetRel)
+	if parent == "." {
+		parent = dir
 	}
-	tmpRel := filepath.Join(dir, m.tempName(prefix))
+	if err := root.MkdirAll(parent, 0o700); err != nil {
+		return fmt.Errorf("watch: create directory %q: %w", parent, err)
+	}
+	tmpRel := filepath.Join(parent, m.tempName(prefix))
 	file, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("watch: create temp file for %q: %w", targetRel, err)
@@ -1410,6 +1611,182 @@ func (m *Manager) writeRootFileAtomic(root *os.Root, dir, prefix, targetRel stri
 	}
 	published = true
 	return nil
+}
+
+func (m *Manager) readUnitMarker(ctx context.Context, unitID string) (unitRuntimeMarker, error) {
+	if m.states == nil {
+		return unitRuntimeMarker{}, nil
+	}
+	sm, err := m.states.StateManager(unitIncarnationActorType, unitID)
+	if err != nil {
+		return unitRuntimeMarker{}, fmt.Errorf("watch: open unit incarnation state %q: %w", unitID, err)
+	}
+	var marker unitRuntimeMarker
+	if err := sm.Get(ctx, keyUnitIncarnation, &marker); err != nil {
+		if errors.Is(err, actorrt.ErrStateNotFound) {
+			return unitRuntimeMarker{}, nil
+		}
+		return unitRuntimeMarker{}, fmt.Errorf("watch: read unit incarnation state %q: %w", unitID, err)
+	}
+	return marker, nil
+}
+
+func (m *Manager) writeUnitMarker(ctx context.Context, unitID string, marker unitRuntimeMarker) error {
+	if m.states == nil {
+		return nil
+	}
+	sm, err := m.states.StateManager(unitIncarnationActorType, unitID)
+	if err != nil {
+		return fmt.Errorf("watch: open unit incarnation state %q: %w", unitID, err)
+	}
+	if marker == (unitRuntimeMarker{}) {
+		if err := sm.Remove(ctx, keyUnitIncarnation); err != nil && !errors.Is(err, actorrt.ErrStateNotFound) {
+			return fmt.Errorf("watch: clear unit incarnation state %q: %w", unitID, err)
+		}
+	} else if err := sm.Set(ctx, keyUnitIncarnation, marker); err != nil {
+		return fmt.Errorf("watch: write unit incarnation state %q: %w", unitID, err)
+	}
+	if err := sm.Save(ctx); err != nil {
+		return fmt.Errorf("watch: save unit incarnation state %q: %w", unitID, err)
+	}
+	return nil
+}
+
+func (m *Manager) markPendingOfflineUpdate(ctx context.Context, unitID, oldRevision, newRevision string) error {
+	if m.states == nil || newRevision == "" || newRevision == oldRevision {
+		return nil
+	}
+	marker, err := m.readUnitMarker(ctx, unitID)
+	if err != nil {
+		return err
+	}
+	if marker.AppliedRevision == newRevision || marker.PendingTarget == newRevision {
+		return nil
+	}
+	if marker.PendingCleanup {
+		return fmt.Errorf("watch: unit %q has pending cutover cleanup before offline update", unitID)
+	}
+	appliedRevision := marker.AppliedRevision
+	if appliedRevision == "" {
+		appliedRevision = oldRevision
+	}
+	if appliedRevision == newRevision {
+		return nil
+	}
+	return m.writeUnitMarker(ctx, unitID, unitRuntimeMarker{
+		Incarnation:        marker.Incarnation,
+		AppliedRevision:    appliedRevision,
+		PendingTarget:      newRevision,
+		PendingIncarnation: marker.Incarnation + 1,
+	})
+}
+
+func (m *Manager) markerPendingCleanup(ctx context.Context, unitID string) (bool, error) {
+	marker, err := m.readUnitMarker(ctx, unitID)
+	if err != nil {
+		return false, err
+	}
+	return marker.PendingCleanup, nil
+}
+
+func (m *Manager) readUnitDetached(ctx context.Context, unitID string) (store.UnitRecord, error) {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
+	defer cancel()
+	rec, found, err := m.units.GetUnit(readCtx, unitID)
+	if err != nil {
+		return store.UnitRecord{}, fmt.Errorf("watch: lookup updated unit %q: %w", unitID, err)
+	}
+	if !found {
+		return store.UnitRecord{}, fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
+	}
+	return rec, nil
+}
+
+func (m *Manager) unitArchivedDetached(ctx context.Context, unitID string) bool {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
+	defer cancel()
+	rec, found, err := m.units.GetUnit(readCtx, unitID)
+	return err == nil && found && rec.Status == store.UnitStatusArchived
+}
+
+func (m *Manager) updateUnitRevisionDetached(ctx context.Context, unitID, planRevision, sourcePath string) (store.UnitRecord, error) {
+	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
+	defer cancel()
+	var last store.UnitRecord
+	for attempt := 0; attempt < 5; attempt++ {
+		latest, found, err := m.units.GetUnit(updateCtx, unitID)
+		if err != nil {
+			return store.UnitRecord{}, fmt.Errorf("watch: lookup updated unit %q: %w", unitID, err)
+		}
+		if !found {
+			return store.UnitRecord{}, fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
+		}
+		if latest.Status == store.UnitStatusArchived {
+			return store.UnitRecord{}, fmt.Errorf("%w: %q", ErrWatchArchived, unitID)
+		}
+		last = latest
+		if latest.PlanRevision == planRevision {
+			return latest, nil
+		}
+		merged := latest
+		merged.PlanRevision = planRevision
+		merged.UpdatedAt = m.nowUTC()
+		if merged.SourcePath == "" {
+			merged.SourcePath = sourcePath
+		}
+		if err := merged.Validate(); err != nil {
+			return store.UnitRecord{}, err
+		}
+		if err := m.units.UpsertUnit(updateCtx, merged); err != nil {
+			return store.UnitRecord{}, fmt.Errorf("watch: persist updated unit %q: %w", unitID, err)
+		}
+		verify, verifyFound, verifyErr := m.units.GetUnit(updateCtx, unitID)
+		if verifyErr != nil {
+			return store.UnitRecord{}, fmt.Errorf("watch: verify updated unit %q: %w", unitID, verifyErr)
+		}
+		if !verifyFound {
+			return store.UnitRecord{}, fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
+		}
+		if verify.PlanRevision == planRevision && verify.AuthzEpoch == latest.AuthzEpoch && verify.Status == latest.Status {
+			return verify, nil
+		}
+		last = verify
+	}
+	if last.PlanRevision != planRevision {
+		return last, fmt.Errorf("watch: concurrent updates prevented persisting revision for %q", unitID)
+	}
+	return last, nil
+}
+
+func (m *Manager) resumeCutoverCleanup(ctx context.Context, unitID, activePath string, plan *lang.CompiledPlan) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
+	defer cancel()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		var err error
+		if resumer, ok := m.loader.(interface {
+			ResumeCutoverCleanup(context.Context, string) error
+		}); ok {
+			err = resumer.ResumeCutoverCleanup(cleanupCtx, unitID)
+		} else if cutter, ok := m.loader.(UnitCutoverLoader); ok {
+			err = cutter.CutoverUnit(cleanupCtx, unitID, activePath, plan)
+		}
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isCutoverCommitted(err) {
+			return err
+		}
+		if attempt < 2 {
+			select {
+			case <-time.After(25 * time.Millisecond):
+			case <-cleanupCtx.Done():
+				return errors.Join(lastErr, cleanupCtx.Err())
+			}
+		}
+	}
+	return lastErr
 }
 
 func (m *Manager) tempName(prefix string) string {

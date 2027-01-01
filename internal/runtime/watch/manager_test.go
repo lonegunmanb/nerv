@@ -23,6 +23,7 @@ import (
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/replay"
 	"github.com/lonegunmanb/nerv/internal/runtime/engine"
+	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/runtime/watch"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
@@ -1448,6 +1449,156 @@ func wantError(t *testing.T, got, want error) {
 	}
 }
 
+type cutoverCall struct {
+	id, path string
+	plan     *lang.CompiledPlan
+}
+
+type cutoverLoaderSpy struct {
+	*loaderSpy
+	cutoverMu sync.Mutex
+	cutovers  []cutoverCall
+	onCutover func(context.Context, cutoverCall) error
+}
+
+func (s *cutoverLoaderSpy) CutoverUnit(ctx context.Context, id, path string, plan *lang.CompiledPlan) error {
+	call := cutoverCall{id: id, path: path, plan: plan}
+	s.cutoverMu.Lock()
+	s.cutovers = append(s.cutovers, call)
+	handler := s.onCutover
+	s.cutoverMu.Unlock()
+	if handler != nil {
+		return handler(ctx, call)
+	}
+	return nil
+}
+
+func (s *cutoverLoaderSpy) cutoverCalls() []cutoverCall {
+	s.cutoverMu.Lock()
+	defer s.cutoverMu.Unlock()
+	return slices.Clone(s.cutovers)
+}
+
+func TestWatchManager_UpdateUnitAndSyncCutover(t *testing.T) {
+	t.Parallel()
+	const id = "hot-unit"
+	v2 := strings.Replace(watchChain, "run-207", "run-208", 1)
+	f := newFixture(t)
+	before := f.seedActive(t, id)
+	planV1 := f.compile(t, id, watchChain)
+	planV2 := f.compile(t, id, v2)
+	if planV1.PlanRevision == planV2.PlanRevision {
+		t.Fatal("fixture plan revisions must differ")
+	}
+	activePath := f.path("active", id)
+	applyCutover := func(ctx context.Context, call cutoverCall) error {
+		rec, found, err := f.units.GetUnit(ctx, call.id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("missing unit %q", call.id)
+		}
+		rec.PlanRevision = call.plan.PlanRevision
+		rec.AuthzEpoch++
+		rec.SourcePath = call.path
+		rec.UpdatedAt = watchTime()
+		return f.units.UpsertUnit(ctx, rec)
+	}
+
+	t.Run("invalid_hcl_zero_disk_change", func(t *testing.T) {
+		spy := &cutoverLoaderSpy{loaderSpy: &loaderSpy{}}
+		m := f.manager(t, spy)
+		_, err := m.UpdateUnit(t.Context(), id, []byte(plaintextSource))
+		assertDiagnostic(t, err, "[NERV006]")
+		assertBytes(t, activePath, watchChain)
+		assertUnitRecord(t, f, before)
+		if calls := spy.cutoverCalls(); len(calls) != 0 {
+			t.Fatalf("invalid update called cutover: %+v", calls)
+		}
+	})
+
+	t.Run("cutover_failure_restores_disk", func(t *testing.T) {
+		cutoverErr := errors.New("injected cutover failure")
+		fail := true
+		spy := &cutoverLoaderSpy{loaderSpy: &loaderSpy{}, onCutover: func(ctx context.Context, call cutoverCall) error {
+			if fail {
+				return cutoverErr
+			}
+			return applyCutover(ctx, call)
+		}}
+		m := f.manager(t, spy)
+		_, err := m.UpdateUnit(t.Context(), id, []byte(v2))
+		wantError(t, err, cutoverErr)
+		assertBytes(t, activePath, watchChain)
+		assertUnitRecord(t, f, before)
+		fail = false
+		entry, err := m.UpdateUnit(t.Context(), id, []byte(v2))
+		must(t, err)
+		if entry.PlanRevision != planV2.PlanRevision || entry.AuthzEpoch != before.AuthzEpoch+1 {
+			t.Fatalf("successful update entry = %+v, want revision %s epoch %d", entry, planV2.PlanRevision, before.AuthzEpoch+1)
+		}
+		assertBytes(t, activePath, v2)
+		if calls := spy.cutoverCalls(); len(calls) != 2 {
+			t.Fatalf("cutover calls = %+v, want 2", calls)
+		}
+	})
+
+	t.Run("archived_and_missing_rejected", func(t *testing.T) {
+		archivedID := "archived-hot"
+		f.seedActive(t, archivedID)
+		must(t, f.units.ArchiveUnit(t.Context(), archivedID, "retired", watchTime()))
+		m := f.manager(t, &cutoverLoaderSpy{loaderSpy: &loaderSpy{}})
+		if _, err := m.UpdateUnit(t.Context(), archivedID, []byte(watchChain)); !errors.Is(err, watch.ErrWatchArchived) {
+			t.Fatalf("archived UpdateUnit err = %v, want ErrWatchArchived", err)
+		}
+		if _, err := m.UpdateUnit(t.Context(), "missing-hot", []byte(watchChain)); !errors.Is(err, watch.ErrWatchNotFound) {
+			t.Fatalf("missing UpdateUnit err = %v, want ErrWatchNotFound", err)
+		}
+	})
+
+	t.Run("offline_update_then_sync_cutover", func(t *testing.T) {
+		writeFile(t, activePath, watchChain)
+		must(t, f.units.UpsertUnit(t.Context(), before))
+		online := &cutoverLoaderSpy{loaderSpy: &loaderSpy{}, onCutover: applyCutover}
+		m := f.manager(t, online)
+		entries, err := syncWithDeadline(t, m)
+		must(t, err)
+		assertIDs(t, entries, id)
+		if len(online.calls()) != 1 || len(online.cutoverCalls()) != 0 {
+			t.Fatalf("startup sync loads=%+v cutovers=%+v", online.calls(), online.cutoverCalls())
+		}
+
+		offline := f.manager(t, nil)
+		entry, err := offline.UpdateUnit(t.Context(), id, []byte(v2))
+		must(t, err)
+		if entry.PlanRevision != planV2.PlanRevision {
+			t.Fatalf("offline update revision = %q, want %q", entry.PlanRevision, planV2.PlanRevision)
+		}
+		assertBytes(t, activePath, v2)
+
+		if _, err = syncWithDeadline(t, m); err != nil {
+			t.Fatal(err)
+		}
+		calls := online.cutoverCalls()
+		if len(calls) != 1 || calls[0].id != id || calls[0].path != activePath || calls[0].plan.PlanRevision != planV2.PlanRevision {
+			t.Fatalf("sync did not cut over revision change: calls=%+v", calls)
+		}
+		if len(online.calls()) != 1 {
+			t.Fatalf("sync reloaded instead of cutting over: loads=%+v", online.calls())
+		}
+		updated, found, err := f.units.GetUnit(t.Context(), id)
+		if err != nil || !found || updated.PlanRevision != planV2.PlanRevision || updated.AuthzEpoch != before.AuthzEpoch+1 {
+			t.Fatalf("sync cutover record = %+v found=%v err=%v", updated, found, err)
+		}
+		_, err = syncWithDeadline(t, m)
+		must(t, err)
+		if len(online.cutoverCalls()) != 1 {
+			t.Fatalf("unchanged revision triggered another cutover: %+v", online.cutoverCalls())
+		}
+	})
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -2475,5 +2626,589 @@ func TestWatchModuleResolver(t *testing.T) {
 	calls := loader.calls()
 	if !slices.Equal(resolver.calls, []string{raw, raw, raw}) || len(calls) != 1 || calls[0].plan == nil || calls[0].plan.PlanRevision != entry.PlanRevision || !slices.ContainsFunc(calls[0].plan.ExpandedSourceFiles, func(f lang.PlanSourceFile) bool { return f.Content == child }) {
 		t.Fatalf("retry did not load the original expanded plan: resolver=%v, loads=%v", resolver.calls, calls)
+	}
+}
+
+// --- QC regression coverage for cutover blockers ---
+
+const qcGateTimeoutV1 = watchChain + sharedGate + `
+timeout "t" {
+  while = gate.shared.ready
+  after = "30m"
+}
+reflex "sofa_new_run" "timer_action" {
+  on = timeout.t.expired
+}
+`
+
+func qcStatusEvent(id string, observed time.Time) protocol.EventEnvelope {
+	return protocol.EventEnvelope{
+		EventID:      id,
+		RootEventIDs: []string{id},
+		SignalType:   "sofa_run_event",
+		SignalName:   "watch_207",
+		ResourceKey:  "run-207",
+		ObservedAt:   observed,
+		Payload:      []byte(`{"status":"waiting","run_id":"run-207","seq":1}`),
+	}
+}
+
+type qcRunner struct {
+	mu     sync.Mutex
+	writes []spi.ActionRequest
+}
+
+func (r *qcRunner) Kind() string { return "local" }
+
+func (r *qcRunner) Execute(_ context.Context, req spi.ActionRequest) (spi.ActionReceipt, error) {
+	r.mu.Lock()
+	r.writes = append(r.writes, req)
+	r.mu.Unlock()
+	return spi.ActionReceipt{OperationID: req.Causal.OperationID, Status: spi.ActionStatusSucceeded}, nil
+}
+
+func (r *qcRunner) Reconcile(_ context.Context, op, _ string) (spi.ActionReceipt, error) {
+	return spi.ActionReceipt{OperationID: op, Status: spi.ActionStatusSucceeded}, nil
+}
+
+func (r *qcRunner) writeCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.writes)
+}
+
+type qcCollectorHost struct {
+	mu     sync.Mutex
+	active map[string]bool
+}
+
+func newQCCCollectorHost() *qcCollectorHost {
+	return &qcCollectorHost{active: make(map[string]bool)}
+}
+
+func (*qcCollectorHost) Kind() string { return "qc-test" }
+
+func (h *qcCollectorHost) Start(_ context.Context, spec spi.CollectorSpec, _ spi.EventSink) error {
+	h.mu.Lock()
+	h.active[spec.ID] = true
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *qcCollectorHost) Stop(_ context.Context, collectorID string) error {
+	h.mu.Lock()
+	delete(h.active, collectorID)
+	h.mu.Unlock()
+	return nil
+}
+
+func (*qcCollectorHost) Close(context.Context) error { return nil }
+
+func (h *qcCollectorHost) has(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.active[id]
+}
+
+func (h *qcCollectorHost) ids() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.active))
+	for id := range h.active {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+type engineWatchLoader struct {
+	eng *engine.Engine
+	mu  sync.Mutex
+	cut []cutoverCall
+}
+
+func (l *engineWatchLoader) LoadUnit(ctx context.Context, id, path string, plan *lang.CompiledPlan) error {
+	return l.eng.LoadUnit(ctx, id, path, plan)
+}
+
+func (l *engineWatchLoader) UnloadUnit(ctx context.Context, id, reason string) error {
+	return l.eng.UnloadUnit(ctx, id, reason)
+}
+
+func (l *engineWatchLoader) CutoverUnit(ctx context.Context, id, path string, plan *lang.CompiledPlan) error {
+	l.mu.Lock()
+	l.cut = append(l.cut, cutoverCall{id: id, path: path, plan: plan})
+	l.mu.Unlock()
+	_, err := l.eng.CutoverUnit(ctx, id, path, plan)
+	return err
+}
+
+func (l *engineWatchLoader) ResumeCutoverCleanup(ctx context.Context, id string) error {
+	return l.eng.ResumeCutoverCleanup(ctx, id)
+}
+
+func (l *engineWatchLoader) cutoverCalls() []cutoverCall {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.cut)
+}
+
+type qcHookStore struct {
+	store.Store
+	mu             sync.Mutex
+	onUpsert       func(store.UnitRecord)
+	failDeleteOnce bool
+	deleteFailures int
+}
+
+func (s *qcHookStore) UpsertUnit(ctx context.Context, rec store.UnitRecord) error {
+	if err := s.Store.UpsertUnit(ctx, rec); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	hook := s.onUpsert
+	s.mu.Unlock()
+	if hook != nil {
+		hook(rec)
+	}
+	return nil
+}
+
+func (s *qcHookStore) DeleteReminder(ctx context.Context, actorType, actorID, name string) error {
+	s.mu.Lock()
+	if s.failDeleteOnce {
+		s.failDeleteOnce = false
+		s.deleteFailures++
+		s.mu.Unlock()
+		return errors.New("injected one-shot cleanup failure")
+	}
+	s.mu.Unlock()
+	return s.Store.DeleteReminder(ctx, actorType, actorID, name)
+}
+
+func (s *qcHookStore) setOnUpsert(fn func(store.UnitRecord)) {
+	s.mu.Lock()
+	s.onUpsert = fn
+	s.mu.Unlock()
+}
+
+func (s *qcHookStore) armDeleteFailure() {
+	s.mu.Lock()
+	s.failDeleteOnce = true
+	s.mu.Unlock()
+}
+
+type qcPauseGetStore struct {
+	store.Store
+	pauseOn int
+	calls   atomic.Int32
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *qcPauseGetStore) GetUnit(ctx context.Context, unitID string) (store.UnitRecord, bool, error) {
+	if int(s.calls.Add(1)) == s.pauseOn {
+		s.once.Do(func() {
+			close(s.entered)
+			<-s.release
+		})
+	}
+	return s.Store.GetUnit(ctx, unitID)
+}
+
+type qcReadFailStore struct {
+	store.Store
+	loaded atomic.Bool
+	failed atomic.Bool
+}
+
+func (s *qcReadFailStore) GetUnit(ctx context.Context, unitID string) (store.UnitRecord, bool, error) {
+	if s.loaded.Load() && s.failed.CompareAndSwap(false, true) {
+		return store.UnitRecord{}, false, errors.New("injected one-shot read-back failure")
+	}
+	return s.Store.GetUnit(ctx, unitID)
+}
+
+func newQCEngine(t *testing.T, s store.Store, host spi.CollectorHost, runner spi.ActionRunner, now *time.Time) *engine.Engine {
+	t.Helper()
+	e, err := engine.NewEngine(engine.EngineConfig{
+		Store:      s,
+		Collectors: host,
+		Runner:     runner,
+		Now:        func() time.Time { return *now },
+	})
+	must(t, err)
+	return e
+}
+
+func qcLocalRunner(t *testing.T, runner spi.ActionRunner) *local.LocalActionRunner {
+	t.Helper()
+	localRunner, err := local.NewLocalActionRunner(local.ActionRunnerOptions{})
+	must(t, err)
+	must(t, localRunner.RegisterHandler("sofa", "sofa_new_run", runner))
+	return localRunner
+}
+
+func seedQCUnit(t *testing.T, f watchFixture, units store.UnitStore, id, source string, epoch uint64) (store.UnitRecord, string) {
+	t.Helper()
+	activePath := f.path("active", id)
+	writeFile(t, activePath, source)
+	rec := store.UnitRecord{
+		UnitID:       id,
+		PlanRevision: f.compile(t, id, source).PlanRevision,
+		SourcePath:   activePath,
+		Status:       store.UnitStatusActive,
+		AuthzEpoch:   epoch,
+		CreatedAt:    watchTime(),
+		UpdatedAt:    watchTime(),
+		DirPath:      "/",
+	}
+	must(t, units.UpsertUnit(t.Context(), rec))
+	return rec, activePath
+}
+
+func TestWatchManager_QC004CommitOutcome(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"cancel_after_upsert", "one_shot_cleanup_error"} {
+		t.Run(mode, func(t *testing.T) {
+			const id = "qc004-unit"
+			f := newFixture(t)
+			base := store.NewMemStore()
+			t.Cleanup(func() { must(t, base.Close()) })
+			v2Source := strings.Replace(qcGateTimeoutV1, `after = "30m"`, `after = "15m"`, 1)
+			before, activePath := seedQCUnit(t, f, base, id, qcGateTimeoutV1, 7)
+			planV2 := f.compile(t, id, v2Source)
+			start := watchTime()
+			now := start
+			hooked := &qcHookStore{Store: base}
+			host := newQCCCollectorHost()
+			runner := &qcRunner{}
+			e := newQCEngine(t, hooked, host, qcLocalRunner(t, runner), &now)
+			loader := &engineWatchLoader{eng: e}
+			m := newManager(t, watch.ManagerOptions{
+				RootDir: f.root, Units: hooked, Registry: f.registry, Loader: loader, Now: watchTime,
+			})
+			entries, err := syncWithDeadline(t, m)
+			must(t, err)
+			assertIDs(t, entries, id)
+			legacyID := engine.UnitCollectorID(id, "signal.sofa_run_event.watch_207")
+			if !host.has(legacyID) {
+				t.Fatalf("v1 collector %q not active: %v", legacyID, host.ids())
+			}
+			must(t, e.IngestEvent(t.Context(), id, qcStatusEvent("v1-ready", now)))
+			gateActors, err := base.ListActors(t.Context(), "gate")
+			must(t, err)
+			timeoutActors, err := base.ListActors(t.Context(), "timeout")
+			must(t, err)
+			if len(gateActors) == 0 || len(timeoutActors) == 0 {
+				t.Fatalf("v1 state was not created: gates=%v timeouts=%v", gateActors, timeoutActors)
+			}
+			reminders, err := base.ListDueReminders(t.Context(), now.Add(48*time.Hour))
+			must(t, err)
+			if len(reminders) == 0 {
+				t.Fatal("v1 timer reminder was not armed")
+			}
+
+			ctx := t.Context()
+			cancel := func() {}
+			if mode == "cancel_after_upsert" {
+				ctx, cancel = context.WithCancel(t.Context())
+				hooked.setOnUpsert(func(rec store.UnitRecord) {
+					if rec.PlanRevision == planV2.PlanRevision && rec.Status == store.UnitStatusActive {
+						cancel()
+					}
+				})
+			} else {
+				hooked.armDeleteFailure()
+			}
+			entry, err := m.UpdateUnit(ctx, id, []byte(v2Source))
+			cancel()
+			must(t, err)
+			if entry.PlanRevision != planV2.PlanRevision || entry.AuthzEpoch != before.AuthzEpoch+1 {
+				t.Fatalf("update entry = %+v, want revision %s epoch %d", entry, planV2.PlanRevision, before.AuthzEpoch+1)
+			}
+			assertBytes(t, activePath, v2Source)
+			rec, found, err := base.GetUnit(t.Context(), id)
+			must(t, err)
+			if !found || rec.PlanRevision != planV2.PlanRevision || rec.AuthzEpoch != before.AuthzEpoch+1 {
+				t.Fatalf("persisted record = %+v found=%v, want revision %s epoch %d", rec, found, planV2.PlanRevision, before.AuthzEpoch+1)
+			}
+			v2CollectorID := engine.CutoverCollectorID(id, "signal.sofa_run_event.watch_207", planV2.PlanRevision)
+			if !host.has(v2CollectorID) || host.has(legacyID) {
+				t.Fatalf("active collectors after commit = %v, want only %q", host.ids(), v2CollectorID)
+			}
+			gateActors, err = base.ListActors(t.Context(), "gate")
+			must(t, err)
+			timeoutActors, err = base.ListActors(t.Context(), "timeout")
+			must(t, err)
+			if len(gateActors) != 0 || len(timeoutActors) != 0 {
+				t.Fatalf("v1 actors survived committed cutover: gates=%v timeouts=%v", gateActors, timeoutActors)
+			}
+			reminders, err = base.ListDueReminders(t.Context(), now.Add(48*time.Hour))
+			must(t, err)
+			if len(reminders) != 0 {
+				t.Fatalf("v1 reminders survived committed cutover: %+v", reminders)
+			}
+			callsBefore := len(loader.cutoverCalls())
+			if _, err := syncWithDeadline(t, m); err != nil {
+				t.Fatal(err)
+			}
+			if calls := len(loader.cutoverCalls()); calls != callsBefore {
+				t.Fatalf("resync repeated cutover: got %d calls, want %d", calls, callsBefore)
+			}
+			rec, found, err = base.GetUnit(t.Context(), id)
+			must(t, err)
+			if !found || rec.AuthzEpoch != before.AuthzEpoch+1 {
+				t.Fatalf("resync changed epoch: %+v found=%v", rec, found)
+			}
+		})
+	}
+}
+
+func TestWatchManager_QC009OfflineRestart(t *testing.T) {
+	t.Parallel()
+	const id = "qc009-unit"
+	dbPath := filepath.Join(t.TempDir(), "nerv.db")
+	st, err := local.OpenSQLiteStore(t.Context(), dbPath)
+	must(t, err)
+	t.Cleanup(func() { must(t, st.Close()) })
+	f := newFixture(t)
+	v2Source := strings.Replace(qcGateTimeoutV1, `after = "30m"`, `after = "15m"`, 1)
+	_, activePath := seedQCUnit(t, f, st, id, qcGateTimeoutV1, 7)
+	start := watchTime()
+	now := start
+	host1 := newQCCCollectorHost()
+	runner1 := &qcRunner{}
+	e1 := newQCEngine(t, st, host1, qcLocalRunner(t, runner1), &now)
+	m1 := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: st, Registry: f.registry, Loader: &engineWatchLoader{eng: e1}, Now: watchTime,
+	})
+	if _, err := syncWithDeadline(t, m1); err != nil {
+		t.Fatal(err)
+	}
+	must(t, e1.IngestEvent(t.Context(), id, qcStatusEvent("v1-ready", now)))
+	timeoutActors, err := st.ListActors(t.Context(), "timeout")
+	must(t, err)
+	reminders, err := st.ListDueReminders(t.Context(), now.Add(48*time.Hour))
+	must(t, err)
+	if len(timeoutActors) == 0 || len(reminders) == 0 {
+		t.Fatalf("v1 timer state not seeded: timeouts=%v reminders=%+v", timeoutActors, reminders)
+	}
+
+	offline := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: st, Registry: f.registry, Loader: nil, Now: watchTime,
+	})
+	entry, err := offline.UpdateUnit(t.Context(), id, []byte(v2Source))
+	must(t, err)
+	if entry.PlanRevision != f.compile(t, id, v2Source).PlanRevision {
+		t.Fatalf("offline entry revision = %q", entry.PlanRevision)
+	}
+	assertBytes(t, activePath, v2Source)
+
+	host2 := newQCCCollectorHost()
+	runner2 := &qcRunner{}
+	e2 := newQCEngine(t, st, host2, qcLocalRunner(t, runner2), &now)
+	m2 := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: st, Registry: f.registry, Loader: &engineWatchLoader{eng: e2}, Now: watchTime,
+	})
+	if _, err := syncWithDeadline(t, m2); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err := st.GetUnit(t.Context(), id)
+	must(t, err)
+	if !found || rec.AuthzEpoch != 8 || rec.PlanRevision != f.compile(t, id, v2Source).PlanRevision {
+		t.Fatalf("fresh daemon record = %+v found=%v, want v2 epoch 8", rec, found)
+	}
+	gateActors, err := st.ListActors(t.Context(), "gate")
+	must(t, err)
+	timeoutActors, err = st.ListActors(t.Context(), "timeout")
+	must(t, err)
+	if len(gateActors) != 0 || len(timeoutActors) != 0 {
+		t.Fatalf("v1 actor rows survived offline restart: gates=%v timeouts=%v", gateActors, timeoutActors)
+	}
+	reminders, err = st.ListDueReminders(t.Context(), now.Add(48*time.Hour))
+	must(t, err)
+	if len(reminders) != 0 {
+		t.Fatalf("v1 reminders survived offline restart: %+v", reminders)
+	}
+	now = start.Add(30 * time.Minute)
+	must(t, e2.TickNow(t.Context()))
+	time.Sleep(50 * time.Millisecond)
+	if writes := runner2.writeCount(); writes != 0 {
+		t.Fatalf("old v1 due time triggered %d writes", writes)
+	}
+}
+
+func TestWatchManager_QC011OfflineMetadataRace(t *testing.T) {
+	t.Parallel()
+	const id = "qc011-unit"
+	dbPath := filepath.Join(t.TempDir(), "nerv.db")
+	st, err := local.OpenSQLiteStore(t.Context(), dbPath)
+	must(t, err)
+	t.Cleanup(func() { must(t, st.Close()) })
+	f := newFixture(t)
+	_, activePath := seedQCUnit(t, f, st, id, watchChain, 7)
+	now := watchTime()
+	host := newQCCCollectorHost()
+	e := newQCEngine(t, st, host, qcLocalRunner(t, &qcRunner{}), &now)
+	online := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: st, Registry: f.registry, Loader: &engineWatchLoader{eng: e}, Now: watchTime,
+	})
+	if _, err := syncWithDeadline(t, online); err != nil {
+		t.Fatal(err)
+	}
+	v2 := strings.Replace(watchChain, "run-207", "run-208", 1)
+	v3 := strings.Replace(watchChain, "run-207", "run-209", 1)
+	pause := &qcPauseGetStore{Store: st, pauseOn: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	offline := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: pause, Registry: f.registry, Loader: nil, Now: watchTime,
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := offline.UpdateUnit(context.Background(), id, []byte(v2))
+		done <- err
+	}()
+	awaitQC(t, pause.entered, "offline update after v2 rename")
+	if _, err := syncWithDeadline(t, online); err != nil {
+		t.Fatal(err)
+	}
+	close(pause.release)
+	must(t, awaitQCError(t, done, "offline update completion"))
+	assertBytes(t, activePath, v2)
+	rec, found, err := st.GetUnit(t.Context(), id)
+	must(t, err)
+	if !found || rec.AuthzEpoch != 8 || rec.PlanRevision != f.compile(t, id, v2).PlanRevision {
+		t.Fatalf("after racing publication record = %+v found=%v, want v2 epoch 8", rec, found)
+	}
+	if _, err := offline.UpdateUnit(t.Context(), id, []byte(v3)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncWithDeadline(t, online); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err = st.GetUnit(t.Context(), id)
+	must(t, err)
+	if !found || rec.AuthzEpoch != 9 || rec.PlanRevision != f.compile(t, id, v3).PlanRevision {
+		t.Fatalf("subsequent update record = %+v found=%v, want v3 epoch 9", rec, found)
+	}
+}
+
+func TestWatchManager_QC014ModuleOrigin(t *testing.T) {
+	t.Parallel()
+	const id = "qc014-unit"
+	f := newFixture(t)
+	sharedRoot := t.TempDir()
+	moduleName := fmt.Sprintf("qc014-shared-%d", time.Now().UnixNano())
+	writeFile(t, filepath.Join(sharedRoot, moduleName, "main.nerv.hcl"), `signal "sofa_run_event" "shared_sig" {
+  run_id = "run-shared"
+}
+`)
+	v2 := fmt.Sprintf(`module "shared_mod" {
+  source = "./%s"
+}
+`, moduleName)
+	_, activePath := seedQCUnit(t, f, f.units, id, watchChain, 7)
+	spy := &cutoverLoaderSpy{loaderSpy: &loaderSpy{}}
+	daemon := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, ModuleRoot: sharedRoot, Units: f.units, Registry: f.registry, Loader: spy, Now: watchTime,
+	})
+	if _, err := syncWithDeadline(t, daemon); err != nil {
+		t.Fatal(err)
+	}
+	cli := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, ModuleRoot: sharedRoot, Units: f.units, Registry: f.registry, Loader: nil, Now: watchTime,
+	})
+	entry, err := cli.UpdateUnit(t.Context(), id, []byte(v2))
+	must(t, err)
+	assertBytes(t, activePath, v2)
+	if _, err := syncWithDeadline(t, daemon); err != nil {
+		t.Fatal(err)
+	}
+	calls := spy.cutoverCalls()
+	if len(calls) != 1 {
+		t.Fatalf("daemon cutover calls = %+v, want 1", calls)
+	}
+	if calls[0].plan == nil || calls[0].plan.PlanRevision != entry.PlanRevision {
+		t.Fatalf("daemon compiled revision %v, CLI compiled %q", calls[0].plan, entry.PlanRevision)
+	}
+}
+
+func TestWatchManager_QC015LoadedRevisionBaseline(t *testing.T) {
+	t.Parallel()
+	const id = "qc015-unit"
+	f := newFixture(t)
+	base := store.NewMemStore()
+	t.Cleanup(func() { must(t, base.Close()) })
+	wrapped := &qcReadFailStore{Store: base}
+	loader := &cutoverLoaderSpy{loaderSpy: &loaderSpy{}}
+	loader.onLoad = func(ctx context.Context, call loadCall) error {
+		rec := store.UnitRecord{
+			UnitID:       call.id,
+			PlanRevision: call.plan.PlanRevision,
+			SourcePath:   call.path,
+			Status:       store.UnitStatusActive,
+			AuthzEpoch:   1,
+			CreatedAt:    watchTime(),
+			UpdatedAt:    watchTime(),
+			DirPath:      "/",
+		}
+		if err := base.UpsertUnit(ctx, rec); err != nil {
+			return err
+		}
+		wrapped.loaded.Store(true)
+		return nil
+	}
+	m := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: wrapped, Registry: f.registry, Loader: loader, Now: watchTime,
+	})
+	sourcePath := f.source(t, "qc015-v1.nerv.hcl", watchChain)
+	if _, err := m.Add(t.Context(), sourcePath, id); err == nil || !strings.Contains(err.Error(), "injected one-shot read-back failure") {
+		t.Fatalf("Add error = %v, want injected read-back failure", err)
+	}
+	if calls := loader.calls(); len(calls) != 1 || calls[0].plan.PlanRevision != f.compile(t, id, watchChain).PlanRevision {
+		t.Fatalf("Add loader calls = %+v", calls)
+	}
+	v2 := strings.Replace(watchChain, "run-207", "run-208", 1)
+	offline := newManager(t, watch.ManagerOptions{
+		RootDir: f.root, Units: base, Registry: f.registry, Loader: nil, Now: watchTime,
+	})
+	entry, err := offline.UpdateUnit(t.Context(), id, []byte(v2))
+	must(t, err)
+	if _, err := syncWithDeadline(t, m); err != nil {
+		t.Fatal(err)
+	}
+	calls := loader.cutoverCalls()
+	if len(calls) != 1 {
+		t.Fatalf("first SyncActive cutover calls = %+v, want 1", calls)
+	}
+	if calls[0].plan == nil || calls[0].plan.PlanRevision != entry.PlanRevision {
+		t.Fatalf("first SyncActive cutover revision = %v, want %q", calls[0].plan, entry.PlanRevision)
+	}
+	if _, err := syncWithDeadline(t, m); err != nil {
+		t.Fatal(err)
+	}
+	if again := loader.cutoverCalls(); len(again) != 1 {
+		t.Fatalf("subsequent SyncActive repeated cutover: %+v", again)
+	}
+}
+
+func awaitQC(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func awaitQCError(t *testing.T, ch <-chan error, desc string) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+		return nil
 	}
 }
