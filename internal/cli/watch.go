@@ -90,12 +90,13 @@ func runWatchAdd(cmd *cobra.Command, args []string, opts Options) error {
 		return &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	mgr, err := watch.NewManager(watch.ManagerOptions{
-		RootDir:    filepath.Join(stateDir, "watches"),
-		Units:      st,
-		Registry:   schemas,
-		Loader:     nil,
-		NibEnabled: nib,
-		Now:        opts.Now,
+		RootDir:        filepath.Join(stateDir, "watches"),
+		Units:          st,
+		Registry:       schemas,
+		Loader:         nil,
+		ModuleResolver: buildValidateOptions(filepath.Dir(args[0]), stateDir, nib).ModuleResolver,
+		NibEnabled:     nib,
+		Now:            opts.Now,
 	})
 	if err != nil {
 		return &ExitError{Code: ExitRuntimeError, Err: err}
@@ -148,11 +149,12 @@ func runWatchList(cmd *cobra.Command, opts Options) error {
 		return &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	mgr, err := watch.NewManager(watch.ManagerOptions{
-		RootDir:  filepath.Join(stateDir, "watches"),
-		Units:    st,
-		Registry: schemas,
-		Loader:   nil,
-		Now:      opts.Now,
+		RootDir:        filepath.Join(stateDir, "watches"),
+		Units:          st,
+		Registry:       schemas,
+		Loader:         nil,
+		ModuleResolver: buildValidateOptions(".", stateDir, false).ModuleResolver,
+		Now:            opts.Now,
 	})
 	if err != nil {
 		return &ExitError{Code: ExitRuntimeError, Err: err}

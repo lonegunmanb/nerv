@@ -88,14 +88,15 @@ type ManagerOptions struct {
 }
 
 type Manager struct {
-	rootDir    string
-	units      store.UnitStore
-	reg        *lang.SchemaRegistry
-	loader     UnitLoader
-	nibEnabled bool
-	now        func() time.Time
-	opSem      chan struct{}
-	tmpSeq     atomic.Uint64
+	rootDir        string
+	units          store.UnitStore
+	reg            *lang.SchemaRegistry
+	loader         UnitLoader
+	moduleResolver lang.ModuleResolver
+	nibEnabled     bool
+	now            func() time.Time
+	opSem          chan struct{}
+	tmpSeq         atomic.Uint64
 
 	mu     sync.Mutex
 	loaded map[string]bool
@@ -148,14 +149,15 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		now = time.Now
 	}
 	return &Manager{
-		rootDir:    filepath.Clean(opts.RootDir),
-		units:      opts.Units,
-		reg:        opts.Registry,
-		loader:     opts.Loader,
-		nibEnabled: opts.NibEnabled,
-		now:        now,
-		opSem:      make(chan struct{}, 1),
-		loaded:     make(map[string]bool),
+		rootDir:        filepath.Clean(opts.RootDir),
+		units:          opts.Units,
+		reg:            opts.Registry,
+		loader:         opts.Loader,
+		moduleResolver: opts.ModuleResolver,
+		nibEnabled:     opts.NibEnabled,
+		now:            now,
+		opSem:          make(chan struct{}, 1),
+		loaded:         make(map[string]bool),
 	}, nil
 }
 
@@ -175,7 +177,7 @@ func (m *Manager) AddWithOptions(ctx context.Context, opts AddOptions) (WatchEnt
 	if err := m.acquireOp(ctx); err != nil {
 		return WatchEntry{}, err
 	}
-	entry, unloadID, err := m.addWithOptionsLocked(ctx, opts)
+	entry, unloadID, err := m.addWithOptionsWithinOp(ctx, opts)
 	m.releaseOp()
 	if unloadID != "" {
 		err = errors.Join(err, m.compensateUnload(ctx, unloadID, addRollbackWhy))
@@ -254,7 +256,7 @@ func (m *Manager) MoveUnit(ctx context.Context, unitID, targetDirPath string) (W
 	return entryFromRecord(rec), nil
 }
 
-func (m *Manager) addWithOptionsLocked(ctx context.Context, opts AddOptions) (WatchEntry, string, error) {
+func (m *Manager) addWithOptionsWithinOp(ctx context.Context, opts AddOptions) (WatchEntry, string, error) {
 	id, err := resolveAddUnitID(opts.SourcePath, opts.UnitID)
 	if err != nil {
 		return WatchEntry{}, "", err
@@ -520,7 +522,7 @@ func (m *Manager) syncActivePath(ctx context.Context, root *os.Root, relPath str
 		return WatchEntry{}, false, fmt.Errorf("%w: %q is already active in %q, duplicate found in %q", ErrWatchAlreadyExists, unitID, normalizeWatchDir(rec.DirPath), dirPath)
 	}
 	if found && rec.Status == store.UnitStatusArchived {
-		if err := m.archivePathLocked(ctx, root, unitID, relPath, rec.RetireReason); err != nil {
+		if err := m.archivePath(ctx, root, unitID, relPath, rec.RetireReason); err != nil {
 			return WatchEntry{}, false, fmt.Errorf("watch: reconcile archived file %s: %w", filename, err)
 		}
 		return WatchEntry{}, false, nil
@@ -591,7 +593,7 @@ func (m *Manager) Archive(ctx context.Context, unitID, reason string) error {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	return m.archiveLocked(ctx, root, unitID, reason)
+	return m.archiveWithinOp(ctx, root, unitID, reason)
 }
 
 func (m *Manager) List(ctx context.Context) ([]WatchEntry, error) {
@@ -609,7 +611,7 @@ func (m *Manager) List(ctx context.Context) ([]WatchEntry, error) {
 	return entries, nil
 }
 
-func (m *Manager) archiveLocked(ctx context.Context, root *os.Root, unitID, reason string) error {
+func (m *Manager) archiveWithinOp(ctx context.Context, root *os.Root, unitID, reason string) error {
 	rec, found, err := m.units.GetUnit(ctx, unitID)
 	if err != nil {
 		return err
@@ -621,10 +623,10 @@ func (m *Manager) archiveLocked(ctx context.Context, root *os.Root, unitID, reas
 	if err != nil {
 		return err
 	}
-	return m.archiveRecordLocked(ctx, root, unitID, rec, activePath, activeExists, reason)
+	return m.archiveRecord(ctx, root, unitID, rec, activePath, activeExists, reason)
 }
 
-func (m *Manager) archivePathLocked(ctx context.Context, root *os.Root, unitID, activePath, reason string) error {
+func (m *Manager) archivePath(ctx context.Context, root *os.Root, unitID, activePath, reason string) error {
 	rec, found, err := m.units.GetUnit(ctx, unitID)
 	if err != nil {
 		return err
@@ -632,10 +634,10 @@ func (m *Manager) archivePathLocked(ctx context.Context, root *os.Root, unitID, 
 	if !found {
 		return fmt.Errorf("%w: %q", ErrWatchNotFound, unitID)
 	}
-	return m.archiveRecordLocked(ctx, root, unitID, rec, activePath, true, reason)
+	return m.archiveRecord(ctx, root, unitID, rec, activePath, true, reason)
 }
 
-func (m *Manager) archiveRecordLocked(ctx context.Context, root *os.Root, unitID string, rec store.UnitRecord, activePath string, activeExists bool, reason string) error {
+func (m *Manager) archiveRecord(ctx context.Context, root *os.Root, unitID string, rec store.UnitRecord, activePath string, activeExists bool, reason string) error {
 	meta, metaExists, err := readArchiveMetadata(root, unitID)
 	if err != nil {
 		return err
@@ -832,7 +834,7 @@ func (m *Manager) reconcileArchivedFile(ctx context.Context, root *os.Root, unit
 		if activeExists {
 			return nil
 		}
-		if err := m.archiveLocked(ctx, root, unitID, rec.RetireReason); err != nil {
+		if err := m.archiveWithinOp(ctx, root, unitID, rec.RetireReason); err != nil {
 			return fmt.Errorf("watch: reconcile interrupted archive %s: %w", name, err)
 		}
 		return nil
@@ -847,7 +849,7 @@ func (m *Manager) reconcileArchivedFile(ctx context.Context, root *os.Root, unit
 	if rec.SourcePath == m.archivedPath(unitID) && metaExists {
 		return nil
 	}
-	if err := m.archiveLocked(ctx, root, unitID, rec.RetireReason); err != nil {
+	if err := m.archiveWithinOp(ctx, root, unitID, rec.RetireReason); err != nil {
 		return fmt.Errorf("watch: reconcile archived file %s: %w", name, err)
 	}
 	return nil
@@ -1312,7 +1314,10 @@ func (m *Manager) compileWatchBytes(filename string, src []byte) (*lang.Compiled
 	if loadDiags.HasErrors() {
 		return nil, fmt.Errorf("watch: compile %s: %s", filename, lang.FormatDiagnostics(loadDiags))
 	}
-	plan, compileDiags, err := lang.CompileModule(loaded, m.reg, lang.ValidateOptions{NibEnabled: m.nibEnabled})
+	plan, compileDiags, err := lang.CompileModule(loaded, m.reg, lang.ValidateOptions{
+		NibEnabled:     m.nibEnabled,
+		ModuleResolver: m.moduleResolver,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("watch: compile %s: %w", filename, err)
 	}

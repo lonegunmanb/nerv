@@ -79,8 +79,6 @@ func TestInitCLI(t *testing.T) {
 		args := []string{"init", "--state-dir", state}
 		first := runCLI(t.Context(), opts, args...)
 		t.Logf("init: %+v", first)
-		// PENDING_IMPL: Default the source directory to dot, honor the state flag and report locked sources.
-		t.Skip("pending implementation in next worker")
 		first.requireCode(t, cli.ExitOK)
 		if !strings.Contains(first.stdout, moduleRaw) || first.stderr != "" || fake.calls.Load() != 1 {
 			t.Fatalf("text: %+v, fetches=%d", first, fake.calls.Load())
@@ -120,8 +118,6 @@ func TestInitCLI(t *testing.T) {
 			}
 			r := runCLI(t.Context(), cli.Options{ModuleFetcher: fake}, args...)
 			t.Logf("init: %+v", r)
-			// PENDING_IMPL: Classify configuration and fetch errors without publishing a partial lock.
-			t.Skip("pending implementation in next worker")
 			r.requireError(t, int(tc.code))
 			if fake.calls.Load() != tc.calls || strings.Contains(r.stderr, "unknown command") {
 				t.Fatalf("%+v, fetches=%d", r, fake.calls.Load())
@@ -182,8 +178,6 @@ func TestOfflineModuleCommands(t *testing.T) {
 			opts := cli.Options{ModuleFetcher: w.fetch}
 			good := runCLI(t.Context(), opts, args...)
 			t.Logf("%s result: %+v", name, good)
-			// PENDING_IMPL: Each consumer reads the custom lock and refuses modified bytes without repairing them.
-			t.Skip("pending implementation in next worker")
 			path := w.requireInstall(t)
 			good.requireCode(t, cli.ExitOK)
 			if !json.Valid([]byte(good.stdout)) || good.stderr != "" {
@@ -226,8 +220,6 @@ func TestServerOfflineModules(t *testing.T) {
 			w := initModuleWorkspace(t)
 			started, r := runModuleServer(t, w, mode)
 			t.Logf("server startup: loaded=%t result=%+v", started, r)
-			// PENDING_IMPL: Both static and watch startup paths resolve the same offline lock.
-			t.Skip("pending implementation in next worker")
 			cache := w.requireInstall(t)
 			r.requireCode(t, cli.ExitOK)
 			if !started {

@@ -459,13 +459,18 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		deps:      components.deps,
 		now:       components.deps.Now,
 	}
+	moduleRoot := cfg.configDir
+	if moduleRoot == "" {
+		moduleRoot = "."
+	}
 	watchMgr, err = watch.NewManager(watch.ManagerOptions{
-		RootDir:    filepath.Join(cfg.stateDir, "watches"),
-		Units:      st,
-		Registry:   components.schemas,
-		Loader:     loader,
-		NibEnabled: cfg.nib,
-		Now:        components.deps.Now,
+		RootDir:        filepath.Join(cfg.stateDir, "watches"),
+		Units:          st,
+		Registry:       components.schemas,
+		Loader:         loader,
+		ModuleResolver: buildValidateOptions(moduleRoot, cfg.stateDir, cfg.nib).ModuleResolver,
+		NibEnabled:     cfg.nib,
+		Now:            components.deps.Now,
 	})
 	if err != nil {
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
@@ -549,7 +554,7 @@ func newServerDependencies(cfg serverConfig, opts Options) (plugin.ProviderDeps,
 
 func loadInitialUnits(ctx context.Context, cfg serverConfig, runtime *serverRuntime) error {
 	if cfg.configDir != "" {
-		plan, diags, compileErr := lang.CompileDir(ctx, cfg.configDir, runtime.schemas, lang.ValidateOptions{NibEnabled: cfg.nib})
+		plan, diags, compileErr := lang.CompileDir(ctx, cfg.configDir, runtime.schemas, buildValidateOptions(cfg.configDir, cfg.stateDir, cfg.nib))
 		if compileErr != nil {
 			return &ExitError{Code: ExitUsageOrValidationError, Err: fmt.Errorf("nerv: compile config dir %q: %w", cfg.configDir, compileErr)}
 		}

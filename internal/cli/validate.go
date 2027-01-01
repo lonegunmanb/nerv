@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 
 	"github.com/hashicorp/hcl/v2"
@@ -33,6 +34,7 @@ func newValidateCmd(opts Options) *cobra.Command {
 	}
 	cmd.Flags().Bool("nib", false, "Allow rules requiring the nib adapter")
 	cmd.Flags().Bool("json", false, "Write JSON output")
+	cmd.Flags().String("state-dir", "", "Directory containing module lockfile and cache (default <dir>/.nerv)")
 	return cmd
 }
 
@@ -49,6 +51,13 @@ func runValidate(cmd *cobra.Command, args []string, opts Options) error {
 	if err != nil {
 		return &ExitError{Code: ExitRuntimeError, Err: err}
 	}
+	stateDir, err := cmd.Flags().GetString("state-dir")
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if stateDir == "" {
+		stateDir = filepath.Join(dir, ".nerv")
+	}
 	loaded, loadDiags, err := lang.LoadDirectory(cmd.Context(), dir)
 	if err != nil {
 		if errors.Is(err, lang.ErrNoConfigFiles) {
@@ -62,7 +71,7 @@ func runValidate(cmd *cobra.Command, args []string, opts Options) error {
 		if reg == nil {
 			reg = DefaultStep1Registry()
 		}
-		_, valDiags := lang.ValidateModule(loaded, reg, lang.ValidateOptions{NibEnabled: nib})
+		_, valDiags := lang.ValidateModule(loaded, reg, buildValidateOptions(dir, stateDir, nib))
 		diags = slices.Concat(loadDiags, valDiags)
 	}
 	out := ValidateOutput{

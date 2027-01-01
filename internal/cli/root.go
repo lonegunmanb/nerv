@@ -63,8 +63,15 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
+	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newInitCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
 	return cmd
+}
+
+func buildValidateOptions(baseDir, stateDir string, nib bool) lang.ValidateOptions {
+	return lang.ValidateOptions{
+		NibEnabled:     nib,
+		ModuleResolver: modfetch.NewLockedModuleResolver(baseDir, stateDir),
+	}
 }
 
 // DefaultStoreRegistry returns a fresh registry with the built-in storage

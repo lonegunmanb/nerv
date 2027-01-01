@@ -61,8 +61,6 @@ func testSources(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := modfetch.ParseGitSource(tc.raw)
 			t.Logf("parse: %+v, %v", got, err)
-			// PENDING_IMPL: Parse pinned Git sources and derive the documented cache key.
-			t.Skip("pending implementation in next worker")
 			if err != nil || got.RepoURL != repoURL || got.Subdir != tc.subdir || got.Ref != tc.ref || got.CanonicalKey() != canonicalKey(tc.subdir, tc.ref) {
 				t.Fatalf("ParseGitSource(%q) = %+v, %v; want repo %q, subdir %q, ref %q, key %q", tc.raw, got, err, repoURL, tc.subdir, tc.ref, canonicalKey(tc.subdir, tc.ref))
 			}
@@ -95,8 +93,6 @@ func testSources(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := modfetch.ParseGitSource(tc.raw)
 			t.Logf("parse error: %v", err)
-			// PENDING_IMPL: Reject sources outside the pinned HTTPS contract.
-			t.Skip("pending implementation in next worker")
 			if !errors.Is(err, modfetch.ErrUnsupportedSource) {
 				t.Fatalf("ParseGitSource(%q) error = %v, want ErrUnsupportedSource", tc.raw, err)
 			}
@@ -127,8 +123,6 @@ func testOfflineRoundTrip(t *testing.T) {
 	opts := lang.ValidateOptions{ModuleResolver: resolver}
 	plan, diags, compileErr := lang.CompileDir(t.Context(), root, reg, opts)
 	t.Logf("install=%v resolve=%+v/%v compile=%v/%v plan=%v", installErr, resolved, resolveErr, compileErr, diags, plan)
-	// PENDING_IMPL: Installed disk state resolves and compiles offline; a one-byte edit hard fails.
-	t.Skip("pending implementation in next worker")
 	if installErr != nil || resolveErr != nil || compileErr != nil || diags.HasErrors() || plan == nil {
 		t.Fatalf("install = %v, resolve = %v, compile = %v, diagnostics = %v, plan = %v", installErr, resolveErr, compileErr, diags, plan)
 	}
@@ -191,8 +185,6 @@ func testLockFailure(t *testing.T, name string) {
 	}
 	got, err := modfetch.NewLockedModuleResolver(root, state).Resolve(t.Context(), root, sourceA)
 	t.Logf("resolve=%+v/%v; expected %v", got, err, want)
-	// PENDING_IMPL: Missing files and untrusted lock data are distinguished and return no source bytes.
-	t.Skip("pending implementation in next worker")
 	if !errors.Is(err, want) || len(got.Files) != 0 {
 		t.Fatalf("resolve = %+v, %v; want no files and %v", got, err, want)
 	}
@@ -222,8 +214,6 @@ func testRelativeBoundaries(t *testing.T) {
 			got, err := resolver.Resolve(t.Context(), cache, raw)
 			localGot, localErr := resolver.Resolve(t.Context(), root, "./local")
 			t.Logf("cache=%+v/%v local=%+v/%v", got, err, localGot, localErr)
-			// PENDING_IMPL: Relative paths from a remote cache are denied while local calls delegate.
-			t.Skip("pending implementation in next worker")
 			if !errors.Is(err, modfetch.ErrUnsupportedSource) || len(got.Files) != 0 {
 				t.Fatalf("resolve remote relative %q = %+v, %v; want unsupported source", raw, got, err)
 			}
@@ -316,8 +306,6 @@ func testTransactions(t *testing.T) {
 			installer := modfetch.Installer{Fetcher: fake}
 			first, err := installer.Install(t.Context(), root, state, false)
 			t.Logf("initial lock: %+v, %v", first, err)
-			// PENDING_IMPL: Walk local and remote edges and commit a reloadable, sorted lock.
-			t.Skip("pending implementation in next worker")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -469,8 +457,6 @@ func testGraphBounds(t *testing.T) {
 			}
 			_, err := (modfetch.Installer{Fetcher: fake}).Install(t.Context(), root, state, false)
 			t.Logf("graph install: %v", err)
-			// PENDING_IMPL: Enforce the depth-four and active-stack boundaries before publishing a lock.
-			t.Skip("pending implementation in next worker")
 			if tc.valid {
 				if err != nil {
 					t.Fatal(err)
@@ -505,8 +491,6 @@ func testDigests(t *testing.T) {
 		}
 		renamed, _, renamedErr := modfetch.ComputeDirDigest(dir)
 		t.Logf("LF=%q/%d/%v CRLF=%q/%d/%v changed=%q/%v renamed=%q/%v", lf, len(files), err, crlf, len(windows), winErr, changed, changedErr, renamed, renamedErr)
-		// PENDING_IMPL: Hash sorted top-level source names and LF-normalized bytes only.
-		t.Skip("pending implementation in next worker")
 		if err != nil || winErr != nil || changedErr != nil || renamedErr != nil || lf != crlf || lf == changed || changed == renamed || len(lf) != 64 {
 			t.Fatalf("digests: %q %q %q %q; errors: %v %v %v %v", lf, crlf, changed, renamed, err, winErr, changedErr, renamedErr)
 		}
@@ -539,8 +523,6 @@ func testDigests(t *testing.T) {
 			}
 			digest, files, err := modfetch.ComputeDirDigest(dir)
 			t.Logf("digest=%q files=%d err=%v", digest, len(files), err)
-			// PENDING_IMPL: Exact quota is allowed but any excess fails closed.
-			t.Skip("pending implementation in next worker")
 			if (err == nil) != tc.ok || (tc.ok && (len(files) != tc.count || digest == "")) {
 				t.Fatalf("digest=%q file count=%d error=%v; want accepted=%t", digest, len(files), err, tc.ok)
 			}
@@ -563,8 +545,6 @@ func testDigests(t *testing.T) {
 			}
 			_, _, err := modfetch.ComputeDirDigest(dir)
 			t.Logf("digest error: %v", err)
-			// PENDING_IMPL: Nonregular source entries invalidate the whole cache directory.
-			t.Skip("pending implementation in next worker")
 			if err == nil {
 				t.Fatalf("accepted %s", name)
 			}
@@ -647,8 +627,6 @@ func testCLIRoundTrip(t *testing.T) {
 	var out, errOut bytes.Buffer
 	code := cli.Execute(t.Context(), []string{"init", root, "--json"}, &out, &errOut, cli.Options{ModuleFetcher: fake})
 	t.Logf("init state=%s exit=%d stderr=%s", state, code, &errOut)
-	// PENDING_IMPL: init installs from a fake; fresh command trees use only default local state.
-	t.Skip("pending implementation in next worker")
 	if code != 0 || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), sourceA) || errOut.Len() != 0 {
 		t.Fatalf("init: code=%d stdout=%s stderr=%s", code, &out, &errOut)
 	}

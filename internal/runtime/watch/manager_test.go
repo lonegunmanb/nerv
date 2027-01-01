@@ -2458,8 +2458,6 @@ func TestWatchModuleResolver(t *testing.T) {
 	opts := watch.ManagerOptions{RootDir: f.root, Units: f.units, Registry: f.registry, ModuleResolver: resolver}
 	entry, err := newManager(t, opts).Add(t.Context(), path, "remote")
 	t.Logf("watch add: %+v, %v", entry, err)
-	// PENDING_IMPL: Offline add and a fresh sync both compile through the supplied resolver.
-	t.Skip("pending implementation in next worker")
 	must(t, err)
 	if !slices.Equal(resolver.calls, []string{raw}) || entry.PlanRevision == "" {
 		t.Fatalf("add: %+v; calls: %v", entry, resolver.calls)
