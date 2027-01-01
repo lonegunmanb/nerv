@@ -24,9 +24,11 @@ import (
 	timeoutdomain "github.com/lonegunmanb/nerv/internal/actor/timeout/domain"
 	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/policy"
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/relay"
 	"github.com/lonegunmanb/nerv/internal/replay"
+	"github.com/lonegunmanb/nerv/internal/runtime/judgepool"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
 )
@@ -67,6 +69,9 @@ type EngineConfig struct {
 	MaxDrainSteps        int
 	Now                  func() time.Time
 	OnUnitRetired        func(ctx context.Context, unitID, reason string) error
+	JudgePool            *judgepool.Pool
+	EgressPolicy         policy.EgressPolicy
+	JudgeResolver        func(unitID, judgeAddr, provider, judgeType string) (JudgeBinding, bool)
 }
 
 type Engine struct {
@@ -97,6 +102,19 @@ type Engine struct {
 
 	internalMu     sync.Mutex
 	internalEvents []engineInternalEvent
+	internalHook   func(engineInternalEvent)
+
+	judgeMu            sync.Mutex
+	judgeSeqs          map[string]uint64
+	judgeCommittedSeqs map[judgeStateKey]uint64
+	judgeOrderLocks    map[judgeStateKey]chan struct{}
+	judgeWriteLocks    map[judgeStateKey]chan struct{}
+	judgeWriteBlocked  func(judgeStateKey)
+	judgeCtx           context.Context
+	judgeCancel        context.CancelFunc
+	judgeGate          *judgeTaskGate
+
+	drainSem chan struct{}
 
 	nextWakeSeq atomic.Uint64
 }
@@ -121,14 +139,23 @@ type loadedUnit struct {
 }
 
 type gateTrigger struct {
-	rising   []string
-	eventMap map[string]any
-	eventID  string
+	rising       []string
+	eventMap     map[string]any
+	eventID      string
+	selfResult   map[string]any
+	judgeAnswers map[string]any
 }
 
 type engineInternalEvent struct {
-	unitID string
-	ev     protocol.EventEnvelope
+	unitID       string
+	ev           protocol.EventEnvelope
+	selfEvent    map[string]any
+	selfResult   map[string]any
+	judgeAnswers map[string]any
+	judgeKey     judgeStateKey
+	judgeSeq     uint64
+	judgeEpoch   uint64
+	isJudge      bool
 }
 
 type outboxKey struct {
@@ -218,6 +245,89 @@ func (b *backgroundTasks) reopen() {
 	}
 }
 
+type judgeTaskGate struct {
+	mu      sync.Mutex
+	closed  bool
+	n       int
+	waiters []chan struct{}
+	errs    []error
+}
+
+func newJudgeTaskGate() *judgeTaskGate {
+	return &judgeTaskGate{}
+}
+
+func (g *judgeTaskGate) admit() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.n++
+	return true
+}
+
+func (g *judgeTaskGate) done() {
+	g.mu.Lock()
+	if g.n > 0 {
+		g.n--
+	}
+	if g.n == 0 {
+		for _, ch := range g.waiters {
+			close(ch)
+		}
+		g.waiters = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *judgeTaskGate) fail(err error) {
+	if err == nil {
+		return
+	}
+	g.mu.Lock()
+	g.errs = append(g.errs, err)
+	g.mu.Unlock()
+}
+
+func (g *judgeTaskGate) isClosed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closed
+}
+
+func (g *judgeTaskGate) close() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+}
+
+func (g *judgeTaskGate) reopen() {
+	g.mu.Lock()
+	g.closed = false
+	g.mu.Unlock()
+}
+
+func (g *judgeTaskGate) wait(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		if g.n == 0 {
+			err := errors.Join(g.errs...)
+			g.errs = nil
+			g.mu.Unlock()
+			return err
+		}
+		ch := make(chan struct{})
+		g.waiters = append(g.waiters, ch)
+		g.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func newInflightBarrier() *inflightBarrier {
 	return &inflightBarrier{}
 }
@@ -289,6 +399,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	judgeCtx, judgeCancel := context.WithCancel(context.Background())
 	engine := &Engine{
 		cfg:                 cfg,
 		now:                 cfg.Now,
@@ -300,6 +411,14 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		reflexActors:        make(map[string]*reflexgen.ReflexActor),
 		pendingGateTriggers: make(map[string]gateTrigger),
 		expectedSnapshots:   make(map[expectedSnapshotKey]map[string]map[string]replay.GateSnapshot),
+		judgeSeqs:           make(map[string]uint64),
+		judgeCommittedSeqs:  make(map[judgeStateKey]uint64),
+		judgeOrderLocks:     make(map[judgeStateKey]chan struct{}),
+		judgeWriteLocks:     make(map[judgeStateKey]chan struct{}),
+		judgeCtx:            judgeCtx,
+		judgeCancel:         judgeCancel,
+		judgeGate:           newJudgeTaskGate(),
+		drainSem:            make(chan struct{}, 1),
 	}
 	invoker := &engineInvoker{engine: engine}
 	turnInvoker, _ := relay.NewTurnLockedInvoker(invoker)
@@ -643,6 +762,7 @@ func (e *Engine) IngestEvent(ctx context.Context, unitID string, ev protocol.Eve
 	if err := e.processEvent(ctx, unitID, ev); err != nil {
 		return err
 	}
+	e.dispatchJudges(ctx, unitID, ev)
 	drainErr := e.drain(ctx)
 	if drainErr != nil && e.getUnit(unitID) == nil && errors.Is(drainErr, context.Canceled) {
 		return nil
@@ -658,6 +778,12 @@ func (e *Engine) Start(ctx context.Context) error {
 		return err
 	}
 	e.bg.reopen()
+	e.judgeGate.reopen()
+	e.judgeMu.Lock()
+	if e.judgeCtx == nil {
+		e.judgeCtx, e.judgeCancel = context.WithCancel(context.Background())
+	}
+	e.judgeMu.Unlock()
 	e.mu.Lock()
 	if e.running {
 		e.mu.Unlock()
@@ -704,8 +830,20 @@ func (e *Engine) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
+	e.judgeGate.close()
+	e.judgeMu.Lock()
+	judgeCancel := e.judgeCancel
+	e.judgeCtx = nil
+	e.judgeCancel = nil
+	e.judgeMu.Unlock()
+	if judgeCancel != nil {
+		judgeCancel()
+	}
 
 	var errs []error
+	if err := e.judgeGate.wait(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	if len(collectorIDs) > 0 {
 		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), detachOperationTimeout)
 		defer stopCancel()
@@ -736,6 +874,12 @@ func (e *Engine) collectorSink(unitID string) spi.EventSink {
 }
 
 func (e *Engine) drain(ctx context.Context) error {
+	select {
+	case e.drainSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-e.drainSem }()
 	steps := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -752,65 +896,174 @@ func (e *Engine) drain(ctx context.Context) error {
 		if !ok {
 			return nil
 		}
-		if err := e.processEvent(ctx, internal.unitID, internal.ev); err != nil {
+		ov := eventEvalOverrides{
+			selfEvent:    internal.selfEvent,
+			selfResult:   internal.selfResult,
+			judgeAnswers: internal.judgeAnswers,
+		}
+		if internal.isJudge {
+			release, err := e.acquireJudgeOrder(ctx, internal.judgeKey)
+			if err != nil {
+				return err
+			}
+			if !e.judgeCompletionFresh(internal) {
+				release()
+				continue
+			}
+			err = e.processEventWithOverrides(ctx, internal.unitID, internal.ev, ov, true)
+			release()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if err := e.processEventWithOverrides(ctx, internal.unitID, internal.ev, ov, false); err != nil {
 			return err
 		}
 	}
 }
 
+type eventEvalOverrides struct {
+	selfEvent    map[string]any
+	selfResult   map[string]any
+	judgeAnswers map[string]any
+}
+
+func (o eventEvalOverrides) apply(base replay.EvalContext) replay.EvalContext {
+	if o.selfResult != nil {
+		base.SelfResult = o.selfResult
+	}
+	if o.judgeAnswers != nil {
+		base.JudgeAnswers = o.judgeAnswers
+	}
+	return base
+}
+
 func (e *Engine) processEvent(ctx context.Context, unitID string, ev protocol.EventEnvelope) error {
+	return e.processEventWithOverrides(ctx, unitID, ev, eventEvalOverrides{}, false)
+}
+
+func (e *Engine) processEventWithOverrides(ctx context.Context, unitID string, ev protocol.EventEnvelope, ov eventEvalOverrides, isolateErrors bool) error {
 	unit := e.getUnit(unitID)
 	if unit == nil {
 		return nil
 	}
 	evMap := buildEventMap(ev)
-	if err := e.processGates(ctx, unit, ev, evMap); err != nil {
-		return err
+	if ov.selfEvent != nil {
+		evMap = ov.selfEvent
 	}
-	if err := e.processSignalReflexes(ctx, unit, ev, evMap); err != nil {
-		return err
-	}
-	if err := e.pub.flushDeferred(ctx); err != nil {
-		return err
-	}
-	return e.evaluateRetire(ctx, unit, ev, evMap)
-}
-
-func (e *Engine) processGates(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any) error {
-	for _, gateNode := range unit.plan.Gates {
-		matchedSlots := matchedGateSlots(gateNode, ev)
-		if len(matchedSlots) == 0 {
-			continue
-		}
-		onSlot := make(map[string]map[string]any, len(matchedSlots))
-		for _, slot := range matchedSlots {
-			onSlot[slot.Name] = evMap
-		}
-		keys, err := gateSlotKeys(unit, gateNode, matchedSlots, ev, evMap, onSlot)
-		if err != nil {
+	if !isolateErrors {
+		if err := e.processGates(ctx, unit, ev, evMap, ov, false); err != nil {
 			return err
 		}
-		for _, key := range keys {
-			obsCtx := replay.EvalContext{
-				SelfKey:   key,
-				BoundGate: gateNode.Address,
-				SelfEvent: evMap,
-				OnSlot:    onSlot,
-				Gates:     unit.copyGateSnapshots(),
-			}
-			observations, err := unit.eval.EvalGateObservations(gateNode.Address, obsCtx)
-			if err != nil {
-				return err
-			}
-			if len(observations) == 0 {
-				continue
-			}
-			if err := e.applyGateEvent(ctx, unit, gateNode, key, observations, ev, evMap); err != nil {
-				return err
-			}
+		if err := e.processSignalReflexes(ctx, unit, ev, evMap, ov); err != nil {
+			return err
 		}
+		if err := e.pub.flushDeferred(ctx); err != nil {
+			return err
+		}
+		return e.evaluateRetire(ctx, unit, ev, evMap, ov)
 	}
-	return nil
+	var errs []error
+	if err := e.processGates(ctx, unit, ev, evMap, ov, true); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.processSignalReflexes(ctx, unit, ev, evMap, ov); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.pub.flushDeferred(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.evaluateRetire(ctx, unit, ev, evMap, ov); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (e *Engine) processGates(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides, isolateErrors bool) error {
+	var errs []error
+	for _, gateNode := range unit.plan.Gates {
+		gateErrs, fatal := e.processGateNode(ctx, unit, gateNode, ev, evMap, ov, isolateErrors)
+		if fatal != nil {
+			return fatal
+		}
+		errs = append(errs, gateErrs...)
+	}
+	return errors.Join(errs...)
+}
+
+func (e *Engine) processGateNode(ctx context.Context, unit *loadedUnit, gateNode lang.PlanGateNode, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides, isolateErrors bool) ([]error, error) {
+	matchedSlots := matchedGateSlots(gateNode, ev)
+	if len(matchedSlots) == 0 {
+		return nil, nil
+	}
+	onSlot := gateOnSlotValues(matchedSlots, ev, evMap, ov)
+	keys, err := gateSlotKeys(unit, gateNode, matchedSlots, ev, evMap, onSlot, ov)
+	if err != nil {
+		if !isolateErrors {
+			return nil, err
+		}
+		return []error{err}, nil
+	}
+	var errs []error
+	for _, key := range keys {
+		keyErrs, fatal := e.processGateKey(ctx, unit, gateNode, key, onSlot, ev, evMap, ov, isolateErrors)
+		if fatal != nil {
+			return nil, fatal
+		}
+		errs = append(errs, keyErrs...)
+	}
+	return errs, nil
+}
+
+func gateOnSlotValues(matchedSlots []lang.PlanGateOnSlot, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) map[string]map[string]any {
+	onSlot := make(map[string]map[string]any, len(matchedSlots))
+	for _, slot := range matchedSlots {
+		slotValue := evMap
+		if ev.SignalType == "judge" && ov.selfResult != nil {
+			slotValue = mergeEventAndResult(evMap, ov.selfResult)
+		}
+		onSlot[slot.Name] = slotValue
+	}
+	return onSlot
+}
+
+func (e *Engine) processGateKey(ctx context.Context, unit *loadedUnit, gateNode lang.PlanGateNode, key string, onSlot map[string]map[string]any, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides, isolateErrors bool) ([]error, error) {
+	obsCtx := ov.apply(replay.EvalContext{
+		SelfKey:   key,
+		BoundGate: gateNode.Address,
+		SelfEvent: evMap,
+		OnSlot:    onSlot,
+		Gates:     unit.copyGateSnapshots(),
+	})
+	observations, err := unit.eval.EvalGateObservations(gateNode.Address, obsCtx)
+	if err != nil {
+		if !isolateErrors {
+			return nil, err
+		}
+		return []error{err}, nil
+	}
+	if len(observations) == 0 {
+		return nil, nil
+	}
+	if err := e.applyGateEvent(ctx, unit, gateNode, key, observations, ev, evMap, ov); err != nil {
+		if !isolateErrors {
+			return nil, err
+		}
+		return []error{err}, nil
+	}
+	return nil, nil
+}
+
+func mergeEventAndResult(eventMap, resultMap map[string]any) map[string]any {
+	merged := make(map[string]any, len(eventMap)+len(resultMap))
+	for key, value := range eventMap {
+		merged[key] = value
+	}
+	for key, value := range resultMap {
+		merged[key] = value
+	}
+	return merged
 }
 
 func matchedGateSlots(gateNode lang.PlanGateNode, ev protocol.EventEnvelope) []lang.PlanGateOnSlot {
@@ -823,16 +1076,16 @@ func matchedGateSlots(gateNode lang.PlanGateNode, ev protocol.EventEnvelope) []l
 	return matched
 }
 
-func gateSlotKeys(unit *loadedUnit, gateNode lang.PlanGateNode, matchedSlots []lang.PlanGateOnSlot, ev protocol.EventEnvelope, evMap map[string]any, onSlot map[string]map[string]any) ([]string, error) {
+func gateSlotKeys(unit *loadedUnit, gateNode lang.PlanGateNode, matchedSlots []lang.PlanGateOnSlot, ev protocol.EventEnvelope, evMap map[string]any, onSlot map[string]map[string]any, ov eventEvalOverrides) ([]string, error) {
 	keys := make([]string, 0, len(matchedSlots))
 	seenKeys := make(map[string]struct{}, len(matchedSlots))
 	for _, slot := range matchedSlots {
-		keyCtx := replay.EvalContext{
+		keyCtx := ov.apply(replay.EvalContext{
 			SelfKey:   ev.ResourceKey,
 			SelfEvent: evMap,
 			OnSlot:    onSlot,
 			Gates:     unit.copyGateSnapshots(),
-		}
+		})
 		key, err := unit.eval.EvalSlotKey(gateNode.Address, slot.Name, keyCtx)
 		if err != nil {
 			return nil, err
@@ -858,7 +1111,7 @@ func gateSlotKeys(unit *loadedUnit, gateNode lang.PlanGateNode, matchedSlots []l
 	return keys, nil
 }
 
-func (e *Engine) processSignalReflexes(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any) error {
+func (e *Engine) processSignalReflexes(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) error {
 	for _, reflexNode := range unit.plan.Reflexes {
 		if !eventMatchesOn(reflexNode.OnExpr, ev) {
 			continue
@@ -867,14 +1120,14 @@ func (e *Engine) processSignalReflexes(ctx context.Context, unit *loadedUnit, ev
 		if strings.TrimSpace(triggerKey) == "signal:" {
 			triggerKey = "signal"
 		}
-		if err := e.dispatchReflex(ctx, unit, reflexNode, ev.ResourceKey, "", ev.EventID, evMap, triggerKey, nil); err != nil {
+		if err := e.dispatchReflex(ctx, unit, reflexNode, ev.ResourceKey, "", ev.EventID, evMap, triggerKey, nil, ov); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *Engine) applyGateEvent(ctx context.Context, unit *loadedUnit, gateNode lang.PlanGateNode, key string, observations []gatedomain.SlotObservation, ev protocol.EventEnvelope, evMap map[string]any) error {
+func (e *Engine) applyGateEvent(ctx context.Context, unit *loadedUnit, gateNode lang.PlanGateNode, key string, observations []gatedomain.SlotObservation, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) error {
 	actorID := encodeActorID(unit.unitID, gateNode.Address, key)
 	actor, err := e.getGateActor(unit, gateNode.Address, key)
 	if err != nil {
@@ -898,9 +1151,11 @@ func (e *Engine) applyGateEvent(ctx context.Context, unit *loadedUnit, gateNode 
 	if len(result.Rising) > 0 {
 		e.cacheExpectedSnapshots(actorID, operationID, unit.copyGateSnapshots())
 		e.setPendingGateTrigger(actorID, gateTrigger{
-			rising:   slices.Clone(result.Rising),
-			eventMap: evMap,
-			eventID:  ev.EventID,
+			rising:       slices.Clone(result.Rising),
+			eventMap:     evMap,
+			eventID:      ev.EventID,
+			selfResult:   ov.selfResult,
+			judgeAnswers: ov.judgeAnswers,
 		})
 	}
 	timeoutErr := e.applyTimeoutsForGate(ctx, unit, gateNode.Address, key)
@@ -970,17 +1225,17 @@ func (e *Engine) applyTimeoutCondition(ctx context.Context, unit *loadedUnit, no
 	return nil
 }
 
-func (e *Engine) evaluateRetire(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any) error {
+func (e *Engine) evaluateRetire(ctx context.Context, unit *loadedUnit, ev protocol.EventEnvelope, evMap map[string]any, ov eventEvalOverrides) error {
 	for idx, rule := range unit.plan.RetireRules {
 		if !eventMatchesOn(rule.OnExpr, ev) {
 			continue
 		}
 		if strings.TrimSpace(rule.WhenExpr) != "" {
-			evalCtx := replay.EvalContext{
+			evalCtx := ov.apply(replay.EvalContext{
 				SelfKey:   ev.ResourceKey,
 				SelfEvent: evMap,
 				Gates:     unit.copyGateSnapshots(),
-			}
+			})
 			ok, err := unit.eval.EvalRetireWhen(idx, evalCtx)
 			if err != nil {
 				return err
@@ -1087,13 +1342,13 @@ func (e *Engine) dispatchGateReminder(ctx context.Context, unit *loadedUnit, add
 	return flushErr
 }
 
-func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang.PlanExternalNode, key, boundGate, eventID string, evMap map[string]any, triggerKey string, expectedSnapshots map[string]map[string]replay.GateSnapshot) error {
-	evalCtx := replay.EvalContext{
+func (e *Engine) dispatchReflex(ctx context.Context, unit *loadedUnit, node lang.PlanExternalNode, key, boundGate, eventID string, evMap map[string]any, triggerKey string, expectedSnapshots map[string]map[string]replay.GateSnapshot, ov eventEvalOverrides) error {
+	evalCtx := ov.apply(replay.EvalContext{
 		SelfKey:   key,
 		BoundGate: boundGate,
 		SelfEvent: evMap,
 		Gates:     unit.copyGateSnapshots(),
-	}
+	})
 	if strings.TrimSpace(node.WhenExpr) != "" {
 		when, err := unit.eval.EvalReflexWhen(node.Address, evalCtx)
 		if err != nil {
@@ -1239,7 +1494,8 @@ func (e *Engine) handleGateTrigger(ctx context.Context, sourceGateID, outboxOper
 				triggerBase = eventID
 			}
 			triggerKey := "gate:" + pin + ":" + triggerBase
-			if err := e.dispatchReflex(ctx, unit, node, key, gateAddr, eventID, trigger.eventMap, triggerKey, expectedSnapshots); err != nil {
+			triggerOV := eventEvalOverrides{selfResult: trigger.selfResult, judgeAnswers: trigger.judgeAnswers}
+			if err := e.dispatchReflex(ctx, unit, node, key, gateAddr, eventID, trigger.eventMap, triggerKey, expectedSnapshots, triggerOV); err != nil {
 				return err
 			}
 		}
@@ -1264,7 +1520,7 @@ func (e *Engine) handleTimeoutTrigger(ctx context.Context, sourceTimeoutID, outb
 	boundGate := unit.timeoutGate[timeoutAddr]
 	expectedSnapshots := e.expectedSnapshotsFor(sourceTimeoutID, outboxOperationID)
 	for _, node := range unit.reflexByTimer[timeoutAddr] {
-		if err := e.dispatchReflex(ctx, unit, node, key, boundGate, triggerKey, nil, triggerKey, expectedSnapshots); err != nil {
+		if err := e.dispatchReflex(ctx, unit, node, key, boundGate, triggerKey, nil, triggerKey, expectedSnapshots, eventEvalOverrides{}); err != nil {
 			return err
 		}
 	}
@@ -1313,7 +1569,11 @@ func (e *Engine) handleReflexDownstream(ctx context.Context, payload []byte) err
 	}
 	e.internalMu.Lock()
 	e.internalEvents = append(e.internalEvents, engineInternalEvent{unitID: unitID, ev: synthetic})
+	hook := e.internalHook
 	e.internalMu.Unlock()
+	if hook != nil {
+		hook(engineInternalEvent{unitID: unitID, ev: synthetic})
+	}
 	return nil
 }
 
@@ -1967,6 +2227,9 @@ func eventMatchesOn(expr string, ev protocol.EventEnvelope) bool {
 		return false
 	}
 	if ev.SignalType == "reflex" && normalized == normalizeExpr(ev.SignalName) {
+		return true
+	}
+	if ev.SignalType == "judge" && normalized == normalizeExpr(ev.SignalName) {
 		return true
 	}
 	return normalized == normalizeExpr("signal."+ev.SignalType+"."+ev.SignalName)
