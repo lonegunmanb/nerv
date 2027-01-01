@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	gategen "github.com/lonegunmanb/nerv/internal/actor/gen/gate"
@@ -239,6 +241,10 @@ func (e *Engine) CutoverUnit(ctx context.Context, unitID, sourcePath string, new
 	releaseLife()
 	releaseEvent()
 	admission.publish()
+	e.neuronMu.Lock()
+	e.neuronConfigs[unitID] = maps.Clone(next.neuronByAddr)
+	e.neuronMu.Unlock()
+	routerErr := e.registerRouterUnit(next)
 
 	result := CutoverResult{
 		UnitID:          unitID,
@@ -255,6 +261,7 @@ func (e *Engine) CutoverUnit(ctx context.Context, unitID, sourcePath string, new
 		legacyUnit = &loadedUnit{unitID: unitID, record: rec, incarnation: oldIncarnation}
 	}
 	cleanup, cleanupErr := e.cleanupCutoverState(cleanupCtx, unitID, legacyUnit, rec, newEpoch)
+	cleanupErr = errors.Join(cleanupErr, routerErr)
 	result.CanceledGates = cleanup.CanceledGates
 	result.CanceledTimeouts = cleanup.CanceledTimeouts
 	result.RevokedInFlightReflexes = cleanup.RevokedInFlightReflexes
@@ -292,6 +299,9 @@ func (e *Engine) resumeCutoverCleanup(ctx context.Context, unitID string, rec st
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachOperationTimeout)
 	defer cancel()
 	cleanup, cleanupErr := e.cleanupCutoverState(cleanupCtx, unitID, legacy, rec, rec.AuthzEpoch)
+	if unit := e.getUnit(unitID); unit != nil {
+		cleanupErr = errors.Join(cleanupErr, e.registerRouterUnit(unit))
+	}
 	result.CanceledGates = cleanup.CanceledGates
 	result.CanceledTimeouts = cleanup.CanceledTimeouts
 	result.RevokedInFlightReflexes = cleanup.RevokedInFlightReflexes
@@ -475,13 +485,14 @@ func (e *Engine) cleanupCutoverState(ctx context.Context, unitID string, oldUnit
 	canceledTimeouts, timeoutErr := e.cleanupCutoverTimeouts(ctx, legacyUnit, unitID, newIncarnation, newEpoch)
 	revokedReflexes, reflexErr := e.cleanupCutoverReflexes(ctx, legacyUnit, unitID, newEpoch)
 	preservedCooldowns, cooldownErr := e.countCutoverCooldowns(ctx, unitID)
+	neuronErr := errors.Join(e.revokeUnitNeurons(ctx, legacyUnit)...)
 	return CutoverResult{
 		UnitID:                  unitID,
 		CanceledGates:           canceledGates,
 		CanceledTimeouts:        canceledTimeouts,
 		RevokedInFlightReflexes: revokedReflexes,
 		PreservedCooldowns:      preservedCooldowns,
-	}, errors.Join(gateErr, timeoutErr, reflexErr, cooldownErr)
+	}, errors.Join(gateErr, timeoutErr, reflexErr, cooldownErr, neuronErr)
 }
 
 func (e *Engine) cleanupCutoverGates(ctx context.Context, unitID string, newIncarnation uint64) (int, error) {
@@ -628,6 +639,11 @@ func (e *Engine) evictCutoverCaches(unitID string, newIncarnation uint64) {
 			delete(e.timeoutActors, actorID)
 		}
 	}
+	for actorID := range e.neuronActors {
+		if actorIDBelongsToUnit(actorID, unitID) && actorIDIncarnation(actorID) < newIncarnation {
+			delete(e.neuronActors, actorID)
+		}
+	}
 	e.actorsMu.Unlock()
 
 	e.triggerMu.Lock()
@@ -637,6 +653,15 @@ func (e *Engine) evictCutoverCaches(unitID string, newIncarnation uint64) {
 		}
 	}
 	e.triggerMu.Unlock()
+
+	e.neuronMu.Lock()
+	for key := range e.pendingNeuronTriggers {
+		actorID, _, _ := strings.Cut(key, "\x00")
+		if actorIDBelongsToUnit(actorID, unitID) && actorIDIncarnation(actorID) < newIncarnation {
+			delete(e.pendingNeuronTriggers, key)
+		}
+	}
+	e.neuronMu.Unlock()
 
 	e.expectedMu.Lock()
 	for key := range e.expectedSnapshots {

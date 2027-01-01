@@ -1122,3 +1122,43 @@ gate "observer" {
 		t.Fatalf("unshadowed explicit lookup pin = %v (present=%t), want TriFalse", pin, ok)
 	}
 }
+
+func TestEvalNeuronInputNumericSelfKeyWithoutBoundGate(t *testing.T) {
+	t.Parallel()
+	source := `signal "fixture_event" "incoming" {}
+gate "numeric_gate" {
+  key_by = number
+  on "incoming" {
+    from = signal.fixture_event.incoming
+    key  = self.event.id
+  }
+  merge { newest = max(on.incoming.count) }
+  derived {
+    ready = newest != null
+  }
+}
+neuron "numeric_story" {
+  key_by    = number
+  threshold = 1.0
+  decay     = "1h"
+  input "entry" {
+    from  = rising(gate.numeric_gate.ready)
+    key   = self.key
+    score = self.key + 1
+  }
+  emit "notice" {
+    value = self.key
+  }
+}
+`
+	ev := evaluator(t, compileReloadPlan(t, source))
+	key, weight, evidenceKey, matched, err := ev.EvalNeuronInput("neuron.numeric_story", "entry", replay.EvalContext{
+		SelfKey: "41",
+	})
+	if err != nil {
+		t.Fatalf("EvalNeuronInput numeric self.key: %v", err)
+	}
+	if !matched || weight != 42 || key != "41" || evidenceKey != "" {
+		t.Fatalf("EvalNeuronInput = key=%q weight=%v evidence=%q matched=%v, want key=41 weight=42 matched=true", key, weight, evidenceKey, matched)
+	}
+}

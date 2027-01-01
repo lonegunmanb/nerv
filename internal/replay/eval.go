@@ -62,6 +62,7 @@ type ExprEvaluator struct {
 	timeouts    map[string]*compiledTimeout
 	reflexes    map[string]*compiledReflex
 	judges      map[string]*compiledJudge
+	neurons     map[string]*compiledNeuron
 	retireRules []compiledRetireRule
 	functions   map[string]function.Function
 }
@@ -124,6 +125,20 @@ type compiledJudge struct {
 	attrs    map[string]hclsyntax.Expression
 }
 
+type compiledNeuron struct {
+	node   lang.PlanNeuronNode
+	inputs map[string]compiledNeuronInput
+	emits  map[string]map[string]hclsyntax.Expression
+}
+
+type compiledNeuronInput struct {
+	fromExpr        hclsyntax.Expression
+	keyExpr         hclsyntax.Expression
+	scoreExpr       hclsyntax.Expression
+	whenExpr        hclsyntax.Expression
+	evidenceKeyExpr hclsyntax.Expression
+}
+
 // NewExprEvaluator constructs an evaluator from a compiled plan.
 func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 	if plan == nil {
@@ -135,6 +150,7 @@ func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 		timeouts:  make(map[string]*compiledTimeout, len(plan.Timeouts)),
 		reflexes:  make(map[string]*compiledReflex, len(plan.Reflexes)),
 		judges:    make(map[string]*compiledJudge, len(plan.Judges)),
+		neurons:   make(map[string]*compiledNeuron, len(plan.Neurons)),
 		functions: pureFunctions(),
 	}
 	var err error
@@ -168,6 +184,13 @@ func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 			return nil, judgeErr
 		}
 		e.judges[node.Address] = judge
+	}
+	for _, node := range plan.Neurons {
+		neuron, neuronErr := compileNeuron(node)
+		if neuronErr != nil {
+			return nil, neuronErr
+		}
+		e.neurons[node.Address] = neuron
 	}
 	e.retireRules = make([]compiledRetireRule, len(plan.RetireRules))
 	for i, node := range plan.RetireRules {
@@ -431,6 +454,70 @@ func compileJudge(node lang.PlanExternalNode) (*compiledJudge, error) {
 		out.attrs[name] = expr
 	}
 	return out, nil
+}
+
+func compileNeuron(node lang.PlanNeuronNode) (*compiledNeuron, error) {
+	out := &compiledNeuron{
+		node:   node,
+		inputs: make(map[string]compiledNeuronInput, len(node.Inputs)),
+		emits:  make(map[string]map[string]hclsyntax.Expression, len(node.Emits)),
+	}
+	for _, input := range node.Inputs {
+		compiled, err := compileNeuronInput(node.Address, input)
+		if err != nil {
+			return nil, err
+		}
+		out.inputs[input.Name] = compiled
+	}
+	for _, emit := range node.Emits {
+		attrs, err := compileNeuronEmitAttrs(node.Address, emit)
+		if err != nil {
+			return nil, err
+		}
+		out.emits[emit.Name] = attrs
+	}
+	return out, nil
+}
+
+func compileNeuronInput(neuronAddr string, input lang.PlanNeuronInput) (compiledNeuronInput, error) {
+	compiled := compiledNeuronInput{}
+	fields := []struct {
+		label string
+		src   string
+		dst   *hclsyntax.Expression
+	}{
+		{"from", input.FromExpr, &compiled.fromExpr},
+		{"key", input.KeyExpr, &compiled.keyExpr},
+		{"score", input.ScoreExpr, &compiled.scoreExpr},
+		{"when", input.WhenExpr, &compiled.whenExpr},
+		{"evidence_key", input.EvidenceKeyExpr, &compiled.evidenceKeyExpr},
+	}
+	for _, field := range fields {
+		if strings.TrimSpace(field.src) == "" {
+			continue
+		}
+		expr, err := parseExpression(field.src)
+		if err != nil {
+			return compiledNeuronInput{}, fmt.Errorf("neuron %q input %q %s: %w", neuronAddr, input.Name, field.label, err)
+		}
+		*field.dst = expr
+	}
+	return compiled, nil
+}
+
+func compileNeuronEmitAttrs(neuronAddr string, emit lang.PlanNeuronEmit) (map[string]hclsyntax.Expression, error) {
+	attrs := make(map[string]hclsyntax.Expression, len(emit.Attrs))
+	for _, name := range sortedMapKeys(emit.Attrs) {
+		if strings.TrimSpace(emit.Attrs[name]) == "" {
+			continue
+		}
+		expr, err := parseExpression(emit.Attrs[name])
+		if err != nil {
+			return nil, fmt.Errorf("neuron %q emit %q attr %q: %w", neuronAddr, emit.Name, name, err)
+		}
+		attrs[name] = expr
+	}
+	return attrs, nil
 }
 
 func compileRetireRule(node lang.PlanRetireRule) (compiledRetireRule, error) {
@@ -2019,6 +2106,10 @@ func splitJudgeAddress(addr string) (string, string, bool) {
 func (e *ExprEvaluator) selfKeyValue(ctx EvalContext) (cty.Value, error) {
 	gate := e.findGate(ctx.BoundGate)
 	numeric := gate != nil && gate.node.KeyBy == lang.KeyTypeNumber
+	if !numeric && strings.TrimSpace(ctx.BoundGate) != "" {
+		neuron := e.findNeuron(ctx.BoundGate)
+		numeric = neuron != nil && neuron.node.KeyBy == lang.KeyTypeNumber
+	}
 	if ctx.SelfKey == "" {
 		if numeric {
 			return cty.NullVal(cty.Number), nil
@@ -2030,7 +2121,7 @@ func (e *ExprEvaluator) selfKeyValue(ctx EvalContext) (cty.Value, error) {
 	}
 	parsed, err := cty.ParseNumberVal(ctx.SelfKey)
 	if err != nil {
-		return cty.NilVal, fmt.Errorf("replay: numeric gate key %q: %w", ctx.SelfKey, err)
+		return cty.NilVal, fmt.Errorf("replay: numeric key %q: %w", ctx.SelfKey, err)
 	}
 	return parsed, nil
 }
@@ -3033,6 +3124,145 @@ func (e *ExprEvaluator) EvalJudgeAttrs(judgeAddr string, ctx EvalContext) (map[s
 		out[name] = goVal
 	}
 	return out, nil
+}
+
+// EvalNeuronInput evaluates one neuron input against the current evaluation context.
+// matched is false when the optional when predicate does not hold.
+func (e *ExprEvaluator) EvalNeuronInput(neuronAddr, inputName string, ctx EvalContext) (key string, weight float64, evidenceKey string, matched bool, err error) {
+	neuron := e.findNeuron(neuronAddr)
+	if neuron == nil {
+		return "", 0, "", false, fmt.Errorf("replay: unknown neuron %q", neuronAddr)
+	}
+	input, ok := neuron.inputs[inputName]
+	if !ok {
+		return "", 0, "", false, fmt.Errorf("replay: neuron %q has no input %q", neuronAddr, inputName)
+	}
+	if strings.TrimSpace(ctx.BoundGate) == "" {
+		ctx.BoundGate = neuron.node.Address
+		if ctx.BoundGate == "" {
+			ctx.BoundGate = neuronAddr
+		}
+	}
+	ctx = e.withGateDefs(ctx)
+	hclCtx, err := e.buildHCLContext(ctx)
+	if err != nil {
+		return "", 0, "", false, err
+	}
+	if input.whenExpr != nil {
+		tri, evalErr := EvalTriBool(input.whenExpr, hclCtx, ctx)
+		if evalErr != nil {
+			return "", 0, "", false, fmt.Errorf("replay: neuron %q input %q when: %w", neuronAddr, inputName, evalErr)
+		}
+		if tri != gatedomain.TriTrue {
+			return "", 0, "", false, nil
+		}
+	}
+	if input.keyExpr == nil {
+		key = ctx.SelfKey
+	} else {
+		key, err = evalNeuronKey(input.keyExpr, hclCtx, ctx)
+		if err != nil {
+			return "", 0, "", false, fmt.Errorf("replay: neuron %q input %q key: %w", neuronAddr, inputName, err)
+		}
+	}
+	if input.scoreExpr == nil {
+		return "", 0, "", false, fmt.Errorf("replay: neuron %q input %q has no score expression", neuronAddr, inputName)
+	}
+	weight, err = evalNeuronFloat(input.scoreExpr, hclCtx, ctx)
+	if err != nil {
+		return "", 0, "", false, fmt.Errorf("replay: neuron %q input %q score: %w", neuronAddr, inputName, err)
+	}
+	if input.evidenceKeyExpr != nil {
+		evidenceKey, err = evalNeuronKey(input.evidenceKeyExpr, hclCtx, ctx)
+		if err != nil {
+			return "", 0, "", false, fmt.Errorf("replay: neuron %q input %q evidence_key: %w", neuronAddr, inputName, err)
+		}
+	}
+	return key, weight, evidenceKey, true, nil
+}
+
+// EvalNeuronEmitAttrs evaluates all emit attributes in deterministic key order.
+func (e *ExprEvaluator) EvalNeuronEmitAttrs(neuronAddr, emitName string, ctx EvalContext) (map[string]any, error) {
+	neuron := e.findNeuron(neuronAddr)
+	if neuron == nil {
+		return nil, fmt.Errorf("replay: unknown neuron %q", neuronAddr)
+	}
+	attrs, ok := neuron.emits[emitName]
+	if !ok {
+		return nil, fmt.Errorf("replay: neuron %q has no emit %q", neuronAddr, emitName)
+	}
+	if strings.TrimSpace(ctx.BoundGate) == "" {
+		ctx.BoundGate = neuron.node.Address
+		if ctx.BoundGate == "" {
+			ctx.BoundGate = neuronAddr
+		}
+	}
+	ctx = e.withGateDefs(ctx)
+	hclCtx, err := e.buildHCLContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(attrs))
+	for _, name := range sortedMapKeys(attrs) {
+		val, evalErr := evalValue(attrs[name], hclCtx, ctx)
+		if evalErr != nil {
+			return nil, fmt.Errorf("replay: neuron %q emit %q attr %q: %w", neuronAddr, emitName, name, evalErr)
+		}
+		goVal, convErr := ctyToGo(val)
+		if convErr != nil {
+			return nil, fmt.Errorf("replay: neuron %q emit %q attr %q: %w", neuronAddr, emitName, name, convErr)
+		}
+		out[name] = goVal
+	}
+	return out, nil
+}
+
+func (e *ExprEvaluator) findNeuron(addr string) *compiledNeuron {
+	if neuron := e.neurons[addr]; neuron != nil {
+		return neuron
+	}
+	name := strings.TrimSpace(addr)
+	if !strings.HasPrefix(name, "neuron.") {
+		name = "neuron." + name
+	}
+	return e.neurons[name]
+}
+
+func evalNeuronKey(expr hclsyntax.Expression, hclCtx *hcl.EvalContext, ctx EvalContext) (string, error) {
+	val, err := evalValue(expr, hclCtx, ctx)
+	if err != nil {
+		return "", err
+	}
+	if !val.IsKnown() || val.IsNull() {
+		return "", errors.New("expression evaluated to null or unknown")
+	}
+	switch val.Type() {
+	case cty.String:
+		key := val.AsString()
+		if strings.TrimSpace(key) == "" {
+			return "", errors.New("key must not be blank")
+		}
+		return key, nil
+	case cty.Number:
+		return numberToKey(val)
+	default:
+		return "", fmt.Errorf("key has unsupported type %s", val.Type().FriendlyName())
+	}
+}
+
+func evalNeuronFloat(expr hclsyntax.Expression, hclCtx *hcl.EvalContext, ctx EvalContext) (float64, error) {
+	val, err := evalValue(expr, hclCtx, ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !val.IsKnown() || val.IsNull() {
+		return 0, errors.New("expression evaluated to null or unknown")
+	}
+	if val.Type() != cty.Number {
+		return 0, fmt.Errorf("expression is not a number (%s)", val.Type().FriendlyName())
+	}
+	weight, _ := val.AsBigFloat().Float64()
+	return weight, nil
 }
 
 // EvalRetireWhen evaluates a retire rule predicate.

@@ -141,6 +141,7 @@ func (e *Engine) SleepUnit(ctx context.Context, unitID, _ string) error {
 	if unit != nil {
 		unit.setLifecycleStatus(store.UnitStatusDormant)
 	}
+	e.syncRouterUnitStatus(unitID, store.UnitStatusDormant)
 	return nil
 }
 
@@ -167,6 +168,7 @@ func (e *Engine) WakeUnit(ctx context.Context, unitID, _ string) error {
 	}
 	switch record.Status {
 	case store.UnitStatusActive:
+		e.syncRouterUnitStatus(unitID, store.UnitStatusActive)
 		return nil
 	case store.UnitStatusArchived, store.UnitStatusResolved:
 		return ErrUnitArchived
@@ -200,6 +202,7 @@ func (e *Engine) WakeUnit(ctx context.Context, unitID, _ string) error {
 		return errors.Join(err, e.rollbackWake(ctx, unitID, started, restored))
 	}
 	unit.setLifecycleStatus(store.UnitStatusActive)
+	e.syncRouterUnitStatus(unitID, store.UnitStatusActive)
 	return nil
 }
 
@@ -259,6 +262,7 @@ func (e *Engine) ResolveUnit(ctx context.Context, unitID, reason string) error {
 		return errors.Join(fmt.Errorf("engine: resolve unit %q: %w", unitID, err), runtime.restore(ctx, unitID))
 	}
 	e.completeResolveRuntime(unitID, runtime.unit)
+	e.syncRouterUnitStatus(unitID, store.UnitStatusResolved)
 	return nil
 }
 
@@ -356,6 +360,7 @@ func (e *Engine) finishResolvedUnit(ctx context.Context, unitID string, record s
 		return errors.Join(errs...)
 	}
 	e.completeResolveRuntime(unitID, unit)
+	e.syncRouterUnitStatus(unitID, store.UnitStatusResolved)
 	return nil
 }
 
@@ -600,6 +605,7 @@ func (e *Engine) removeFrozenTimeout(ctx context.Context, actorID string) error 
 
 func (e *Engine) revokeResolvedUnitActorsByRecord(ctx context.Context, unitID string, record store.UnitRecord) []error {
 	var errs []error
+	errs = append(errs, e.revokeUnitNeurons(ctx, &loadedUnit{unitID: unitID, record: record})...)
 	revokeEpoch := record.AuthzEpoch + 1
 	if revokeEpoch <= 1 {
 		revokeEpoch = 2
