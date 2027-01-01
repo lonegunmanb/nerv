@@ -45,3 +45,8 @@ This repository implements **`nerv`** (`github.com/lonegunmanb/nerv`) — The Ma
 - **Test-Pyramid Discipline**:
   - Keep unit, lattice-permutation (`ReplayHarness`), and contract tests in-process (`FakeActionRunner`, `MemHarness`, `httptest.ResponseRecorder`, `t.Parallel()`).
   - Reserve heavy I/O / real-SQLite / integration tests for `//go:build integration` or a small number of crisp E2E wiring smoke tests, and put throughput/scale benchmarks in `Benchmark*`.
+
+## 6. WebUI Container Development & Build Checks
+
+- **Reuse a Shared Host npm Cache**: When running repeated WebUI development tasks (`npm install`, `npm run typecheck`, `npm run test`, `npm run build`, `npm run build:check`) inside containers, mount a shared host npm cache and point `NPM_CONFIG_CACHE` at it (for example `-v "$HOME/.npm:/root/.npm" -e NPM_CONFIG_CACHE=/root/.npm`) so dependency downloads are reused between container runs.
+- **Zero-Mutation Build Validation**: Use `npm run build:check` in `web/` to run a full Vite production build into a temporary directory without touching Git-tracked `internal/webui/dist/`. Use `npm run build` only when intentionally updating the committed WebUI bundle.

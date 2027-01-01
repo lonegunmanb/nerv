@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:check": "node -e \"const {spawnSync}=require('node:child_process');const {existsSync,mkdtempSync,rmSync}=require('node:fs');const {tmpdir}=require('node:os');const {dirname,join}=require('node:path');const vite=join(dirname(require.resolve('vite/package.json')),'bin/vite.js');const dir=mkdtempSync(join(tmpdir(),'nerv-webui-build-'));let status=1;try{const run=spawnSync(process.execPath,[vite,'build'],{env:{...process.env,WEBUI_OUT_DIR:dir},stdio:'inherit'});status=run.status??1;if(status===0&&!existsSync(join(dir,'index.html'))){console.error('build:check failed: Vite did not emit index.html into '+dir);status=1}}finally{rmSync(dir,{recursive:true,force:true})}process.exit(status)\"",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run"
   },
