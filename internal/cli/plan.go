@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/nerv/internal/lang"
@@ -32,6 +33,7 @@ func newPlanCmd(opts Options) *cobra.Command {
 	cmd.Flags().String("out", "", "Path to the output plan archive")
 	cmd.Flags().Bool("nib", false, "Allow rules requiring the nib adapter")
 	cmd.Flags().Bool("json", false, "Write JSON output")
+	cmd.Flags().String("state-dir", "", "Directory containing module lockfile and cache (default <dir>/.nerv)")
 	_ = cmd.MarkFlagRequired("out")
 	return cmd
 }
@@ -53,11 +55,18 @@ func runPlan(cmd *cobra.Command, args []string, opts Options) error {
 	if err != nil {
 		return &ExitError{Code: ExitRuntimeError, Err: err}
 	}
+	stateDir, err := cmd.Flags().GetString("state-dir")
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if stateDir == "" {
+		stateDir = filepath.Join(dir, ".nerv")
+	}
 	reg := opts.Registry
 	if reg == nil {
 		reg = DefaultStep1Registry()
 	}
-	plan, diags, err := lang.CompileDir(cmd.Context(), dir, reg, lang.ValidateOptions{NibEnabled: nib})
+	plan, diags, err := lang.CompileDir(cmd.Context(), dir, reg, buildValidateOptions(dir, stateDir, nib))
 	if err != nil {
 		if errors.Is(err, lang.ErrNoConfigFiles) {
 			return &ExitError{Code: ExitUsageOrValidationError, Err: err}

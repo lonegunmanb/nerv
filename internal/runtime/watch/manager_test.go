@@ -2432,3 +2432,48 @@ func assertLoadPaths(t *testing.T, loader *loaderSpy, want ...string) {
 		t.Fatalf("load paths = %q, want %q", got, want)
 	}
 }
+
+// moduleResolverSpy supplies an offline snapshot and records compilation attempts independently of the loader.
+type moduleResolverSpy struct {
+	base    string
+	calls   []string
+	failure error
+}
+
+func (s *moduleResolverSpy) Resolve(ctx context.Context, _ string, raw string) (lang.ResolvedModule, error) {
+	s.calls = append(s.calls, raw)
+	if s.failure != nil {
+		return lang.ResolvedModule{}, s.failure
+	}
+	return (lang.LocalModuleResolver{AllowedRoot: s.base}).Resolve(ctx, s.base, "./installed")
+}
+
+func TestWatchModuleResolver(t *testing.T) {
+	const raw = "git::https://modules.example.invalid/team/watch.git?ref=stable"
+	const child = `output "marker" { value = "watch-offline" }` + "\n"
+	f := newFixture(t)
+	path := f.source(t, "watch.nerv.hcl", `module "remote" { source = "`+raw+`" }`+"\n")
+	writeFile(t, filepath.Join(f.inputs, "installed", "child.nerv.hcl"), child)
+	resolver := &moduleResolverSpy{base: f.inputs}
+	opts := watch.ManagerOptions{RootDir: f.root, Units: f.units, Registry: f.registry, ModuleResolver: resolver}
+	entry, err := newManager(t, opts).Add(t.Context(), path, "remote")
+	t.Logf("watch add: %+v, %v", entry, err)
+	must(t, err)
+	if !slices.Equal(resolver.calls, []string{raw}) || entry.PlanRevision == "" {
+		t.Fatalf("add: %+v; calls: %v", entry, resolver.calls)
+	}
+	loader := &loaderSpy{}
+	opts.Loader = loader
+	resolver.failure = errors.New("fixture cache digest changed")
+	mgr := newManager(t, opts)
+	if _, err := mgr.SyncActive(t.Context()); err == nil || !strings.Contains(err.Error(), resolver.failure.Error()) || len(loader.calls()) != 0 {
+		t.Fatalf("sync on corrupt cache: %v, loads=%v", err, loader.calls())
+	}
+	resolver.failure = nil
+	_, err = mgr.SyncActive(t.Context())
+	must(t, err)
+	calls := loader.calls()
+	if !slices.Equal(resolver.calls, []string{raw, raw, raw}) || len(calls) != 1 || calls[0].plan == nil || calls[0].plan.PlanRevision != entry.PlanRevision || !slices.ContainsFunc(calls[0].plan.ExpandedSourceFiles, func(f lang.PlanSourceFile) bool { return f.Content == child }) {
+		t.Fatalf("retry did not load the original expanded plan: resolver=%v, loads=%v", resolver.calls, calls)
+	}
+}

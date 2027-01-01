@@ -12,6 +12,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/lang/modfetch"
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
@@ -38,6 +39,7 @@ func (e *ExitError) Error() string { return e.Err.Error() }
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type Options struct {
+	ModuleFetcher modfetch.RemoteFetcher
 	Version       string
 	Registry      *lang.SchemaRegistry
 	Runner        spi.ActionRunner
@@ -61,8 +63,15 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
+	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newInitCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
 	return cmd
+}
+
+func buildValidateOptions(baseDir, stateDir string, nib bool) lang.ValidateOptions {
+	return lang.ValidateOptions{
+		NibEnabled:     nib,
+		ModuleResolver: modfetch.NewLockedModuleResolver(baseDir, stateDir),
+	}
 }
 
 // DefaultStoreRegistry returns a fresh registry with the built-in storage
