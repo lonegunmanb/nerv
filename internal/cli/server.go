@@ -20,13 +20,20 @@ import (
 	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/internal/authz"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/policy"
+	"github.com/lonegunmanb/nerv/internal/protocol"
+	"github.com/lonegunmanb/nerv/internal/replay"
 	"github.com/lonegunmanb/nerv/internal/runtime/engine"
+	"github.com/lonegunmanb/nerv/internal/runtime/judgepool"
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
+	"github.com/lonegunmanb/nerv/internal/runtime/shadow"
 	"github.com/lonegunmanb/nerv/internal/runtime/watch"
 	"github.com/lonegunmanb/nerv/internal/server"
+	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
 	"github.com/lonegunmanb/nerv/internal/webui"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
+	"github.com/lonegunmanb/nerv/providers/typesafe"
 	"github.com/spf13/cobra"
 )
 
@@ -36,6 +43,9 @@ const (
 	shutdownBudget       = 10 * time.Second
 	actionRouteActorType = "action_route"
 	actionRouteStateKey  = "route"
+	defaultJudgeWorkers  = 8
+	defaultJudgeTimeout  = 30 * time.Second
+	defaultJudgeCache    = 1024
 )
 
 func newServerCmd(opts Options) *cobra.Command {
@@ -80,13 +90,17 @@ type serverConfig struct {
 }
 
 type serverRuntime struct {
-	engine     *engine.Engine
-	watchMgr   *watch.Manager
-	collectors *local.LocalCollectorHost
-	loader     *planAwareUnitLoader
-	schemas    *lang.SchemaRegistry
-	retireMu   sync.RWMutex
-	retireHook func(context.Context, string, string)
+	engine      *engine.Engine
+	watchMgr    *watch.Manager
+	collectors  *local.LocalCollectorHost
+	loader      *planAwareUnitLoader
+	schemas     *lang.SchemaRegistry
+	judgePool   *judgepool.Pool
+	shadowPool  *judgepool.Pool
+	shadowRec   *shadow.Recorder
+	shadowCoord *shadowCoordinator
+	retireMu    sync.RWMutex
+	retireHook  func(context.Context, string, string)
 }
 
 func (r *serverRuntime) setRetireHook(hook func(context.Context, string, string)) {
@@ -361,6 +375,7 @@ func newHTTPServer(cfg serverConfig, opts Options, st store.Store, runtime *serv
 		Store:      st,
 		Observer:   runtime.engine,
 		Mover:      runtime.watchMgr,
+		Shadow:     runtime.shadowRec,
 		DBDriver:   cfg.driver,
 		StaticFS:   staticFS,
 		Auth: server.AuthConfig{
@@ -432,9 +447,15 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 	if err != nil {
 		return nil, err
 	}
+	judgePool, shadowPool, err := newJudgePools(components.deps.Now)
+	if err != nil {
+		return nil, err
+	}
+	shadowRec := shadow.NewRecorder(st)
 
 	rt := &serverRuntime{}
 	var watchMgr *watch.Manager
+	var loader *planAwareUnitLoader
 	eng, err := engine.NewEngine(engine.EngineConfig{
 		Store:                st,
 		Blobs:                components.blobs,
@@ -442,6 +463,14 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		Runner:               components.runner,
 		ReminderPollInterval: cfg.reminderInterval,
 		Now:                  components.deps.Now,
+		JudgePool:            judgePool,
+		EgressPolicy:         policy.EgressPolicy{},
+		JudgeResolver: func(unitID, judgeAddr, provider, judgeType string) (engine.JudgeBinding, bool) {
+			if loader == nil {
+				return engine.JudgeBinding{}, false
+			}
+			return loader.ResolveJudge(unitID, judgeAddr, provider, judgeType)
+		},
 		OnUnitRetired: func(retireCtx context.Context, unitID, reason string) error {
 			rt.publishRetired(retireCtx, unitID, reason)
 			if unitID == staticUnitID || watchMgr == nil {
@@ -451,16 +480,11 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		},
 	})
 	if err != nil {
+		_ = judgePool.Close(context.Background())
+		_ = shadowPool.Close(context.Background())
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	loader := &planAwareUnitLoader{
-		engine:    eng,
-		bridge:    components.bridge,
-		store:     st,
-		providers: components.providers,
-		deps:      components.deps,
-		now:       components.deps.Now,
-	}
+	loader = newPlanAwareUnitLoader(st, components, eng, judgePool, shadowPool, shadowRec)
 	moduleRoot := cfg.configDir
 	if moduleRoot == "" {
 		moduleRoot = "."
@@ -476,6 +500,8 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		Now:            components.deps.Now,
 	})
 	if err != nil {
+		_ = judgePool.Close(context.Background())
+		_ = shadowPool.Close(context.Background())
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	rt.engine = eng
@@ -483,7 +509,58 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 	rt.collectors = components.collectors
 	rt.loader = loader
 	rt.schemas = components.schemas
+	rt.judgePool = judgePool
+	rt.shadowPool = shadowPool
+	rt.shadowRec = shadowRec
+	rt.shadowCoord = loader.shadow
 	return rt, nil
+}
+
+func newJudgePools(now func() time.Time) (*judgepool.Pool, *judgepool.Pool, error) {
+	judgePool, err := judgepool.NewPool(judgepool.PoolConfig{
+		MaxConcurrency: defaultJudgeWorkers,
+		DefaultTimeout: defaultJudgeTimeout,
+		CacheSize:      0,
+		Now:            now,
+	})
+	if err != nil {
+		return nil, nil, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: create judge pool: %w", err)}
+	}
+	shadowPool, err := judgepool.NewPool(judgepool.PoolConfig{
+		MaxConcurrency: defaultJudgeWorkers,
+		DefaultTimeout: defaultJudgeTimeout,
+		CacheSize:      0,
+		Now:            now,
+	})
+	if err != nil {
+		_ = judgePool.Close(context.Background())
+		return nil, nil, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: create shadow judge pool: %w", err)}
+	}
+	return judgePool, shadowPool, nil
+}
+
+func newPlanAwareUnitLoader(st store.Store, components *serverComponents, eng *engine.Engine, judgePool, shadowPool *judgepool.Pool, shadowRec *shadow.Recorder) *planAwareUnitLoader {
+	loader := &planAwareUnitLoader{
+		engine:       eng,
+		bridge:       components.bridge,
+		store:        st,
+		providers:    components.providers,
+		deps:         components.deps,
+		now:          components.deps.Now,
+		generations:  make(map[judgeGenerationKey]*judgeGeneration),
+		plans:        make(map[unitPlanKey]*lang.CompiledPlan),
+		planEvals:    make(map[unitPlanKey]*replay.ExprEvaluator),
+		legacyRev:    make(map[string]string),
+		judgePool:    judgePool,
+		shadowPool:   shadowPool,
+		shadowRec:    shadowRec,
+		egressPolicy: policy.EgressPolicy{},
+	}
+	loader.shadow = newShadowCoordinator(loader, shadowPool, shadowRec, loader.now)
+	if components != nil && components.bridge != nil {
+		components.bridge.setPollObserver(loader.observePoll)
+	}
+	return loader
 }
 
 func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serverComponents, error) {
@@ -594,6 +671,21 @@ func shutdownServer(runtime *serverRuntime, st store.Store, srv *server.Server) 
 	if err := runtime.engine.Stop(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 		errs = append(errs, err)
 	}
+	if runtime.shadowCoord != nil {
+		if err := runtime.shadowCoord.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	}
+	if runtime.judgePool != nil {
+		if err := runtime.judgePool.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	}
+	if runtime.shadowPool != nil {
+		if err := runtime.shadowPool.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, err)
+		}
+	}
 	if err := runtime.collectors.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
 		errs = append(errs, err)
 	}
@@ -646,6 +738,8 @@ type pluginActionBridge struct {
 	opUnits       map[string]string
 	opOrder       []string
 	opCapacity    int
+	observerMu    sync.RWMutex
+	pollObserver  func(unitID, collectorID string, events []protocol.EventEnvelope)
 }
 
 func newPluginActionBridge() *pluginActionBridge {
@@ -669,6 +763,18 @@ func (b *pluginActionBridge) setStore(st store.Store) {
 	defer b.mu.Unlock()
 	b.store = st
 	b.hydrated = false
+}
+
+func (b *pluginActionBridge) setPollObserver(observer func(unitID, collectorID string, events []protocol.EventEnvelope)) {
+	b.observerMu.Lock()
+	b.pollObserver = observer
+	b.observerMu.Unlock()
+}
+
+func (b *pluginActionBridge) pollObserverSnapshot() func(unitID, collectorID string, events []protocol.EventEnvelope) {
+	b.observerMu.RLock()
+	defer b.observerMu.RUnlock()
+	return b.pollObserver
 }
 
 func (b *pluginActionBridge) setRouteRuntime(providers *plugin.Registry, deps plugin.ProviderDeps) {
@@ -1132,6 +1238,9 @@ func (b *pluginActionBridge) unitIDForOperation(operationID string) string {
 	if !ok {
 		return ""
 	}
+	if isSyntheticJudgeTail(tail) {
+		return ""
+	}
 	return decodeTriggerUnitID(tail, b.knownUnitIDs())
 }
 
@@ -1162,12 +1271,48 @@ func (b *pluginActionBridge) unitIDForExecute(req plugin.ActionRequest) string {
 	if !ok {
 		return ""
 	}
+	decodeTail := tail
+	triggerKey := tail
 	if key := req.Causal.ResourceKey; key != "" {
 		if rest, found := strings.CutPrefix(tail, key+":"); found {
-			return decodeTriggerUnitID(":"+rest, b.knownUnitIDs())
+			decodeTail = ":" + rest
+			triggerKey = rest
 		}
 	}
-	return decodeTriggerUnitID(tail, b.knownUnitIDs())
+	if isJudgeCompletionTrigger(triggerKey) || (triggerKey == tail && isSyntheticJudgeTail(tail)) {
+		return ""
+	}
+	return decodeTriggerUnitID(decodeTail, b.knownUnitIDs())
+}
+
+// isJudgeCompletionTrigger identifies the synthetic signal emitted by the
+// engine's Speed 1 judge completion path. Its event ID embeds the hashed judge
+// operation rather than a unit ID, so structural trigger decoding cannot
+// recover the owning unit.
+func isJudgeCompletionTrigger(triggerKey string) bool {
+	return strings.HasPrefix(triggerKey, "signal:judge.completed:judge:")
+}
+
+func isSyntheticJudgeTail(tail string) bool {
+	return isJudgeCompletionTrigger(tail) || strings.Contains(tail, ":signal:judge.completed:judge:")
+}
+
+func isSyntheticJudgeOperation(operationID string) bool {
+	tail, ok := operationTriggerTail(operationID)
+	return ok && isSyntheticJudgeTail(tail)
+}
+
+func isSyntheticJudgeExecute(req plugin.ActionRequest) bool {
+	tail, ok := operationTriggerTail(req.Causal.OperationID)
+	if !ok {
+		return false
+	}
+	if key := req.Causal.ResourceKey; key != "" {
+		if rest, found := strings.CutPrefix(tail, key+":"); found {
+			return isJudgeCompletionTrigger(rest)
+		}
+	}
+	return isSyntheticJudgeTail(tail)
 }
 
 // decodeTriggerUnitID extracts the unit ID from the structural trigger portion
@@ -1517,10 +1662,16 @@ type pluginActionRouter struct {
 func (r *pluginActionRouter) Execute(ctx context.Context, req plugin.ActionRequest) (plugin.ActionReceipt, error) {
 	originalOperationID := req.Causal.OperationID
 	unitID := r.bridge.unitIDForExecute(req)
-	entry, err := r.resolveExecute(req, unitID)
+	if isSyntheticJudgeExecute(req) {
+		if owner := r.bridge.lookupOperationUnit(originalOperationID); owner != "" {
+			unitID = owner
+		}
+	}
+	entry, err := r.resolveExecute(ctx, req, unitID)
 	if err != nil {
 		return plugin.ActionReceipt{}, err
 	}
+	unitID = entry.key.UnitID
 	r.bridge.rememberOperationUnit(originalOperationID, unitID)
 	r.bridge.rememberOperation(originalOperationID, entry.handler)
 	if err := r.bridge.persistActionRoute(ctx, originalOperationID, durableActionRoute{
@@ -1579,6 +1730,9 @@ func (r *pluginActionRouter) Reconcile(ctx context.Context, operationID, remoteR
 	} else if found {
 		return run(handler, route.UnitID, true)
 	}
+	if isSyntheticJudgeOperation(operationID) {
+		return plugin.ActionReceipt{}, local.ErrHandlerNotRegistered
+	}
 	if unitErr != nil {
 		return plugin.ActionReceipt{}, unitErr
 	}
@@ -1613,7 +1767,7 @@ func markerSafeOperationID(operationID string) string {
 	return "op:" + hex.EncodeToString(sum[:])
 }
 
-func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID string) (cachedActionHandler, error) {
+func (r *pluginActionRouter) resolveExecute(ctx context.Context, req plugin.ActionRequest, unitID string) (cachedActionHandler, error) {
 	nodeAddress := nodeAddressFromOperationID(req.Causal.OperationID)
 	key := actionHandlerKey{
 		UnitID:       unitID,
@@ -1625,6 +1779,12 @@ func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID str
 	if handler, ok := r.bridge.lookupExact(key); ok {
 		return r.bridge.handlerEntry(key, handler), nil
 	}
+	if isSyntheticJudgeExecute(req) {
+		if unitID != "" {
+			return cachedActionHandler{}, local.ErrHandlerNotRegistered
+		}
+		return r.resolveJudgeCompletionExecute(ctx, req, nodeAddress)
+	}
 	candidates := r.bridge.candidates(candidateQuery{
 		UnitID:       unitID,
 		Provider:     r.provider,
@@ -1635,7 +1795,99 @@ func (r *pluginActionRouter) resolveExecute(req plugin.ActionRequest, unitID str
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
+	if len(candidates) > 1 && unitID == "" {
+		if owner := r.bridge.operationUnitFromReflexState(ctx, req, candidates); owner != "" {
+			for _, candidate := range candidates {
+				if candidate.key.UnitID == owner {
+					return candidate, nil
+				}
+			}
+		}
+	}
 	return cachedActionHandler{}, local.ErrHandlerNotRegistered
+}
+
+func (r *pluginActionRouter) resolveJudgeCompletionExecute(ctx context.Context, req plugin.ActionRequest, nodeAddress string) (cachedActionHandler, error) {
+	planRevision := req.Causal.PlanRevision
+	if planRevision == "" {
+		if parsed, _, ok := parseReflexOperationID(req.Causal.OperationID); ok {
+			planRevision = parsed
+		}
+	}
+	raw := r.bridge.candidates(candidateQuery{
+		Provider:     r.provider,
+		ActionType:   r.actionType,
+		PlanRevision: planRevision,
+		NodeAddress:  nodeAddress,
+	})
+	exact := make([]cachedActionHandler, 0, len(raw))
+	for _, candidate := range raw {
+		if candidate.key.PlanRevision == planRevision && candidate.key.NodeAddress == nodeAddress {
+			exact = append(exact, candidate)
+		}
+	}
+	if len(exact) == 0 {
+		return cachedActionHandler{}, local.ErrHandlerNotRegistered
+	}
+	if len(exact) == 1 {
+		return exact[0], nil
+	}
+	if owner := r.bridge.operationUnitFromReflexState(ctx, req, exact); owner != "" {
+		for _, candidate := range exact {
+			if candidate.key.UnitID == owner {
+				return candidate, nil
+			}
+		}
+	}
+	return cachedActionHandler{}, local.ErrHandlerNotRegistered
+}
+
+// operationUnitFromReflexState disambiguates identical plans across loaded
+// units by checking which unit's persisted reflex actor owns the exact engine
+// operation. This keeps sibling handlers isolated even when their plan
+// revisions and node addresses match.
+func (b *pluginActionBridge) operationUnitFromReflexState(ctx context.Context, req plugin.ActionRequest, candidates []cachedActionHandler) string {
+	operationID := req.Causal.OperationID
+	planRevision, nodeAddress, ok := parseReflexOperationID(operationID)
+	if !ok {
+		return ""
+	}
+	prefix := "reflex:" + planRevision + ":" + nodeAddress + ":" + req.Causal.ResourceKey + ":"
+	triggerKey, ok := strings.CutPrefix(operationID, prefix)
+	if !ok || triggerKey == "" {
+		return ""
+	}
+	b.mu.RLock()
+	st := b.store
+	b.mu.RUnlock()
+	if st == nil {
+		return ""
+	}
+	actorKey := req.Causal.ResourceKey + "|" + triggerKey
+	owner := ""
+	for _, candidate := range candidates {
+		unitID := candidate.key.UnitID
+		if unitID == "" {
+			continue
+		}
+		actorID := fmt.Sprintf("%d:%s|%d:%s|%s", len(unitID), unitID, len(nodeAddress), nodeAddress, actorKey)
+		sm, err := st.StateManager("reflex", actorID)
+		if err != nil {
+			continue
+		}
+		var persisted reflexgen.PersistedReflexDomain
+		if err := sm.Get(ctx, reflexgen.KeyReflexDomainState, &persisted); err != nil {
+			continue
+		}
+		if persisted.State.OperationID != operationID {
+			continue
+		}
+		if owner != "" && owner != unitID {
+			return ""
+		}
+		owner = unitID
+	}
+	return owner
 }
 
 func (r *pluginActionRouter) operationKey(operationID, unitID string) (actionHandlerKey, bool) {
@@ -1680,12 +1932,39 @@ func parseReflexOperationID(operationID string) (planRevision, nodeAddress strin
 }
 
 type planAwareUnitLoader struct {
-	engine    *engine.Engine
-	bridge    *pluginActionBridge
-	store     store.Store
-	providers *plugin.Registry
-	deps      plugin.ProviderDeps
-	now       func() time.Time
+	engine       *engine.Engine
+	bridge       *pluginActionBridge
+	store        store.Store
+	providers    *plugin.Registry
+	deps         plugin.ProviderDeps
+	now          func() time.Time
+	judgesMu     sync.RWMutex
+	generations  map[judgeGenerationKey]*judgeGeneration
+	plansMu      sync.RWMutex
+	plans        map[unitPlanKey]*lang.CompiledPlan
+	planEvals    map[unitPlanKey]*replay.ExprEvaluator
+	legacyRev    map[string]string
+	judgePool    *judgepool.Pool
+	shadowPool   *judgepool.Pool
+	shadowRec    *shadow.Recorder
+	shadow       *shadowCoordinator
+	egressPolicy policy.EgressPolicy
+}
+
+type unitPlanKey struct {
+	UnitID       string
+	PlanRevision string
+}
+
+type judgeGenerationKey struct {
+	UnitID       string
+	PlanRevision string
+}
+
+type judgeGeneration struct {
+	UnitID       string
+	PlanRevision string
+	bindings     map[string]engine.JudgeBinding
 }
 
 var _ watch.UnitCutoverLoader = (*planAwareUnitLoader)(nil)
@@ -1703,13 +1982,27 @@ func (l *planAwareUnitLoader) LoadUnit(ctx context.Context, unitID, sourcePath s
 	if err != nil {
 		return err
 	}
+	fullPlan := clonePlanMetadata(plan)
+	judgeBindings, err := l.buildJudgeBindings(unitID, fullPlan)
+	if err != nil {
+		return err
+	}
+	if err := l.storePlan(unitID, fullPlan); err != nil {
+		return err
+	}
+	l.recordLegacyRevision(unitID, fullPlan.PlanRevision)
+	l.stageJudgeGeneration(unitID, fullPlan.PlanRevision, judgeBindings)
 	staged := l.bridge.stageUnit(binding)
 	defer l.bridge.discardStaged(staged)
+	pruneShadowJudges(plan)
 	sanitizePlanForRuntime(plan)
 	if err := l.engine.LoadUnit(ctx, unitID, sourcePath, plan); err != nil {
+		l.discardJudgeGeneration(unitID, fullPlan.PlanRevision)
+		l.discardPlan(unitID, fullPlan.PlanRevision)
 		return err
 	}
 	l.bridge.commitStaged(staged)
+	l.commitJudgeGeneration(unitID, fullPlan.PlanRevision)
 	return nil
 }
 
@@ -1721,14 +2014,27 @@ func (l *planAwareUnitLoader) CutoverUnit(ctx context.Context, unitID, sourcePat
 	if err != nil {
 		return err
 	}
+	fullPlan := clonePlanMetadata(plan)
+	judgeBindings, err := l.buildJudgeBindings(unitID, fullPlan)
+	if err != nil {
+		return err
+	}
+	if err := l.storePlan(unitID, fullPlan); err != nil {
+		return err
+	}
+	l.stageJudgeGeneration(unitID, fullPlan.PlanRevision, judgeBindings)
 	staged := l.bridge.stageUnit(binding)
 	defer l.bridge.discardStaged(staged)
+	pruneShadowJudges(plan)
 	sanitizePlanForRuntime(plan)
 	_, err = l.engine.CutoverUnit(ctx, unitID, sourcePath, plan)
 	if err != nil && !isCutoverCommitted(err) {
+		l.discardJudgeGeneration(unitID, fullPlan.PlanRevision)
+		l.discardPlan(unitID, fullPlan.PlanRevision)
 		return err
 	}
 	l.bridge.commitStaged(staged)
+	l.commitJudgeGeneration(unitID, fullPlan.PlanRevision)
 	return err
 }
 
@@ -1744,6 +2050,7 @@ func isCutoverCommitted(err error) bool {
 func (l *planAwareUnitLoader) UnloadUnit(ctx context.Context, unitID, reason string) error {
 	err := l.engine.UnloadUnit(ctx, unitID, reason)
 	l.bridge.forgetUnit(unitID)
+	l.forgetJudgeGeneration(unitID)
 	return err
 }
 
@@ -1767,8 +2074,19 @@ func (l *planAwareUnitLoader) cachePlanHandlers(unitID string, plan *lang.Compil
 	if err != nil {
 		return err
 	}
+	fullPlan := clonePlanMetadata(plan)
+	judgeBindings, err := l.buildJudgeBindings(unitID, fullPlan)
+	if err != nil {
+		return err
+	}
+	if err := l.storePlan(unitID, fullPlan); err != nil {
+		return err
+	}
+	l.stageJudgeGeneration(unitID, fullPlan.PlanRevision, judgeBindings)
+	pruneShadowJudges(plan)
 	staged := l.bridge.stageUnit(binding)
 	l.bridge.commitStaged(staged)
+	l.commitJudgeGeneration(unitID, fullPlan.PlanRevision)
 	return nil
 }
 
@@ -1822,6 +2140,1284 @@ func (l *planAwareUnitLoader) buildPlanBinding(unitID string, plan *lang.Compile
 		})
 	}
 	return &stagedUnitBinding{unitID: unitID, signals: signals, handlers: handlers}, nil
+}
+
+type judgeBindingKey struct {
+	UnitID    string
+	JudgeAddr string
+}
+
+type rawJudgeBinding struct {
+	node    lang.PlanExternalNode
+	binding engine.JudgeBinding
+}
+
+const (
+	shadowComparisonWriteTimeout  = 5 * time.Second
+	shadowGenerationLookupTimeout = 2 * time.Second
+	shadowPendingEventCapacity    = 1024
+)
+
+type judgeAnswerCache struct {
+	mu       sync.Mutex
+	capacity int
+	entries  map[string]protocol.JudgeResultEnvelope
+	order    []string
+}
+
+func newJudgeAnswerCache(capacity int) *judgeAnswerCache {
+	if capacity <= 0 {
+		capacity = defaultJudgeCache
+	}
+	return &judgeAnswerCache{
+		capacity: capacity,
+		entries:  make(map[string]protocol.JudgeResultEnvelope),
+		order:    make([]string, 0, min(capacity, defaultJudgeCache)),
+	}
+}
+
+func (c *judgeAnswerCache) get(key string) (protocol.JudgeResultEnvelope, bool) {
+	if c == nil {
+		return protocol.JudgeResultEnvelope{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	env, ok := c.entries[key]
+	return env, ok
+}
+
+func (c *judgeAnswerCache) put(key string, env protocol.JudgeResultEnvelope) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; !exists {
+		for len(c.order) >= c.capacity {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, oldest)
+		}
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = env.Clone()
+}
+
+type judgeCacheIdentity struct {
+	UnitID       string
+	JudgeAddr    string
+	PlanRevision string
+	Provider     string
+	JudgeType    string
+	Kind         spi.JudgeKind
+	Model        string
+	Execution    spi.ExecutionClass
+	TimeoutNS    int64
+	Text         string
+	Criteria     string
+	Options      []string
+	Questions    map[string]string
+}
+
+type cliJudgeEvaluator struct {
+	inner        spi.JudgeEvaluator
+	unitID       string
+	judgeAddr    string
+	planRevision string
+	cache        *judgeAnswerCache
+	now          func() time.Time
+	egressPolicy policy.EgressPolicy
+	coordinator  *shadowCoordinator
+}
+
+func (e *cliJudgeEvaluator) Kind() string {
+	if e == nil || e.inner == nil {
+		return ""
+	}
+	return e.inner.Kind()
+}
+
+func (e *cliJudgeEvaluator) Evaluate(ctx context.Context, req spi.JudgeRequest) (protocol.JudgeResultEnvelope, error) {
+	if e == nil || e.inner == nil {
+		return protocol.JudgeResultEnvelope{}, errors.New("cli: judge evaluator unavailable")
+	}
+	sanitized, err := sanitizeJudgeRequest(e.egressPolicy, req)
+	if err != nil {
+		return protocol.JudgeResultEnvelope{}, err
+	}
+	cacheKey, keyErr := judgeAnswerCacheKey(e.unitID, e.judgeAddr, e.planRevision, sanitized)
+	if keyErr == nil {
+		if cached, ok := e.cache.get(cacheKey); ok {
+			env := replayCachedJudgeEnvelope(sanitized, cached, e.now)
+			if e.coordinator != nil {
+				e.coordinator.observePrimary(e.unitID, e.planRevision, e.judgeAddr, sanitized, env)
+			}
+			return env, nil
+		}
+	}
+	env, evalErr := e.inner.Evaluate(ctx, sanitized)
+	if evalErr == nil && env.Outcome == protocol.JudgeOutcomeAnswered && keyErr == nil {
+		e.cache.put(cacheKey, env)
+	}
+	if evalErr == nil && e.coordinator != nil {
+		e.coordinator.observePrimary(e.unitID, e.planRevision, e.judgeAddr, sanitized, env)
+	}
+	return env, evalErr
+}
+
+func judgeAnswerCacheKey(unitID, judgeAddr, planRevision string, req spi.JudgeRequest) (string, error) {
+	identity := judgeCacheIdentity{
+		UnitID:       unitID,
+		JudgeAddr:    judgeAddr,
+		PlanRevision: planRevision,
+		Provider:     req.Provider,
+		JudgeType:    req.JudgeType,
+		Kind:         req.Kind,
+		Model:        req.Model,
+		Execution:    req.Execution,
+		TimeoutNS:    int64(req.Timeout),
+		Text:         req.Text,
+		Criteria:     req.Criteria,
+		Options:      req.Options,
+		Questions:    req.Questions,
+	}
+	encoded, err := json.Marshal(identity)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func replayCachedJudgeEnvelope(req spi.JudgeRequest, cached protocol.JudgeResultEnvelope, now func() time.Time) protocol.JudgeResultEnvelope {
+	observedAt := time.Now
+	if now != nil {
+		observedAt = now
+	}
+	out := protocol.JudgeResultEnvelope{
+		OperationID: req.OperationID,
+		Model:       req.Model,
+		Outcome:     cached.Outcome,
+		ObservedAt:  observedAt().UTC(),
+	}
+	if cached.Answer != nil {
+		cloned := cached.Answer.Clone()
+		out.Answer = &cloned
+	}
+	return out
+}
+
+func sanitizeJudgeRequest(egressPolicy policy.EgressPolicy, req spi.JudgeRequest) (spi.JudgeRequest, error) {
+	redactPolicy := policy.EgressPolicy{
+		MaxPayloadBytes:     1 << 30,
+		ExtraRedactPatterns: slices.Clone(egressPolicy.ExtraRedactPatterns),
+	}
+	redact := func(payload string) (string, error) {
+		decision, err := policy.EvaluateEgress(redactPolicy, policy.EgressRequest{
+			DirPath:             "/",
+			EffectiveVisibility: store.VisibilityPublic,
+			EndpointTrust:       policy.EndpointLocal,
+			Payload:             payload,
+		})
+		if err != nil {
+			return "", err
+		}
+		if !decision.Allowed {
+			return "", fmt.Errorf("cli: judge prompt redaction blocked: %s", decision.Reason)
+		}
+		return decision.RedactedPayload, nil
+	}
+	out := req
+	var err error
+	if out.Text, err = redact(req.Text); err != nil {
+		return spi.JudgeRequest{}, err
+	}
+	if out.Criteria, err = redact(req.Criteria); err != nil {
+		return spi.JudgeRequest{}, err
+	}
+	if req.Options != nil {
+		out.Options = make([]string, len(req.Options))
+		for i, option := range req.Options {
+			if out.Options[i], err = redact(option); err != nil {
+				return spi.JudgeRequest{}, err
+			}
+		}
+	}
+	if req.Questions != nil {
+		out.Questions = make(map[string]string, len(req.Questions))
+		keys := make([]string, 0, len(req.Questions))
+		for key := range req.Questions {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			if out.Questions[key], err = redact(req.Questions[key]); err != nil {
+				return spi.JudgeRequest{}, err
+			}
+		}
+	}
+	return out, nil
+}
+
+type shadowEventKey struct {
+	UnitID       string
+	PlanRevision string
+	PrimaryAddr  string
+	EventID      string
+	ResourceKey  string
+}
+
+type shadowResourceKey struct {
+	UnitID       string
+	PlanRevision string
+	PrimaryAddr  string
+	ResourceKey  string
+}
+
+type shadowJudgeSpec struct {
+	unitID        string
+	planRevision  string
+	primaryAddr   string
+	shadowAddr    string
+	request       spi.JudgeRequest
+	evaluator     spi.JudgeEvaluator
+	endpointTrust policy.EndpointTrust
+	endpointHost  string
+	seq           uint64
+	authzEpoch    uint64
+}
+
+type shadowCoordinator struct {
+	loader       *planAwareUnitLoader
+	pool         *judgepool.Pool
+	rec          *shadow.Recorder
+	egressPolicy policy.EgressPolicy
+	now          func() time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+
+	mu           sync.Mutex
+	closed       bool
+	wg           sync.WaitGroup
+	pending      map[shadowEventKey][]shadowJudgeSpec
+	pendingOrder []shadowEventKey
+	resourceSeq  map[shadowResourceKey]uint64
+}
+
+func newShadowCoordinator(loader *planAwareUnitLoader, pool *judgepool.Pool, rec *shadow.Recorder, now func() time.Time) *shadowCoordinator {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &shadowCoordinator{
+		loader:       loader,
+		pool:         pool,
+		rec:          rec,
+		egressPolicy: loader.egressPolicy,
+		now:          now,
+		ctx:          ctx,
+		cancel:       cancel,
+		pending:      make(map[shadowEventKey][]shadowJudgeSpec),
+		resourceSeq:  make(map[shadowResourceKey]uint64),
+	}
+}
+
+func (c *shadowCoordinator) Close(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		c.cancel()
+	}
+	c.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *planAwareUnitLoader) ResolveJudge(unitID, judgeAddr, provider, judgeType string) (engine.JudgeBinding, bool) {
+	if l == nil || l.store == nil {
+		return engine.JudgeBinding{}, false
+	}
+	lookupCtx, cancel := context.WithTimeout(context.Background(), shadowGenerationLookupTimeout)
+	defer cancel()
+	record, found, err := l.store.GetUnit(lookupCtx, unitID)
+	if err != nil || !found || record.Status != store.UnitStatusActive {
+		return engine.JudgeBinding{}, false
+	}
+	l.judgesMu.RLock()
+	defer l.judgesMu.RUnlock()
+	generation := l.generations[judgeGenerationKey{UnitID: unitID, PlanRevision: record.PlanRevision}]
+	if generation == nil {
+		return engine.JudgeBinding{}, false
+	}
+	binding, ok := generation.bindings[judgeAddr]
+	if !ok || binding.Evaluator == nil {
+		return engine.JudgeBinding{}, false
+	}
+	return binding, true
+}
+
+func (l *planAwareUnitLoader) storePlan(unitID string, plan *lang.CompiledPlan) error {
+	if l == nil || plan == nil {
+		return nil
+	}
+	evaluator, err := replay.NewExprEvaluator(plan)
+	if err != nil {
+		return fmt.Errorf("cli: compile judge expression plan %s: %w", plan.PlanRevision, err)
+	}
+	l.plansMu.Lock()
+	defer l.plansMu.Unlock()
+	if l.plans == nil {
+		l.plans = make(map[unitPlanKey]*lang.CompiledPlan)
+	}
+	if l.planEvals == nil {
+		l.planEvals = make(map[unitPlanKey]*replay.ExprEvaluator)
+	}
+	if l.legacyRev == nil {
+		l.legacyRev = make(map[string]string)
+	}
+	key := unitPlanKey{UnitID: unitID, PlanRevision: plan.PlanRevision}
+	l.plans[key] = plan
+	l.planEvals[key] = evaluator
+	return nil
+}
+
+func (l *planAwareUnitLoader) recordLegacyRevision(unitID, planRevision string) {
+	if l == nil {
+		return
+	}
+	l.plansMu.Lock()
+	defer l.plansMu.Unlock()
+	if l.legacyRev == nil {
+		l.legacyRev = make(map[string]string)
+	}
+	l.legacyRev[unitID] = planRevision
+}
+
+func (l *planAwareUnitLoader) discardPlan(unitID, planRevision string) {
+	if l == nil {
+		return
+	}
+	l.plansMu.Lock()
+	defer l.plansMu.Unlock()
+	key := unitPlanKey{UnitID: unitID, PlanRevision: planRevision}
+	delete(l.plans, key)
+	delete(l.planEvals, key)
+	if l.legacyRev[unitID] == planRevision {
+		delete(l.legacyRev, unitID)
+	}
+}
+
+func (l *planAwareUnitLoader) prunePlans(unitID, keepRevision string) {
+	if l == nil {
+		return
+	}
+	l.plansMu.Lock()
+	defer l.plansMu.Unlock()
+	for key := range l.plans {
+		if key.UnitID == unitID && key.PlanRevision != keepRevision {
+			delete(l.plans, key)
+			delete(l.planEvals, key)
+		}
+	}
+	if l.legacyRev != nil {
+		l.legacyRev[unitID] = keepRevision
+	}
+}
+
+func (l *planAwareUnitLoader) stageJudgeGeneration(unitID, planRevision string, bindings map[judgeBindingKey]engine.JudgeBinding) {
+	if l == nil {
+		return
+	}
+	generation := &judgeGeneration{
+		UnitID:       unitID,
+		PlanRevision: planRevision,
+		bindings:     make(map[string]engine.JudgeBinding, len(bindings)),
+	}
+	for key, binding := range bindings {
+		if key.UnitID == unitID {
+			generation.bindings[key.JudgeAddr] = binding
+		}
+	}
+	l.judgesMu.Lock()
+	if l.generations == nil {
+		l.generations = make(map[judgeGenerationKey]*judgeGeneration)
+	}
+	l.generations[judgeGenerationKey{UnitID: unitID, PlanRevision: planRevision}] = generation
+	l.judgesMu.Unlock()
+}
+
+func (l *planAwareUnitLoader) discardJudgeGeneration(unitID, planRevision string) {
+	if l == nil {
+		return
+	}
+	l.judgesMu.Lock()
+	delete(l.generations, judgeGenerationKey{UnitID: unitID, PlanRevision: planRevision})
+	l.judgesMu.Unlock()
+}
+
+func (l *planAwareUnitLoader) commitJudgeGeneration(unitID, planRevision string) {
+	if l == nil {
+		return
+	}
+	l.judgesMu.Lock()
+	for key := range l.generations {
+		if key.UnitID == unitID && key.PlanRevision != planRevision {
+			delete(l.generations, key)
+		}
+	}
+	l.judgesMu.Unlock()
+	l.prunePlans(unitID, planRevision)
+}
+
+func (l *planAwareUnitLoader) forgetJudgeGeneration(unitID string) {
+	if l == nil {
+		return
+	}
+	l.judgesMu.Lock()
+	for key := range l.generations {
+		if key.UnitID == unitID {
+			delete(l.generations, key)
+		}
+	}
+	l.judgesMu.Unlock()
+	l.plansMu.Lock()
+	for key := range l.plans {
+		if key.UnitID == unitID {
+			delete(l.plans, key)
+			delete(l.planEvals, key)
+		}
+	}
+	delete(l.legacyRev, unitID)
+	l.plansMu.Unlock()
+}
+
+func (l *planAwareUnitLoader) generationBinding(unitID, planRevision, judgeAddr string) (engine.JudgeBinding, bool) {
+	if l == nil {
+		return engine.JudgeBinding{}, false
+	}
+	l.judgesMu.RLock()
+	defer l.judgesMu.RUnlock()
+	generation := l.generations[judgeGenerationKey{UnitID: unitID, PlanRevision: planRevision}]
+	if generation == nil {
+		return engine.JudgeBinding{}, false
+	}
+	binding, ok := generation.bindings[judgeAddr]
+	if !ok || binding.Evaluator == nil {
+		return engine.JudgeBinding{}, false
+	}
+	return binding, true
+}
+
+func (l *planAwareUnitLoader) isGenerationCurrent(ctx context.Context, unitID, planRevision string, authzEpoch uint64) bool {
+	if l == nil {
+		return false
+	}
+	l.judgesMu.RLock()
+	_, exists := l.generations[judgeGenerationKey{UnitID: unitID, PlanRevision: planRevision}]
+	l.judgesMu.RUnlock()
+	if !exists {
+		return false
+	}
+	if l.store == nil {
+		return true
+	}
+	record, found, err := l.store.GetUnit(ctx, unitID)
+	if err != nil || !found || record.Status != store.UnitStatusActive {
+		return false
+	}
+	if record.PlanRevision != planRevision {
+		return false
+	}
+	recordEpoch := record.AuthzEpoch
+	if recordEpoch == 0 {
+		recordEpoch = 1
+	}
+	return authzEpoch == 0 || recordEpoch == authzEpoch
+}
+
+func (l *planAwareUnitLoader) planForCollector(unitID, collectorID string) (string, *lang.CompiledPlan, *replay.ExprEvaluator, bool) {
+	if l == nil {
+		return "", nil, nil, false
+	}
+	l.plansMu.RLock()
+	defer l.plansMu.RUnlock()
+	if legacyRev := l.legacyRev[unitID]; legacyRev != "" {
+		key := unitPlanKey{UnitID: unitID, PlanRevision: legacyRev}
+		if plan := l.plans[key]; plan != nil {
+			for _, signal := range plan.Signals {
+				if collectorID == engine.UnitCollectorID(unitID, signal.Address) {
+					return legacyRev, plan, l.planEvals[key], true
+				}
+			}
+		}
+	}
+	keys := make([]unitPlanKey, 0, len(l.plans))
+	for key := range l.plans {
+		if key.UnitID == unitID {
+			keys = append(keys, key)
+		}
+	}
+	slices.SortFunc(keys, func(a, b unitPlanKey) int {
+		return cmp.Compare(a.PlanRevision, b.PlanRevision)
+	})
+	for _, key := range keys {
+		plan := l.plans[key]
+		if plan == nil {
+			continue
+		}
+		for _, signal := range plan.Signals {
+			if collectorID == engine.CutoverCollectorID(unitID, signal.Address, key.PlanRevision) {
+				return key.PlanRevision, plan, l.planEvals[key], l.planEvals[key] != nil
+			}
+		}
+	}
+	return "", nil, nil, false
+}
+
+func (l *planAwareUnitLoader) observePoll(unitID, collectorID string, events []protocol.EventEnvelope) {
+	if l == nil || l.shadow == nil {
+		return
+	}
+	planRevision, plan, evaluator, ok := l.planForCollector(unitID, collectorID)
+	if !ok || plan == nil || evaluator == nil {
+		return
+	}
+	l.shadow.observeEvents(unitID, planRevision, plan, evaluator, events)
+}
+
+func (c *shadowCoordinator) observeEvents(unitID, planRevision string, plan *lang.CompiledPlan, evaluator *replay.ExprEvaluator, events []protocol.EventEnvelope) {
+	if c == nil || plan == nil || evaluator == nil {
+		return
+	}
+	shadowByPrimary := shadowJudgesByPrimary(plan.Judges)
+	if len(shadowByPrimary) == 0 {
+		return
+	}
+	for _, event := range events {
+		if c.ctx.Err() != nil {
+			return
+		}
+		c.observeEvent(unitID, planRevision, plan, evaluator, shadowByPrimary, event)
+	}
+}
+
+func shadowJudgesByPrimary(judges []lang.PlanExternalNode) map[string][]lang.PlanExternalNode {
+	out := make(map[string][]lang.PlanExternalNode)
+	for _, judge := range judges {
+		if judge.Shadow {
+			out[judge.ShadowOf] = append(out[judge.ShadowOf], judge)
+		}
+	}
+	return out
+}
+
+func (c *shadowCoordinator) observeEvent(unitID, planRevision string, plan *lang.CompiledPlan, evaluator *replay.ExprEvaluator, shadowByPrimary map[string][]lang.PlanExternalNode, event protocol.EventEnvelope) {
+	matched, attrs := evaluateEventJudges(plan, evaluator, event)
+	seqByPrimary := c.bumpPrimarySeqs(unitID, planRevision, shadowByPrimary, matched, event.ResourceKey)
+	for _, shadowNode := range plan.Judges {
+		if !shadowNode.Shadow || !matched[shadowNode.Address] || !matched[shadowNode.ShadowOf] {
+			continue
+		}
+		spec, ok := c.loader.shadowSpec(unitID, planRevision, plan, shadowNode, attrs[shadowNode.Address])
+		if !ok {
+			continue
+		}
+		spec.seq = seqByPrimary[shadowNode.ShadowOf]
+		c.addPending(shadowEventKey{
+			UnitID:       unitID,
+			PlanRevision: planRevision,
+			PrimaryAddr:  shadowNode.ShadowOf,
+			EventID:      event.EventID,
+			ResourceKey:  event.ResourceKey,
+		}, spec)
+	}
+}
+
+func evaluateEventJudges(plan *lang.CompiledPlan, evaluator *replay.ExprEvaluator, event protocol.EventEnvelope) (map[string]bool, map[string]map[string]any) {
+	evalCtx := replay.EvalContext{
+		SelfKey:   event.ResourceKey,
+		SelfEvent: buildCLIEventMap(event),
+	}
+	matched := make(map[string]bool, len(plan.Judges))
+	attrs := make(map[string]map[string]any, len(plan.Judges))
+	for _, judge := range plan.Judges {
+		if !eventMatchesOnCLI(judge.OnExpr, event) {
+			continue
+		}
+		when, err := evaluator.EvalJudgeWhen(judge.Address, evalCtx)
+		if err != nil || !when {
+			continue
+		}
+		evaluated, err := evaluator.EvalJudgeAttrs(judge.Address, evalCtx)
+		if err != nil {
+			continue
+		}
+		matched[judge.Address] = true
+		attrs[judge.Address] = evaluated
+	}
+	return matched, attrs
+}
+
+func (c *shadowCoordinator) bumpPrimarySeqs(unitID, planRevision string, shadowByPrimary map[string][]lang.PlanExternalNode, matched map[string]bool, resourceKey string) map[string]uint64 {
+	seqs := make(map[string]uint64, len(shadowByPrimary))
+	for primaryAddr := range shadowByPrimary {
+		if !matched[primaryAddr] {
+			continue
+		}
+		seqs[primaryAddr] = c.bumpResourceSeq(shadowResourceKey{
+			UnitID:       unitID,
+			PlanRevision: planRevision,
+			PrimaryAddr:  primaryAddr,
+			ResourceKey:  resourceKey,
+		})
+	}
+	return seqs
+}
+
+func (l *planAwareUnitLoader) shadowSpec(unitID, planRevision string, plan *lang.CompiledPlan, node lang.PlanExternalNode, attrs map[string]any) (shadowJudgeSpec, bool) {
+	binding, ok := l.generationBinding(unitID, planRevision, node.Address)
+	if !ok || binding.Evaluator == nil {
+		return shadowJudgeSpec{}, false
+	}
+	kind := binding.Kind
+	if kind == "" {
+		derived, derivedOK := judgeKindFromTypeName(node.TypeName)
+		if !derivedOK {
+			return shadowJudgeSpec{}, false
+		}
+		kind = derived
+	}
+	execution := node.Execution
+	if execution == "" {
+		execution = spi.ExecutionPureNetworkIO
+	}
+	req := spi.JudgeRequest{
+		Provider:  normalizeProviderName(node.Provider, node.TypeName),
+		JudgeType: node.TypeName,
+		Kind:      kind,
+		Model:     judgeEffectiveModel(plan, node),
+		Execution: execution,
+		Timeout:   time.Duration(node.TimeoutNS),
+		Text:      judgeStringAttr(attrs, "text"),
+		Criteria:  judgeStringAttr(attrs, "criteria"),
+		Options:   judgeStringSliceAttr(attrs["options"]),
+		Questions: judgeStringMapAttr(attrs["questions"]),
+	}
+	return shadowJudgeSpec{
+		unitID:        unitID,
+		planRevision:  planRevision,
+		primaryAddr:   node.ShadowOf,
+		shadowAddr:    node.Address,
+		request:       req,
+		evaluator:     binding.Evaluator,
+		endpointTrust: binding.EndpointTrust,
+		endpointHost:  binding.EndpointHost,
+	}, true
+}
+
+func (c *shadowCoordinator) addPending(key shadowEventKey, spec shadowJudgeSpec) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if _, exists := c.pending[key]; !exists {
+		for len(c.pendingOrder) >= shadowPendingEventCapacity {
+			oldest := c.pendingOrder[0]
+			c.pendingOrder = c.pendingOrder[1:]
+			delete(c.pending, oldest)
+		}
+		c.pendingOrder = append(c.pendingOrder, key)
+	}
+	c.pending[key] = append(c.pending[key], spec)
+}
+
+func (c *shadowCoordinator) bumpResourceSeq(key shadowResourceKey) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.resourceSeq == nil {
+		c.resourceSeq = make(map[shadowResourceKey]uint64)
+	}
+	c.resourceSeq[key]++
+	return c.resourceSeq[key]
+}
+
+func (c *shadowCoordinator) currentResourceSeq(key shadowResourceKey) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resourceSeq[key]
+}
+
+func (c *shadowCoordinator) observePrimary(unitID, planRevision, primaryAddr string, req spi.JudgeRequest, env protocol.JudgeResultEnvelope) {
+	if c == nil || env.Outcome == protocol.JudgeOutcomeStale {
+		return
+	}
+	key := shadowEventKey{
+		UnitID:       unitID,
+		PlanRevision: planRevision,
+		PrimaryAddr:  primaryAddr,
+		EventID:      req.Causal.EventID,
+		ResourceKey:  req.Causal.ResourceKey,
+	}
+	c.mu.Lock()
+	specs := c.pending[key]
+	delete(c.pending, key)
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || len(specs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.wg.Add(1)
+	c.mu.Unlock()
+	go func() {
+		defer c.wg.Done()
+		for _, spec := range specs {
+			spec.authzEpoch = req.Causal.AuthzEpoch
+			c.submitShadow(spec, req, env)
+		}
+	}()
+}
+
+func (c *shadowCoordinator) submitShadow(spec shadowJudgeSpec, primaryReq spi.JudgeRequest, primaryEnv protocol.JudgeResultEnvelope) {
+	if c == nil || c.pool == nil || spec.evaluator == nil {
+		return
+	}
+	req := spec.request
+	req.OperationID = primaryReq.OperationID + "|shadow:" + spec.shadowAddr
+	req.Causal = primaryReq.Causal
+	req.Causal.OperationID = req.OperationID
+	spec.request = req
+	initialCtx, initialCancel := context.WithTimeout(c.ctx, shadowGenerationLookupTimeout)
+	initial, initialErr := c.resolveShadowEgress(initialCtx, spec.unitID, spec.endpointTrust, spec.endpointHost, req.Text)
+	initialCancel()
+	if initialErr != nil {
+		initial = failClosedShadowEgressRequest(spec.endpointTrust, spec.endpointHost, req.Text, "/")
+	}
+	stale := func() bool { return c.shadowStale(spec) }
+	job := judgepool.JudgeJob{
+		UnitID:        spec.unitID,
+		JudgeAddr:     spec.shadowAddr,
+		ResourceKey:   primaryReq.Causal.ResourceKey,
+		Request:       req,
+		Evaluator:     spec.evaluator,
+		EgressPolicy:  c.egressPolicy,
+		EgressRequest: initial,
+		EgressResolver: func(resolveCtx context.Context, payload string) (policy.EgressRequest, error) {
+			return c.resolveShadowEgress(resolveCtx, spec.unitID, spec.endpointTrust, spec.endpointHost, payload)
+		},
+		StaleCheck: stale,
+	}
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.wg.Add(1)
+	c.mu.Unlock()
+	err := c.pool.Submit(c.ctx, job, func(shadowEnv protocol.JudgeResultEnvelope) {
+		defer c.wg.Done()
+		c.recordComparison(spec, primaryReq, primaryEnv, shadowEnv)
+	})
+	if err != nil {
+		c.wg.Done()
+	}
+}
+
+func (c *shadowCoordinator) shadowStale(spec shadowJudgeSpec) bool {
+	if c == nil || c.ctx.Err() != nil {
+		return true
+	}
+	if c.currentResourceSeq(shadowResourceKey{
+		UnitID:       spec.unitID,
+		PlanRevision: spec.planRevision,
+		PrimaryAddr:  spec.primaryAddr,
+		ResourceKey:  spec.request.Causal.ResourceKey,
+	}) != spec.seq {
+		return true
+	}
+	lookupCtx, cancel := context.WithTimeout(context.Background(), shadowGenerationLookupTimeout)
+	defer cancel()
+	return !c.loader.isGenerationCurrent(lookupCtx, spec.unitID, spec.planRevision, spec.authzEpoch)
+}
+
+func (c *shadowCoordinator) recordComparison(
+	spec shadowJudgeSpec,
+	primaryReq spi.JudgeRequest,
+	primaryEnv protocol.JudgeResultEnvelope,
+	shadowEnv protocol.JudgeResultEnvelope,
+) {
+	if c == nil || c.rec == nil || c.ctx.Err() != nil {
+		return
+	}
+	if primaryEnv.Outcome == protocol.JudgeOutcomeStale || shadowEnv.Outcome == protocol.JudgeOutcomeStale {
+		return
+	}
+	if c.shadowStale(spec) {
+		return
+	}
+	agreed, primarySummary, shadowSummary := shadow.CompareOutcomes(primaryEnv, shadowEnv)
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	writeCtx, cancel := context.WithTimeout(c.ctx, shadowComparisonWriteTimeout)
+	defer cancel()
+	_ = c.rec.RecordComparison(writeCtx, shadow.ShadowDiffRecord{
+		UnitID:           spec.unitID,
+		ShadowJudge:      spec.shadowAddr,
+		PrimaryJudge:     spec.primaryAddr,
+		ResourceKey:      primaryReq.Causal.ResourceKey,
+		EventID:          primaryReq.Causal.EventID,
+		PrimaryOutcome:   primaryEnv.Outcome,
+		ShadowOutcome:    shadowEnv.Outcome,
+		PrimarySummary:   primarySummary,
+		ShadowSummary:    shadowSummary,
+		Agreed:           agreed,
+		PrimaryLatencyMS: primaryEnv.LatencyMS,
+		ShadowLatencyMS:  shadowEnv.LatencyMS,
+		ShadowCostUSD:    shadowEnv.CostUSD,
+		ObservedAt:       now().UTC(),
+	})
+}
+
+func (c *shadowCoordinator) resolveShadowEgress(
+	ctx context.Context,
+	unitID string,
+	trust policy.EndpointTrust,
+	host, payload string,
+) (policy.EgressRequest, error) {
+	failed := func(dirPath string, err error) (policy.EgressRequest, error) {
+		if dirPath == "" {
+			dirPath = "/"
+		}
+		return failClosedShadowEgressRequest(trust, host, payload, dirPath), err
+	}
+	unitRecord, normalized, err := c.shadowUnitDirectory(ctx, unitID)
+	if err != nil {
+		return failed(normalized, err)
+	}
+	dirVisibility, hasFence, anyFound, err := shadowDirectoryVisibility(ctx, c.loader.store, normalized)
+	if err != nil {
+		return failed(normalized, err)
+	}
+	if !anyFound {
+		effective := unitRecord.Visibility
+		if effective == "" {
+			effective = store.VisibilityPublic
+		}
+		if !validShadowVisibility(effective) {
+			return failed(normalized, fmt.Errorf("cli: invalid unit visibility %q", effective))
+		}
+		return policy.EgressRequest{
+			DirPath:             normalized,
+			EffectiveVisibility: effective,
+			EndpointTrust:       trust,
+			EndpointHost:        host,
+			Payload:             payload,
+		}, nil
+	}
+	effective := narrowerShadowVisibility(dirVisibility, unitRecord.Visibility)
+	if !validShadowVisibility(effective) {
+		return failed(normalized, fmt.Errorf("cli: invalid effective visibility %q", effective))
+	}
+	return policy.EgressRequest{
+		DirPath:             normalized,
+		EffectiveVisibility: effective,
+		HasVaultFence:       hasFence,
+		EndpointTrust:       trust,
+		EndpointHost:        host,
+		Payload:             payload,
+	}, nil
+}
+
+func (c *shadowCoordinator) shadowUnitDirectory(ctx context.Context, unitID string) (store.UnitRecord, string, error) {
+	if c == nil || c.loader == nil || c.loader.store == nil {
+		return store.UnitRecord{}, "/", errors.New("cli: shadow egress store unavailable")
+	}
+	unitRecord, found, err := c.loader.store.GetUnit(ctx, unitID)
+	if err != nil {
+		return store.UnitRecord{}, "/", fmt.Errorf("cli: read unit %q for shadow egress: %w", unitID, err)
+	}
+	if !found {
+		return store.UnitRecord{}, "/", fmt.Errorf("cli: unit %q not found for shadow egress", unitID)
+	}
+	if unitRecord.Status == store.UnitStatusArchived {
+		return store.UnitRecord{}, "/", fmt.Errorf("cli: unit %q is archived", unitID)
+	}
+	rawDir := unitRecord.DirPath
+	if strings.TrimSpace(rawDir) == "" {
+		rawDir = "/"
+	}
+	normalized, err := store.NormalizeDirPath(rawDir)
+	if err != nil {
+		return store.UnitRecord{}, normalized, fmt.Errorf("cli: invalid shadow unit directory %q: %w", rawDir, err)
+	}
+	return unitRecord, normalized, nil
+}
+
+func shadowDirectoryVisibility(ctx context.Context, st store.Store, normalized string) (store.Visibility, bool, bool, error) {
+	dirVisibility := store.VisibilityPublic
+	hasFence := false
+	anyFound := false
+	for _, ancestor := range shadowAncestorDirs(normalized) {
+		record, found, err := st.GetDirectory(ctx, ancestor)
+		if err != nil {
+			return dirVisibility, hasFence, anyFound, fmt.Errorf("cli: read directory %q for shadow egress: %w", ancestor, err)
+		}
+		if !found {
+			if ancestor == "/" {
+				continue
+			}
+			return dirVisibility, hasFence, anyFound, fmt.Errorf("cli: ancestor directory %q missing for shadow egress", ancestor)
+		}
+		anyFound = true
+		if !validShadowVisibility(record.Visibility) {
+			return dirVisibility, hasFence, anyFound, fmt.Errorf("cli: invalid visibility %q on directory %q", record.Visibility, ancestor)
+		}
+		dirVisibility = narrowerShadowVisibility(dirVisibility, record.Visibility)
+		if record.VaultFence {
+			hasFence = true
+		}
+	}
+	return dirVisibility, hasFence, anyFound, nil
+}
+
+func shadowAncestorDirs(normalized string) []string {
+	ancestors := []string{"/"}
+	if normalized == "/" {
+		return ancestors
+	}
+	current := ""
+	for _, part := range strings.Split(strings.TrimPrefix(normalized, "/"), "/") {
+		current += "/" + part
+		ancestors = append(ancestors, current)
+	}
+	return ancestors
+}
+
+func failClosedShadowEgressRequest(trust policy.EndpointTrust, host, payload, dirPath string) policy.EgressRequest {
+	if dirPath == "" {
+		dirPath = "/"
+	}
+	return policy.EgressRequest{
+		DirPath:             dirPath,
+		EffectiveVisibility: store.Visibility("fail_closed"),
+		HasVaultFence:       true,
+		EndpointTrust:       trust,
+		EndpointHost:        host,
+		Payload:             payload,
+	}
+}
+
+func clonePlanMetadata(plan *lang.CompiledPlan) *lang.CompiledPlan {
+	if plan == nil {
+		return nil
+	}
+	cloned := *plan
+	if len(plan.Judges) > 0 {
+		cloned.Judges = slices.Clone(plan.Judges)
+	}
+	return &cloned
+}
+
+func (l *planAwareUnitLoader) buildJudgeBindings(unitID string, plan *lang.CompiledPlan) (map[judgeBindingKey]engine.JudgeBinding, error) {
+	out := make(map[judgeBindingKey]engine.JudgeBinding)
+	if plan == nil || len(plan.Judges) == 0 {
+		return out, nil
+	}
+	raw := make(map[string]rawJudgeBinding, len(plan.Judges))
+	for _, judge := range plan.Judges {
+		providerName := normalizeProviderName(judge.Provider, judge.TypeName)
+		if providerName != "typesafe" {
+			return nil, fmt.Errorf("cli: judge %s uses unsupported provider %q", judge.Address, providerName)
+		}
+		provider, ok := matchJudgeProvider(plan, judge)
+		if !ok {
+			return nil, fmt.Errorf("cli: provider %q not found for judge %s", judge.Provider, judge.Address)
+		}
+		cfgJSON, err := buildJudgeConfigJSON(provider, judge)
+		if err != nil {
+			return nil, fmt.Errorf("cli: encode judge config %s: %w", judge.Address, err)
+		}
+		evaluator, trust, host, err := typesafe.NewEvaluator(cfgJSON, l.deps)
+		if err != nil {
+			return nil, fmt.Errorf("cli: create judge evaluator %s: %w", judge.Address, err)
+		}
+		kind, ok := judgeKindFromTypeName(judge.TypeName)
+		if !ok {
+			return nil, fmt.Errorf("cli: unsupported judge type %q for %s", judge.TypeName, judge.Address)
+		}
+		raw[judge.Address] = rawJudgeBinding{
+			node: judge,
+			binding: engine.JudgeBinding{
+				Evaluator:     evaluator,
+				Kind:          kind,
+				EndpointTrust: trust,
+				EndpointHost:  host,
+			},
+		}
+	}
+	for _, judge := range plan.Judges {
+		if !judge.Shadow {
+			continue
+		}
+		primary, ok := raw[judge.ShadowOf]
+		if !ok || primary.node.Shadow {
+			return nil, fmt.Errorf("cli: shadow judge %s references missing primary %q", judge.Address, judge.ShadowOf)
+		}
+		if _, ok := raw[judge.Address]; !ok {
+			return nil, fmt.Errorf("cli: shadow judge %s binding missing", judge.Address)
+		}
+	}
+	for _, judge := range plan.Judges {
+		entry, ok := raw[judge.Address]
+		if !ok {
+			return nil, fmt.Errorf("cli: judge %s binding missing", judge.Address)
+		}
+		binding := entry.binding
+		wrapped := &cliJudgeEvaluator{
+			inner:        entry.binding.Evaluator,
+			unitID:       unitID,
+			judgeAddr:    judge.Address,
+			planRevision: plan.PlanRevision,
+			cache:        newJudgeAnswerCache(defaultJudgeCache),
+			now:          l.now,
+			egressPolicy: l.egressPolicy,
+		}
+		if !judge.Shadow {
+			wrapped.coordinator = l.shadow
+		}
+		binding.Evaluator = wrapped
+		out[judgeBindingKey{UnitID: unitID, JudgeAddr: judge.Address}] = binding
+	}
+	return out, nil
+}
+
+func matchJudgeProvider(plan *lang.CompiledPlan, judge lang.PlanExternalNode) (lang.PlanProvider, bool) {
+	for _, provider := range plan.Providers {
+		if provider.Address == judge.Provider {
+			return provider, true
+		}
+	}
+	for _, provider := range plan.Providers {
+		if provider.Name == "typesafe" && provider.Alias == "" {
+			return provider, true
+		}
+	}
+	return lang.PlanProvider{}, false
+}
+
+func buildJudgeConfigJSON(provider lang.PlanProvider, judge lang.PlanExternalNode) ([]byte, error) {
+	cfg := make(map[string]string, len(provider.Attributes)+2)
+	for key, value := range provider.Attributes {
+		cfg[key] = unquoteHCLString(value)
+	}
+	if model := strings.TrimSpace(provider.Model); model != "" {
+		cfg["model"] = model
+	}
+	if model := strings.TrimSpace(judge.Model); model != "" {
+		cfg["model"] = model
+	}
+	if model := staticStringAttr(judge.Attrs["model"]); model != "" {
+		cfg["model"] = model
+	}
+	return json.Marshal(cfg)
+}
+
+func judgeEffectiveModel(plan *lang.CompiledPlan, judge lang.PlanExternalNode) string {
+	if model := strings.TrimSpace(judge.Model); model != "" {
+		return model
+	}
+	if model := staticStringAttr(judge.Attrs["model"]); model != "" {
+		return model
+	}
+	if provider, ok := matchJudgeProvider(plan, judge); ok {
+		return strings.TrimSpace(provider.Model)
+	}
+	return ""
+}
+
+func judgeKindFromTypeName(typeName string) (spi.JudgeKind, bool) {
+	switch {
+	case strings.HasSuffix(typeName, "_noul"):
+		return spi.JudgeKindNoul, true
+	case strings.HasSuffix(typeName, "_choice"):
+		return spi.JudgeKindChoice, true
+	case strings.HasSuffix(typeName, "_score"):
+		return spi.JudgeKindScore, true
+	default:
+		return "", false
+	}
+}
+
+func staticStringAttr(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		return unquoteHCLString(trimmed)
+	}
+	return ""
+}
+
+func pruneShadowJudges(plan *lang.CompiledPlan) {
+	if plan == nil || len(plan.Judges) == 0 {
+		return
+	}
+	kept := make([]lang.PlanExternalNode, 0, len(plan.Judges))
+	for _, judge := range plan.Judges {
+		if judge.Shadow {
+			continue
+		}
+		kept = append(kept, judge)
+	}
+	plan.Judges = kept
+}
+
+func validShadowVisibility(visibility store.Visibility) bool {
+	switch visibility {
+	case store.VisibilityPublic, store.VisibilityInternal, store.VisibilityPrivate:
+		return true
+	default:
+		return false
+	}
+}
+
+func narrowerShadowVisibility(a, b store.Visibility) store.Visibility {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	rank := func(visibility store.Visibility) int {
+		switch visibility {
+		case store.VisibilityPublic:
+			return 1
+		case store.VisibilityInternal:
+			return 2
+		case store.VisibilityPrivate:
+			return 3
+		default:
+			return 4
+		}
+	}
+	if rank(a) >= rank(b) {
+		if rank(a) >= 4 {
+			return store.VisibilityPrivate
+		}
+		return a
+	}
+	if rank(b) >= 4 {
+		return store.VisibilityPrivate
+	}
+	return b
+}
+
+func buildCLIEventMap(ev protocol.EventEnvelope) map[string]any {
+	eventMap := map[string]any{}
+	if len(ev.Payload) > 0 {
+		_ = json.Unmarshal(ev.Payload, &eventMap)
+		if eventMap == nil {
+			eventMap = map[string]any{}
+		}
+	}
+	eventMap["event_id"] = ev.EventID
+	eventMap["signal_type"] = ev.SignalType
+	eventMap["signal_name"] = ev.SignalName
+	eventMap["resource_key"] = ev.ResourceKey
+	if !ev.ObservedAt.IsZero() {
+		eventMap["observed_at"] = ev.ObservedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if ev.OccurredAt != nil {
+		eventMap["occurred_at"] = ev.OccurredAt.UTC().Format(time.RFC3339Nano)
+	}
+	return eventMap
+}
+
+func normalizeOnExprCLI(expr string) string {
+	return strings.Join(strings.Fields(expr), "")
+}
+
+func eventMatchesOnCLI(expr string, ev protocol.EventEnvelope) bool {
+	normalized := normalizeOnExprCLI(expr)
+	if normalized == "" {
+		return false
+	}
+	if ev.SignalType == "reflex" && normalized == normalizeOnExprCLI(ev.SignalName) {
+		return true
+	}
+	if ev.SignalType == "judge" && normalized == normalizeOnExprCLI(ev.SignalName) {
+		return true
+	}
+	return normalized == normalizeOnExprCLI("signal."+ev.SignalType+"."+ev.SignalName)
+}
+
+func judgeStringAttr(attrs map[string]any, name string) string {
+	if attrs == nil {
+		return ""
+	}
+	if value, ok := attrs[name].(string); ok {
+		return value
+	}
+	return ""
+}
+
+func judgeStringSliceAttr(raw any) []string {
+	switch typed := raw.(type) {
+	case []string:
+		return append([]string(nil), typed...)
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, item := range typed {
+			value, ok := item.(string)
+			if !ok {
+				return nil
+			}
+			out = append(out, value)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func judgeStringMapAttr(raw any) map[string]string {
+	switch typed := raw.(type) {
+	case map[string]string:
+		out := make(map[string]string, len(typed))
+		for key, value := range typed {
+			out[key] = value
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]string, len(typed))
+		for key, item := range typed {
+			value, ok := item.(string)
+			if !ok {
+				return nil
+			}
+			out[key] = value
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func providerAttributes(plan *lang.CompiledPlan) map[string]map[string]string {
@@ -1991,7 +3587,7 @@ func registerSignalPoller(
 		if err != nil {
 			return nil, err
 		}
-		return wrapPluginPoll(unitID, poll), nil
+		return wrapPluginPoll(unitID, collectorID, poll, bridge.pollObserverSnapshot()), nil
 	})
 	if err != nil {
 		return fmt.Errorf("cli: register poller %s/%s: %w", name, typeName, err)
@@ -1999,7 +3595,11 @@ func registerSignalPoller(
 	return nil
 }
 
-func wrapPluginPoll(unitID string, poll plugin.PollFunc) local.PollFunc {
+func wrapPluginPoll(
+	unitID, collectorID string,
+	poll plugin.PollFunc,
+	observer func(unitID, collectorID string, events []protocol.EventEnvelope),
+) local.PollFunc {
 	return func(ctx context.Context, cursor string) (local.PollResult, error) {
 		result, err := poll(ctx, cursor)
 		if err != nil {
@@ -2017,6 +3617,9 @@ func wrapPluginPoll(unitID string, poll plugin.PollFunc) local.PollFunc {
 					events[i].RootEventIDs = roots
 				}
 			}
+		}
+		if observer != nil && len(events) > 0 {
+			observer(unitID, collectorID, events)
 		}
 		return local.PollResult{
 			Events:     events,
