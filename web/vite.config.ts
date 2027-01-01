@@ -1,10 +1,12 @@
 import vue from '@vitejs/plugin-vue'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vitest/config'
 
-const distDir = fileURLToPath(new URL('../internal/webui/dist/', import.meta.url))
+const defaultOutDir = fileURLToPath(new URL('../internal/webui/dist/', import.meta.url))
+const configuredOutDir = process.env.WEBUI_OUT_DIR?.trim()
+const outDir = configuredOutDir ? resolve(configuredOutDir) : defaultOutDir
 
 export default defineConfig({
   plugins: [
@@ -13,12 +15,13 @@ export default defineConfig({
       name: 'nerv-dist-rgignore',
       apply: 'build',
       closeBundle() {
-        writeFileSync(resolve(distDir, '.rgignore'), '!bundle/\n!bundle/**\n')
+        mkdirSync(outDir, { recursive: true })
+        writeFileSync(resolve(outDir, '.rgignore'), '!bundle/\n!bundle/**\n')
       },
     },
   ],
   build: {
-    outDir: '../internal/webui/dist',
+    outDir,
     emptyOutDir: true,
     assetsDir: 'bundle',
   },
@@ -30,10 +33,12 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
+    setupFiles: [fileURLToPath(new URL('./src/test/setup.ts', import.meta.url))],
     css: true,
     poolOptions: {
       forks: {
-        // Keep the browser's Storage implementation in the test worker.
+        // Keep Node's built-in Web Storage out of the worker where supported;
+        // the setup shim provides a deterministic in-memory localStorage.
         execArgv: process.allowedNodeEnvironmentFlags.has('--no-experimental-webstorage')
           ? ['--no-experimental-webstorage']
           : [],
