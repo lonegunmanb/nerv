@@ -610,6 +610,11 @@ func (e *Engine) dispatchNeuronEmit(
 			return err
 		}
 	}
+	e.dispatchMatchingTasks(ctx, unit, synthetic, eventEvalOverrides{
+		selfEvent:    eventMap,
+		selfResult:   trigger.SelfResult,
+		judgeAnswers: trigger.JudgeAnswers,
+	})
 	return nil
 }
 

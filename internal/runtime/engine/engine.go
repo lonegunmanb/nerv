@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/nerv/contracts/actors"
 	gatedomain "github.com/lonegunmanb/nerv/internal/actor/gate/domain"
 	gategen "github.com/lonegunmanb/nerv/internal/actor/gen/gate"
@@ -42,6 +44,7 @@ var (
 	ErrUnitArchived          = errors.New("engine: unit archived")
 	ErrEngineAlreadyRunning  = errors.New("engine: already running")
 	ErrMaxDrainStepsExceeded = errors.New("engine: max drain steps exceeded")
+	ErrReservedTaskSignal    = errors.New("engine: reserved task signal type")
 	errCollectorAborted      = errors.New("engine: collector admission aborted")
 	errUnitCutoverPending    = errors.New("engine: unit cutover cleanup pending")
 )
@@ -85,6 +88,7 @@ type EngineConfig struct {
 	Blobs                spi.BlobStore
 	Collectors           spi.CollectorHost
 	Runner               spi.ActionRunner
+	Tasks                spi.TaskRunner
 	ReminderPollInterval time.Duration
 	MaxDrainSteps        int
 	Now                  func() time.Time
@@ -144,16 +148,24 @@ type Engine struct {
 	judgeCancel        context.CancelFunc
 	judgeGate          *judgeTaskGate
 
+	taskMu            sync.Mutex
+	taskCtx           context.Context
+	taskCancel        context.CancelFunc
+	taskGate          *judgeTaskGate
+	taskWriteLocks    map[string]*taskWriteCoordinator
+	taskWriteWaitHook func(string)
+
 	drainSem chan struct{}
 
-	cutoverMu   sync.Mutex
-	cutoverSems map[string]chan struct{}
-	lifecycleMu sync.Mutex
-	lifecycle   map[string]chan struct{}
-	eventGateMu sync.Mutex
-	eventGates  map[string]*unitEventGate
-	admissionMu sync.Mutex
-	pendingAdm  map[string]*collectorAdmission
+	cutoverMu     sync.Mutex
+	cutoverSems   map[string]chan struct{}
+	lifecycleMu   sync.Mutex
+	lifecycle     map[string]chan struct{}
+	eventGateMu   sync.Mutex
+	eventGates    map[string]*unitEventGate
+	eventWaitHook func(unitID string)
+	admissionMu   sync.Mutex
+	pendingAdm    map[string]*collectorAdmission
 
 	outboxPublishHook func(context.Context, protocol.OutboxEnvelope) error
 	ackOutboxHook     func(context.Context, string, string, relay.AckOutboxRequest) error
@@ -177,12 +189,14 @@ type loadedUnit struct {
 	reflexByAddr   map[string]lang.PlanExternalNode
 	reflexByRising map[string][]lang.PlanExternalNode
 	reflexByTimer  map[string][]lang.PlanExternalNode
+	taskByRising   map[string][]lang.PlanExternalNode
 	timeoutGate    map[string]string
 	collectorIDs   []string
 	collectorBySig map[string]string
 	collectorGuar  map[string]spi.DeliveryGuarantee
 	incarnation    uint64
 	admitted       atomic.Bool
+	taskGeneration atomic.Uint64
 
 	snapshotsMu   sync.RWMutex
 	gateSnapshots map[string]map[string]replay.GateSnapshot
@@ -194,19 +208,25 @@ type gateTrigger struct {
 	eventID      string
 	selfResult   map[string]any
 	judgeAnswers map[string]any
+	taskResults  map[string]map[string]any
 }
 
 type engineInternalEvent struct {
-	unitID       string
-	unit         *loadedUnit
-	ev           protocol.EventEnvelope
-	selfEvent    map[string]any
-	selfResult   map[string]any
-	judgeAnswers map[string]any
-	judgeKey     judgeStateKey
-	judgeSeq     uint64
-	judgeEpoch   uint64
-	isJudge      bool
+	unitID            string
+	unit              *loadedUnit
+	ev                protocol.EventEnvelope
+	selfEvent         map[string]any
+	selfResult        map[string]any
+	judgeAnswers      map[string]any
+	judgeKey          judgeStateKey
+	judgeSeq          uint64
+	judgeEpoch        uint64
+	isJudge           bool
+	taskResults       map[string]map[string]any
+	taskEpoch         uint64
+	taskGeneration    uint64
+	expectedSnapshots map[string]map[string]replay.GateSnapshot
+	isTask            bool
 }
 
 type outboxKey struct {
@@ -246,10 +266,11 @@ type unitEventGate struct {
 	readers int
 	writer  bool
 	changed chan struct{}
+	onWait  func()
 }
 
-func newUnitEventGate() *unitEventGate {
-	return &unitEventGate{changed: make(chan struct{})}
+func newUnitEventGate(onWait func()) *unitEventGate {
+	return &unitEventGate{changed: make(chan struct{}), onWait: onWait}
 }
 
 func (g *unitEventGate) acquire(ctx context.Context, exclusive bool) (func(), error) {
@@ -267,6 +288,9 @@ func (g *unitEventGate) acquire(ctx context.Context, exclusive bool) (func(), er
 		}
 		changed := g.changed
 		g.mu.Unlock()
+		if g.onWait != nil {
+			g.onWait()
+		}
 		select {
 		case <-changed:
 		case <-ctx.Done():
@@ -346,7 +370,14 @@ func (e *Engine) eventGateFor(unitID string) *unitEventGate {
 	}
 	gate := e.eventGates[unitID]
 	if gate == nil {
-		gate = newUnitEventGate()
+		gate = newUnitEventGate(func() {
+			e.eventGateMu.Lock()
+			hook := e.eventWaitHook
+			e.eventGateMu.Unlock()
+			if hook != nil {
+				hook(unitID)
+			}
+		})
 		e.eventGates[unitID] = gate
 	}
 	return gate
@@ -778,6 +809,9 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	if cfg.MaxDrainSteps == 0 {
 		cfg.MaxDrainSteps = defaultMaxDrainSteps
 	}
+	if cfg.Tasks == nil {
+		cfg.Tasks = spi.FailClosedTaskRunner{}
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -786,6 +820,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		return nil, err
 	}
 	judgeCtx, judgeCancel := context.WithCancel(context.Background())
+	taskCtx, taskCancel := context.WithCancel(context.Background())
 	engine := &Engine{
 		cfg:                   cfg,
 		now:                   cfg.Now,
@@ -808,6 +843,9 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		judgeCtx:              judgeCtx,
 		judgeCancel:           judgeCancel,
 		judgeGate:             newJudgeTaskGate(),
+		taskCtx:               taskCtx,
+		taskCancel:            taskCancel,
+		taskGate:              newJudgeTaskGate(),
 		drainSem:              make(chan struct{}, 1),
 		cutoverSems:           make(map[string]chan struct{}),
 	}
@@ -1371,6 +1409,9 @@ func (e *Engine) IngestEvent(ctx context.Context, unitID string, ev protocol.Eve
 	if err := ev.Validate(); err != nil {
 		return err
 	}
+	if err := rejectExternalTaskSignal(ev); err != nil {
+		return err
+	}
 	unit := e.getUnit(unitID)
 	if unit == nil {
 		return nil
@@ -1391,6 +1432,9 @@ func (e *Engine) ingestEventForUnit(ctx context.Context, unit *loadedUnit, ev pr
 	if err := ev.Validate(); err != nil {
 		return err
 	}
+	if err := rejectExternalTaskSignal(ev); err != nil {
+		return err
+	}
 	release, err := e.acquireUnitEvent(ctx, unit.unitID, false)
 	if err != nil {
 		return err
@@ -1404,9 +1448,14 @@ func (e *Engine) ingestEventForUnit(ctx context.Context, unit *loadedUnit, ev pr
 		release()
 		return errUnitCutoverPending
 	}
+	if unit.lifecycleStatus() != store.UnitStatusActive {
+		release()
+		return nil
+	}
 	retireReason, err := e.processEventForUnit(ctx, unit, ev, eventEvalOverrides{}, false)
 	if err == nil {
 		e.dispatchJudges(ctx, unit.unitID, ev)
+		e.dispatchTasks(ctx, unit.unitID, ev)
 	}
 	release()
 	if err != nil {
@@ -1424,6 +1473,13 @@ func (e *Engine) ingestEventForUnit(ctx context.Context, unit *loadedUnit, ev pr
 	return drainErr
 }
 
+func rejectExternalTaskSignal(ev protocol.EventEnvelope) error {
+	if ev.SignalType == "task" {
+		return fmt.Errorf("%w: signal_type %q is reserved for internal task completion", ErrReservedTaskSignal, ev.SignalType)
+	}
+	return nil
+}
+
 func (e *Engine) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1433,11 +1489,17 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	e.bg.reopen()
 	e.judgeGate.reopen()
+	e.taskGate.reopen()
 	e.judgeMu.Lock()
 	if e.judgeCtx == nil {
 		e.judgeCtx, e.judgeCancel = context.WithCancel(context.Background())
 	}
 	e.judgeMu.Unlock()
+	e.taskMu.Lock()
+	if e.taskCtx == nil {
+		e.taskCtx, e.taskCancel = context.WithCancel(context.Background())
+	}
+	e.taskMu.Unlock()
 	e.mu.Lock()
 	if e.running {
 		e.mu.Unlock()
@@ -1493,9 +1555,21 @@ func (e *Engine) Stop(ctx context.Context) error {
 	if judgeCancel != nil {
 		judgeCancel()
 	}
+	e.taskGate.close()
+	e.taskMu.Lock()
+	taskCancel := e.taskCancel
+	e.taskCtx = nil
+	e.taskCancel = nil
+	e.taskMu.Unlock()
+	if taskCancel != nil {
+		taskCancel()
+	}
 
 	var errs []error
 	if err := e.judgeGate.wait(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := e.taskGate.wait(ctx); err != nil {
 		errs = append(errs, err)
 	}
 	if len(collectorIDs) > 0 {
@@ -1570,11 +1644,7 @@ func (e *Engine) drain(ctx context.Context) error {
 		if e.drainInternalHook != nil {
 			e.drainInternalHook(internal)
 		}
-		ov := eventEvalOverrides{
-			selfEvent:    internal.selfEvent,
-			selfResult:   internal.selfResult,
-			judgeAnswers: internal.judgeAnswers,
-		}
+		ov := internal.evalOverrides()
 		releaseEvent, err := e.acquireUnitEvent(ctx, internal.unitID, false)
 		if err != nil {
 			return err
@@ -1586,30 +1656,20 @@ func (e *Engine) drain(ctx context.Context) error {
 			continue
 		}
 		if internal.isJudge {
-			releaseOrder, err := e.acquireJudgeOrder(ctx, internal.judgeKey)
-			if err != nil {
-				releaseEvent()
+			if err := e.drainJudgeInternal(ctx, unit, internal, ov, releaseEvent); err != nil {
 				return err
-			}
-			if !e.judgeCompletionFresh(internal) {
-				releaseOrder()
-				releaseEvent()
-				continue
-			}
-			retireReason, processErr := e.processEventForUnit(ctx, unit, internal.ev, ov, true)
-			releaseOrder()
-			releaseEvent()
-			if processErr != nil {
-				return processErr
-			}
-			if retireReason != "" {
-				if err := e.retireUnitFromIngest(ctx, unit.unitID, retireReason); err != nil {
-					return err
-				}
 			}
 			continue
 		}
+		if internal.isTask && !e.taskUnitActive(internal.unitID, internal.taskEpoch, internal.taskGeneration) {
+			releaseEvent()
+			continue
+		}
 		retireReason, processErr := e.processEventForUnit(ctx, unit, internal.ev, ov, false)
+		e.dispatchJudgesAfterTask(ctx, unit.unitID, internal, processErr)
+		if processErr == nil && !internal.isTask && !internal.isJudge {
+			e.dispatchTasksWithOverrides(ctx, unit.unitID, internal.ev, ov)
+		}
 		releaseEvent()
 		if processErr != nil {
 			return processErr
@@ -1622,10 +1682,48 @@ func (e *Engine) drain(ctx context.Context) error {
 	}
 }
 
+func (e *Engine) drainJudgeInternal(ctx context.Context, unit *loadedUnit, internal engineInternalEvent, ov eventEvalOverrides, releaseEvent func()) error {
+	releaseOrder, err := e.acquireJudgeOrder(ctx, internal.judgeKey)
+	if err != nil {
+		releaseEvent()
+		return err
+	}
+	if !e.judgeCompletionFresh(internal) {
+		releaseOrder()
+		releaseEvent()
+		return nil
+	}
+	retireReason, processErr := e.processEventForUnit(ctx, unit, internal.ev, ov, true)
+	releaseOrder()
+	if processErr != nil {
+		releaseEvent()
+		return processErr
+	}
+	e.dispatchTasksWithOverrides(ctx, unit.unitID, internal.ev, ov)
+	releaseEvent()
+	if retireReason != "" {
+		return e.retireUnitFromIngest(ctx, unit.unitID, retireReason)
+	}
+	return nil
+}
+
+func (internal engineInternalEvent) evalOverrides() eventEvalOverrides {
+	return eventEvalOverrides{
+		selfEvent:         internal.selfEvent,
+		selfResult:        internal.selfResult,
+		judgeAnswers:      internal.judgeAnswers,
+		taskResults:       internal.taskResults,
+		expectedSnapshots: internal.expectedSnapshots,
+	}
+}
+
 type eventEvalOverrides struct {
-	selfEvent    map[string]any
-	selfResult   map[string]any
-	judgeAnswers map[string]any
+	selfEvent         map[string]any
+	selfResult        map[string]any
+	judgeAnswers      map[string]any
+	taskResults       map[string]map[string]any
+	expectedSnapshots map[string]map[string]replay.GateSnapshot
+	boundGate         string
 }
 
 func (o eventEvalOverrides) apply(base replay.EvalContext) replay.EvalContext {
@@ -1634,6 +1732,12 @@ func (o eventEvalOverrides) apply(base replay.EvalContext) replay.EvalContext {
 	}
 	if o.judgeAnswers != nil {
 		base.JudgeAnswers = o.judgeAnswers
+	}
+	if o.taskResults != nil {
+		base.TaskResults = o.taskResults
+	}
+	if o.boundGate != "" {
+		base.BoundGate = o.boundGate
 	}
 	return base
 }
@@ -1718,7 +1822,7 @@ func gateOnSlotValues(matchedSlots []lang.PlanGateOnSlot, ev protocol.EventEnvel
 	onSlot := make(map[string]map[string]any, len(matchedSlots))
 	for _, slot := range matchedSlots {
 		slotValue := evMap
-		if ev.SignalType == "judge" && ov.selfResult != nil {
+		if (ev.SignalType == "judge" || ev.SignalType == "task") && ov.selfResult != nil {
 			slotValue = mergeEventAndResult(evMap, ov.selfResult)
 		}
 		onSlot[slot.Name] = slotValue
@@ -1818,7 +1922,7 @@ func (e *Engine) processSignalReflexes(ctx context.Context, unit *loadedUnit, ev
 		if strings.TrimSpace(triggerKey) == "signal:" {
 			triggerKey = "signal"
 		}
-		if err := e.dispatchReflex(ctx, unit, reflexNode, ev.ResourceKey, "", ev.EventID, evMap, triggerKey, nil, ov); err != nil {
+		if err := e.dispatchReflex(ctx, unit, reflexNode, ev.ResourceKey, "", ev.EventID, evMap, triggerKey, ov.expectedSnapshots, ov); err != nil {
 			return err
 		}
 	}
@@ -1854,6 +1958,7 @@ func (e *Engine) applyGateEvent(ctx context.Context, unit *loadedUnit, gateNode 
 			eventID:      ev.EventID,
 			selfResult:   ov.selfResult,
 			judgeAnswers: ov.judgeAnswers,
+			taskResults:  ov.taskResults,
 		})
 	}
 	timeoutErr := e.applyTimeoutsForGate(ctx, unit, gateNode.Address, key)
@@ -2250,20 +2355,40 @@ func (e *Engine) handleGateTrigger(ctx context.Context, sourceGateID, outboxOper
 	expectedSnapshots := e.expectedSnapshotsFor(sourceGateID, outboxOperationID)
 	slices.Sort(rising)
 	for _, pin := range rising {
-		normalized := normalizeExpr("rising(" + gateAddr + "." + pin + ")")
+		normalized := risingEventKey(gateAddr, pin)
+		eventID := trigger.eventID
+		if eventID == "" {
+			eventID = "gate:" + sourceGateID + ":" + pin
+		}
+		triggerBase := outboxOperationID
+		if triggerBase == "" {
+			triggerBase = eventID
+		}
+		triggerKey := "gate:" + pin + ":" + triggerBase
+		triggerOV := eventEvalOverrides{
+			selfEvent:    trigger.eventMap,
+			selfResult:   trigger.selfResult,
+			judgeAnswers: trigger.judgeAnswers,
+			taskResults:  trigger.taskResults,
+			boundGate:    gateAddr,
+		}
 		for _, node := range unit.reflexByRising[normalized] {
-			eventID := trigger.eventID
-			if eventID == "" {
-				eventID = "gate:" + sourceGateID + ":" + pin
-			}
-			triggerBase := outboxOperationID
-			if triggerBase == "" {
-				triggerBase = eventID
-			}
-			triggerKey := "gate:" + pin + ":" + triggerBase
-			triggerOV := eventEvalOverrides{selfResult: trigger.selfResult, judgeAnswers: trigger.judgeAnswers}
 			if err := e.dispatchReflex(ctx, unit, node, key, gateAddr, eventID, trigger.eventMap, triggerKey, expectedSnapshots, triggerOV); err != nil {
 				return err
+			}
+		}
+		if nodes := unit.taskByRising[normalized]; len(nodes) > 0 {
+			synthetic := protocol.EventEnvelope{
+				EventID:      eventID,
+				RootEventIDs: []string{eventID},
+				ObservedAt:   e.now().UTC(),
+				SignalType:   "gate",
+				SignalName:   gateAddr + "." + pin,
+				ResourceKey:  key,
+				Payload:      []byte(`{"event_kind":"gate.rising"}`),
+			}
+			if validateErr := synthetic.Validate(); validateErr == nil {
+				e.dispatchTaskNodes(ctx, unit, nodes, synthetic, triggerOV)
 			}
 		}
 	}
@@ -2290,6 +2415,26 @@ func (e *Engine) handleTimeoutTrigger(ctx context.Context, sourceTimeoutID, outb
 		if err := e.dispatchReflex(ctx, unit, node, key, boundGate, triggerKey, nil, triggerKey, expectedSnapshots, eventEvalOverrides{}); err != nil {
 			return err
 		}
+	}
+	elapsed := ""
+	if state.ArmedAt != nil {
+		elapsed = e.now().Sub(*state.ArmedAt).String()
+	}
+	payload, marshalErr := json.Marshal(map[string]any{"event_kind": "timeout.expired", "elapsed": elapsed})
+	if marshalErr != nil {
+		return marshalErr
+	}
+	synthetic := protocol.EventEnvelope{
+		EventID:      triggerKey,
+		RootEventIDs: []string{triggerKey},
+		ObservedAt:   e.now().UTC(),
+		SignalType:   "timeout",
+		SignalName:   timeoutAddr + ".expired",
+		ResourceKey:  key,
+		Payload:      payload,
+	}
+	if validateErr := synthetic.Validate(); validateErr == nil {
+		e.dispatchMatchingTasks(ctx, unit, synthetic, eventEvalOverrides{boundGate: boundGate})
 	}
 	return nil
 }
@@ -2867,6 +3012,7 @@ func newLoadedUnit(unitID, sourcePath string, plan *lang.CompiledPlan, evaluator
 		reflexByAddr:   make(map[string]lang.PlanExternalNode, len(plan.Reflexes)),
 		reflexByRising: make(map[string][]lang.PlanExternalNode),
 		reflexByTimer:  make(map[string][]lang.PlanExternalNode),
+		taskByRising:   make(map[string][]lang.PlanExternalNode),
 		timeoutGate:    make(map[string]string),
 		gateSnapshots:  make(map[string]map[string]replay.GateSnapshot),
 	}
@@ -2887,14 +3033,21 @@ func newLoadedUnit(unitID, sourcePath string, plan *lang.CompiledPlan, evaluator
 	}
 	for _, reflexNode := range plan.Reflexes {
 		unit.reflexByAddr[reflexNode.Address] = reflexNode
-		normalized := normalizeExpr(reflexNode.OnExpr)
-		if _, _, ok := parseRisingExpr(reflexNode.OnExpr); ok {
-			unit.reflexByRising[normalized] = append(unit.reflexByRising[normalized], reflexNode)
+		normalized := canonicalEventExpr(reflexNode.OnExpr)
+		if gateAddr, pin, ok := parseRisingExpr(reflexNode.OnExpr); ok {
+			key := risingEventKey(gateAddr, pin)
+			unit.reflexByRising[key] = append(unit.reflexByRising[key], reflexNode)
 		}
 		for _, timeoutNode := range plan.Timeouts {
-			if normalized == normalizeExpr(timeoutNode.Address+".expired") {
+			if normalized == canonicalEventExpr(timeoutNode.Address+".expired") {
 				unit.reflexByTimer[timeoutNode.Address] = append(unit.reflexByTimer[timeoutNode.Address], reflexNode)
 			}
+		}
+	}
+	for _, taskNode := range plan.Tasks {
+		if gateAddr, pin, ok := parseRisingExpr(taskNode.OnExpr); ok {
+			key := risingEventKey(gateAddr, pin)
+			unit.taskByRising[key] = append(unit.taskByRising[key], taskNode)
 		}
 	}
 	unit.setLifecycleStatus(record.Status)
@@ -3028,8 +3181,32 @@ func normalizeExpr(expr string) string {
 	return strings.Join(strings.Fields(expr), "")
 }
 
+func canonicalEventExpr(expr string) string {
+	src := []byte(expr)
+	parsed, diags := hclsyntax.ParseExpression(src, "event", hcl.InitialPos)
+	if diags.HasErrors() {
+		return normalizeExpr(expr)
+	}
+	for {
+		paren, ok := parsed.(*hclsyntax.ParenthesesExpr)
+		if !ok {
+			break
+		}
+		parsed = paren.Expression
+	}
+	rng := parsed.Range()
+	if rng.Start.Byte >= 0 && rng.End.Byte >= rng.Start.Byte && rng.End.Byte <= len(src) {
+		return normalizeExpr(string(src[rng.Start.Byte:rng.End.Byte]))
+	}
+	return normalizeExpr(expr)
+}
+
+func risingEventKey(gateAddr, pin string) string {
+	return canonicalEventExpr("rising(" + gateAddr + "." + pin + ")")
+}
+
 func eventMatchesOn(expr string, ev protocol.EventEnvelope) bool {
-	normalized := normalizeExpr(expr)
+	normalized := canonicalEventExpr(expr)
 	if normalized == "" {
 		return false
 	}
@@ -3042,15 +3219,22 @@ func eventMatchesOn(expr string, ev protocol.EventEnvelope) bool {
 	if ev.SignalType == "neuron" && normalized == normalizeExpr(ev.SignalName) {
 		return true
 	}
+	if ev.SignalType == "task" && normalized == normalizeExpr(ev.SignalName) {
+		return true
+	}
+	if ev.SignalType == "timeout" && normalized == normalizeExpr(ev.SignalName) {
+		return true
+	}
 	return normalized == normalizeExpr("signal."+ev.SignalType+"."+ev.SignalName)
 }
 
 func parseRisingExpr(expr string) (string, string, bool) {
-	normalized := normalizeExpr(expr)
+	normalized := canonicalEventExpr(expr)
 	if !strings.HasPrefix(normalized, "rising(") || !strings.HasSuffix(normalized, ")") {
 		return "", "", false
 	}
 	inner := strings.TrimSuffix(strings.TrimPrefix(normalized, "rising("), ")")
+	inner = canonicalEventExpr(inner)
 	idx := strings.LastIndex(inner, ".")
 	if idx <= 0 || idx == len(inner)-1 {
 		return "", "", false
