@@ -44,6 +44,7 @@ import (
 
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/spi"
+	"github.com/lonegunmanb/nerv/internal/store"
 	nibtask "github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	nibmodel "github.com/lonegunmanb/sofa/nib/model"
@@ -116,6 +117,9 @@ type Config struct {
 	// IngressSecrets supplies worker-only secret delivery for resident collector
 	// ingress tokens. Without it remote collector Start fails closed.
 	IngressSecrets IngressSecretStore
+	// EvalCacheStore optionally persists compiled code-evaluation artifact
+	// references so a cold restart can reuse build output without recompiling.
+	EvalCacheStore store.Store
 }
 
 // Adapter exposes the four nerv SPIs backed by nib plus the scoped Ingress
@@ -127,6 +131,7 @@ type Adapter struct {
 	actionRunner  *NibActionRunner
 	taskRunner    *NibTaskRunner
 	blobStore     *NibBlobStore
+	evalCache     *EvalArtifactCache
 }
 
 // nibTransport is the package-private seam wrapping sofa/nib/client.Client.
@@ -181,6 +186,7 @@ func New(cfg Config) (*Adapter, error) {
 	adapter.actionRunner = &NibActionRunner{adapter: adapter, localOps: make(map[string]struct{}), maxLocalOps: maxLocalActionOwnership}
 	adapter.taskRunner = &NibTaskRunner{adapter: adapter}
 	adapter.blobStore = &NibBlobStore{adapter: adapter}
+	adapter.evalCache = newEvalArtifactCache(normalized.EvalCacheStore)
 	return adapter, nil
 }
 
@@ -218,6 +224,9 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if isNilInterface(cfg.IngressSecrets) {
 		cfg.IngressSecrets = nil
+	}
+	if isNilInterface(cfg.EvalCacheStore) {
+		cfg.EvalCacheStore = nil
 	}
 	return cfg, nil
 }

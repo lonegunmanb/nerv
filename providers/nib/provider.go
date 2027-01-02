@@ -54,13 +54,15 @@ func NewProvider() *Provider { return &Provider{} }
 // Name returns the canonical provider name.
 func (*Provider) Name() string { return ProviderName }
 
-// Schemas returns the four nib block schemas.
+// Schemas returns the nib block schemas.
 func (*Provider) Schemas() []plugin.BlockSchema {
 	return []plugin.BlockSchema{
 		taskEventSignalSchema(),
 		workerEventSignalSchema(),
 		runTaskReflexSchema(),
 		emergencyAlertReflexSchema(),
+		goEvalTaskSchema(),
+		rustEvalTaskSchema(),
 	}
 }
 

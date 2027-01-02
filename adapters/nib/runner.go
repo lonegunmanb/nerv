@@ -350,6 +350,11 @@ func (r *NibTaskRunner) RunTask(ctx context.Context, req spi.TaskRequest) (spi.T
 		return r.result(req.OperationID, spi.TaskStatusFailed, nil, err.Error(), started), err
 	}
 	timeout := req.EffectiveTimeout()
+	if isCodeEvalTaskType(req.TaskType) {
+		operationCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return r.runCodeEvalTask(operationCtx, req, started, timeout)
+	}
 	canonicalID := DeterministicTaskID(kindTask, req.OperationID)
 	wireID := NativeTaskID(kindTask, req.OperationID)
 	spec, err := buildTaskTaskSpec(req, canonicalID, wireID, started, timeout)
