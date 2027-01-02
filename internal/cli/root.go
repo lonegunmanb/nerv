@@ -51,6 +51,7 @@ type Options struct {
 	Providers     *plugin.Registry
 	Secrets       plugin.SecretResolver
 	HTTPClient    *http.Client
+	DBOpeners     map[string]SQLDBOpener
 	Now           func() time.Time
 }
 
@@ -66,7 +67,7 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newInitCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
+	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newInitCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newDBCmd(opts), newServerCmd(opts))
 	return cmd
 }
 
