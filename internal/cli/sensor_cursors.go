@@ -453,7 +453,9 @@ func (h *virtualSensorTrackingHost) Start(ctx context.Context, spec spi.Collecto
 	if h.ingress != nil {
 		physicalSpec := spec
 		wrapped = func(ctx context.Context, ev protocol.EventEnvelope) error {
-			h.ingress.handle(ctx, physicalSpec, ev)
+			if err := h.ingress.handle(ctx, physicalSpec, ev); err != nil {
+				return err
+			}
 			return sink(ctx, ev)
 		}
 	}

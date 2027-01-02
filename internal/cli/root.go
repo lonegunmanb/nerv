@@ -16,9 +16,11 @@ import (
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
+	pgstore "github.com/lonegunmanb/nerv/internal/store/postgres"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
 	"github.com/lonegunmanb/nerv/providers/erya"
 	"github.com/lonegunmanb/nerv/providers/github"
+	nibprovider "github.com/lonegunmanb/nerv/providers/nib"
 	"github.com/lonegunmanb/nerv/providers/r42"
 	"github.com/lonegunmanb/nerv/providers/sofa"
 	"github.com/lonegunmanb/nerv/providers/typesafe"
@@ -42,16 +44,21 @@ func (e *ExitError) Error() string { return e.Err.Error() }
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type Options struct {
-	ModuleFetcher modfetch.RemoteFetcher
-	Version       string
-	Registry      *lang.SchemaRegistry
-	Runner        spi.ActionRunner
-	Blobs         spi.BlobStore
-	StoreRegistry *store.Registry
-	Providers     *plugin.Registry
-	Secrets       plugin.SecretResolver
-	HTTPClient    *http.Client
-	Now           func() time.Time
+	ModuleFetcher  modfetch.RemoteFetcher
+	Version        string
+	Registry       *lang.SchemaRegistry
+	Runner         spi.ActionRunner
+	Blobs          spi.BlobStore
+	StoreRegistry  *store.Registry
+	Providers      *plugin.Registry
+	Secrets        plugin.SecretResolver
+	IngressSecrets interface {
+		StoreIngressSecret(ctx context.Context, name, value string) (string, error)
+		DeleteIngressSecret(ctx context.Context, source string) error
+	}
+	HTTPClient *http.Client
+	DBOpeners  map[string]SQLDBOpener
+	Now        func() time.Time
 }
 
 func NewRootCmd(opts Options) *cobra.Command {
@@ -66,7 +73,7 @@ func NewRootCmd(opts Options) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newInitCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newServerCmd(opts))
+	cmd.AddCommand(newValidateCmd(opts), newPlanCmd(opts), newInitCmd(opts), newReplayCmd(opts), newWatchCmd(opts), newDBCmd(opts), newServerCmd(opts))
 	return cmd
 }
 
@@ -83,6 +90,15 @@ func DefaultStoreRegistry() *store.Registry {
 	reg := store.NewRegistry()
 	if err := reg.Register("sqlite", openSQLiteWithRetry); err != nil {
 		panic(fmt.Sprintf("cli: register sqlite store driver: %v", err))
+	}
+	if err := reg.Register("postgres", func(ctx context.Context, dsn string) (store.Store, error) {
+		st, err := pgstore.Open(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
+	}); err != nil {
+		panic(fmt.Sprintf("cli: register postgres store driver: %v", err))
 	}
 	if err := reg.Register("memory", func(context.Context, string) (store.Store, error) {
 		return store.NewMemStore(), nil
@@ -129,6 +145,7 @@ func DefaultProviderRegistry() *plugin.Registry {
 		typesafe.NewProvider(),
 		erya.NewProvider(),
 		r42.NewProvider(),
+		nibprovider.NewProvider(),
 	} {
 		if err := reg.Register(provider); err != nil {
 			panic(fmt.Sprintf("cli: register default provider %s: %v", provider.Name(), err))

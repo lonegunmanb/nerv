@@ -211,7 +211,7 @@ func (s *Sample) Run() { s.ctrl.Ready = true }
 `)
 	goMod := fmt.Sprintf(`module github.com/lonegunmanb/nerv/offlinecheck
 
-go 1.27
+go 1.27.3
 
 require (
     github.com/lonegunmanb/nerv v0.0.0
@@ -265,7 +265,7 @@ func TestVerifyTLA_CacheHitUsesLocalInputsAndSkipsTLC(t *testing.T) {
 	repo := tempVerifyRepo(t, source)
 	goMod := fmt.Sprintf(`module github.com/lonegunmanb/nerv/cachehit
 
-go 1.27
+go 1.27.3
 
 require github.com/lonegunmanb/nerv v0.0.0
 
@@ -330,7 +330,7 @@ func TestVerifyTLA_LiteralBracketDirectoryIsNotAGlob(t *testing.T) {
 	writeFixture(t, filepath.Join(repo, "contracts", "actors", "sample_spec.go"), minimalActor+basicAction)
 	goMod := fmt.Sprintf(`module github.com/lonegunmanb/nerv/bracketcheck
 
-go 1.27
+go 1.27.3
 
 require github.com/lonegunmanb/nerv v0.0.0
 

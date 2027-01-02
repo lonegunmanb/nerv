@@ -50,6 +50,7 @@ type EvalContext struct {
 	OnSlot       map[string]map[string]any
 	Gates        map[string]map[string]GateSnapshot
 	JudgeAnswers map[string]any
+	TaskResults  map[string]map[string]any
 	EdgeMatch    map[string]bool
 	gateDefs     map[string]*compiledGate
 }
@@ -62,6 +63,7 @@ type ExprEvaluator struct {
 	timeouts    map[string]*compiledTimeout
 	reflexes    map[string]*compiledReflex
 	judges      map[string]*compiledJudge
+	tasks       map[string]*compiledTask
 	neurons     map[string]*compiledNeuron
 	retireRules []compiledRetireRule
 	functions   map[string]function.Function
@@ -125,6 +127,12 @@ type compiledJudge struct {
 	attrs    map[string]hclsyntax.Expression
 }
 
+type compiledTask struct {
+	node     lang.PlanExternalNode
+	whenExpr hclsyntax.Expression
+	attrs    map[string]hclsyntax.Expression
+}
+
 type compiledNeuron struct {
 	node   lang.PlanNeuronNode
 	inputs map[string]compiledNeuronInput
@@ -150,6 +158,7 @@ func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 		timeouts:  make(map[string]*compiledTimeout, len(plan.Timeouts)),
 		reflexes:  make(map[string]*compiledReflex, len(plan.Reflexes)),
 		judges:    make(map[string]*compiledJudge, len(plan.Judges)),
+		tasks:     make(map[string]*compiledTask, len(plan.Tasks)),
 		neurons:   make(map[string]*compiledNeuron, len(plan.Neurons)),
 		functions: pureFunctions(),
 	}
@@ -184,6 +193,13 @@ func NewExprEvaluator(plan *lang.CompiledPlan) (*ExprEvaluator, error) {
 			return nil, judgeErr
 		}
 		e.judges[node.Address] = judge
+	}
+	for _, node := range plan.Tasks {
+		task, taskErr := compileTask(node)
+		if taskErr != nil {
+			return nil, taskErr
+		}
+		e.tasks[node.Address] = task
 	}
 	for _, node := range plan.Neurons {
 		neuron, neuronErr := compileNeuron(node)
@@ -450,6 +466,28 @@ func compileJudge(node lang.PlanExternalNode) (*compiledJudge, error) {
 		expr, err := parseExpression(node.Attrs[name])
 		if err != nil {
 			return nil, fmt.Errorf("judge %q attr %q: %w", node.Address, name, err)
+		}
+		out.attrs[name] = expr
+	}
+	return out, nil
+}
+
+func compileTask(node lang.PlanExternalNode) (*compiledTask, error) {
+	out := &compiledTask{node: node, attrs: make(map[string]hclsyntax.Expression, len(node.Attrs))}
+	if strings.TrimSpace(node.WhenExpr) != "" {
+		expr, err := parseExpression(node.WhenExpr)
+		if err != nil {
+			return nil, fmt.Errorf("task %q when: %w", node.Address, err)
+		}
+		out.whenExpr = expr
+	}
+	for _, name := range sortedMapKeys(node.Attrs) {
+		if strings.TrimSpace(node.Attrs[name]) == "" {
+			continue
+		}
+		expr, err := parseExpression(node.Attrs[name])
+		if err != nil {
+			return nil, fmt.Errorf("task %q attr %q: %w", node.Address, name, err)
 		}
 		out.attrs[name] = expr
 	}
@@ -2051,6 +2089,11 @@ func (e *ExprEvaluator) buildBaseHCLContext(ctx EvalContext) (*hcl.EvalContext, 
 		return nil, err
 	}
 	hclCtx.Variables["judge"] = judgeVars
+	taskVars, err := buildTaskVariables(ctx.TaskResults)
+	if err != nil {
+		return nil, err
+	}
+	hclCtx.Variables["task"] = taskVars
 	return hclCtx, nil
 }
 
@@ -2096,6 +2139,45 @@ func buildJudgeVariables(answers map[string]any) (cty.Value, error) {
 
 func splitJudgeAddress(addr string) (string, string, bool) {
 	trimmed := strings.TrimPrefix(addr, "judge.")
+	idx := strings.IndexByte(trimmed, '.')
+	if idx <= 0 || idx == len(trimmed)-1 {
+		return "", "", false
+	}
+	return trimmed[:idx], trimmed[idx+1:], true
+}
+
+func buildTaskVariables(results map[string]map[string]any) (cty.Value, error) {
+	if len(results) == 0 {
+		return cty.EmptyObjectVal, nil
+	}
+	nested := make(map[string]map[string]cty.Value)
+	for _, addr := range sortedMapKeys(results) {
+		taskType, name, ok := splitTaskAddress(addr)
+		if !ok {
+			continue
+		}
+		leaf := make(map[string]any, len(results[addr]))
+		for key, item := range results[addr] {
+			leaf[key] = item
+		}
+		val, err := toCtyValue(leaf)
+		if err != nil {
+			return cty.NilVal, fmt.Errorf("replay: task %q: %w", addr, err)
+		}
+		if nested[taskType] == nil {
+			nested[taskType] = make(map[string]cty.Value)
+		}
+		nested[taskType][name] = val
+	}
+	top := make(map[string]cty.Value, len(nested))
+	for _, taskType := range sortedMapKeys(nested) {
+		top[taskType] = cty.ObjectVal(nested[taskType])
+	}
+	return objectOrEmpty(top), nil
+}
+
+func splitTaskAddress(addr string) (string, string, bool) {
+	trimmed := strings.TrimPrefix(addr, "task.")
 	idx := strings.IndexByte(trimmed, '.')
 	if idx <= 0 || idx == len(trimmed)-1 {
 		return "", "", false
@@ -2624,6 +2706,10 @@ func (e *ExprEvaluator) findJudge(addr string) *compiledJudge {
 	return e.judges[addr]
 }
 
+func (e *ExprEvaluator) findTask(addr string) *compiledTask {
+	return e.tasks[addr]
+}
+
 func (e *ExprEvaluator) findReflex(addr string) *compiledReflex {
 	if reflex := e.reflexes[addr]; reflex != nil {
 		return reflex
@@ -3120,6 +3206,43 @@ func (e *ExprEvaluator) EvalJudgeAttrs(judgeAddr string, ctx EvalContext) (map[s
 		goVal, convErr := ctyToGo(val)
 		if convErr != nil {
 			return nil, fmt.Errorf("replay: judge %q attr %q: %w", judgeAddr, name, convErr)
+		}
+		out[name] = goVal
+	}
+	return out, nil
+}
+
+// EvalTaskWhen evaluates a task when predicate. A missing when expression is true.
+func (e *ExprEvaluator) EvalTaskWhen(taskAddr string, ctx EvalContext) (bool, error) {
+	task := e.findTask(taskAddr)
+	if task == nil {
+		return false, fmt.Errorf("replay: unknown task %q", taskAddr)
+	}
+	if task.whenExpr == nil {
+		return true, nil
+	}
+	return e.evalPredicate(task.whenExpr, ctx)
+}
+
+// EvalTaskAttrs evaluates all task attributes in deterministic key order.
+func (e *ExprEvaluator) EvalTaskAttrs(taskAddr string, ctx EvalContext) (map[string]any, error) {
+	task := e.findTask(taskAddr)
+	if task == nil {
+		return nil, fmt.Errorf("replay: unknown task %q", taskAddr)
+	}
+	hclCtx, err := e.buildHCLContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(task.attrs))
+	for _, name := range sortedMapKeys(task.attrs) {
+		val, evalErr := evalValue(task.attrs[name], hclCtx, ctx)
+		if evalErr != nil {
+			return nil, fmt.Errorf("replay: task %q attr %q: %w", taskAddr, name, evalErr)
+		}
+		goVal, convErr := ctyToGo(val)
+		if convErr != nil {
+			return nil, fmt.Errorf("replay: task %q attr %q: %w", taskAddr, name, convErr)
 		}
 		out[name] = goVal
 	}

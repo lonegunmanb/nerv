@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/policy"
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/spi"
 )
@@ -39,6 +40,18 @@ type (
 	ActionReceipt     = spi.ActionReceipt
 	CausalEnvelope    = protocol.CausalEnvelope
 	EventEnvelope     = protocol.EventEnvelope
+	EndpointTrust     = policy.EndpointTrust
+	JudgeKind         = spi.JudgeKind
+	JudgeRequest      = spi.JudgeRequest
+	JudgeEvaluator    = spi.JudgeEvaluator
+
+	JudgeResultEnvelope = protocol.JudgeResultEnvelope
+	JudgeOutcome        = protocol.JudgeOutcome
+	JudgeAnswer         = protocol.JudgeAnswer
+	ProbAnswer          = protocol.ProbAnswer
+	ClassAnswer         = protocol.ClassAnswer
+	ScoreAnswer         = protocol.ScoreAnswer
+	ScoreKind           = protocol.ScoreKind
 )
 
 // Public SDK constants mirroring the schema, execution, and action contracts.
@@ -69,6 +82,23 @@ const (
 	ActionStatusPending   = spi.ActionStatusPending
 	ActionStatusUnknown   = spi.ActionStatusUnknown
 	ActionStatusConflict  = spi.ActionStatusConflict
+
+	EndpointLocal          = policy.EndpointLocal
+	EndpointTrustedPrivate = policy.EndpointTrustedPrivate
+	EndpointExternalCloud  = policy.EndpointExternalCloud
+
+	JudgeKindNoul   = spi.JudgeKindNoul
+	JudgeKindChoice = spi.JudgeKindChoice
+	JudgeKindScore  = spi.JudgeKindScore
+
+	JudgeOutcomeAnswered = protocol.JudgeOutcomeAnswered
+	JudgeOutcomeAbstain  = protocol.JudgeOutcomeAbstain
+	JudgeOutcomeTimeout  = protocol.JudgeOutcomeTimeout
+	JudgeOutcomeError    = protocol.JudgeOutcomeError
+	JudgeOutcomeStale    = protocol.JudgeOutcomeStale
+
+	ScoreKindOrdinal = protocol.ScoreKindOrdinal
+	ScoreKindScalar  = protocol.ScoreKindScalar
 )
 
 type PollResult struct {
@@ -96,6 +126,45 @@ type Provider interface {
 	Schemas() []BlockSchema
 	NewPoller(spec CollectorSpec, deps ProviderDeps) (PollFunc, error)
 	NewActionHandler(actionType string, cfgJSON []byte, deps ProviderDeps) (ActionHandler, error)
+}
+
+// TaskInvocation is the lightweight task execution contract shared with
+// external provider plugins. It mirrors internal/spi TaskRequest without
+// introducing a dependency cycle.
+type TaskInvocation struct {
+	OperationID string
+	Provider    string
+	TaskType    string
+	Execution   ExecutionClass
+	Timeout     time.Duration
+	PayloadJSON []byte
+	Causal      CausalEnvelope
+}
+
+// TaskOutcome is the result of executing one task invocation.
+type TaskOutcome struct {
+	OperationID  string
+	Status       ActionStatus
+	OutputJSON   []byte
+	ErrorMessage string
+	ObservedAt   time.Time
+}
+
+// TaskExecutor runs a single Speed 2 task invocation.
+type TaskExecutor interface {
+	Run(ctx context.Context, req TaskInvocation) (TaskOutcome, error)
+}
+
+// JudgeProvider is an optional extension implemented by providers that expose
+// Speed 1 judges to external plugin hosts.
+type JudgeProvider interface {
+	NewJudgeEvaluator(cfgJSON []byte, deps ProviderDeps) (JudgeEvaluator, EndpointTrust, string, error)
+}
+
+// TaskProvider is an optional extension implemented by providers that expose
+// Speed 2 tasks to external plugin hosts.
+type TaskProvider interface {
+	NewTaskExecutor(taskType string, cfgJSON []byte, deps ProviderDeps) (TaskExecutor, error)
 }
 
 type schemaKey struct {

@@ -12,44 +12,8 @@ import (
 
 	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/internal/store"
+	"github.com/lonegunmanb/nerv/internal/store/migrate"
 	_ "modernc.org/sqlite" // Register the pure Go SQLite driver.
-)
-
-const (
-	actorStateSchema = `CREATE TABLE IF NOT EXISTS actor_state (
-    actor_type TEXT NOT NULL,
-    actor_id   TEXT NOT NULL,
-    state_key  TEXT NOT NULL,
-    value_json BLOB NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (actor_type, actor_id, state_key)
-);`
-	collectorCursorSchema = `CREATE TABLE IF NOT EXISTS collector_cursors (
-    collector_id TEXT PRIMARY KEY,
-    cursor_value TEXT NOT NULL,
-    updated_at   INTEGER NOT NULL
-);`
-	managedUnitsSchema = `CREATE TABLE IF NOT EXISTS managed_units (
-    unit_id       TEXT PRIMARY KEY,
-    plan_revision TEXT NOT NULL,
-    source_path   TEXT NOT NULL,
-    status        TEXT NOT NULL,
-    retire_reason TEXT NOT NULL DEFAULT '',
-    authz_epoch   INTEGER NOT NULL,
-    created_at    INTEGER NOT NULL,
-    updated_at    INTEGER NOT NULL,
-    archived_at   INTEGER
-);`
-	actorRemindersSchema = `CREATE TABLE IF NOT EXISTS actor_reminders (
-    actor_type TEXT NOT NULL,
-    actor_id   TEXT NOT NULL,
-    name       TEXT NOT NULL,
-    due_at     INTEGER NOT NULL,
-    tick_gen   INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (actor_type, actor_id, name)
-);`
-	actorRemindersDueIndex = `CREATE INDEX IF NOT EXISTS idx_actor_reminders_due ON actor_reminders (due_at);`
 )
 
 var sqlitePragmas = []string{
@@ -93,16 +57,8 @@ func initializeSQLite(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("local: execute %s: %w", pragma, err)
 		}
 	}
-	for _, schema := range []string{
-		actorStateSchema,
-		collectorCursorSchema,
-		managedUnitsSchema,
-		actorRemindersSchema,
-		actorRemindersDueIndex,
-	} {
-		if _, err := db.ExecContext(ctx, schema); err != nil {
-			return fmt.Errorf("local: initialize SQLite schema: %w", err)
-		}
+	if _, err := migrate.Migrate(ctx, db, migrate.DialectSQLite); err != nil {
+		return fmt.Errorf("local: migrate SQLite schema: %w", err)
 	}
 	return nil
 }

@@ -1109,9 +1109,9 @@ func testStep2ExitCodes(t *testing.T) {
 	}{
 		{"watch_add_memory", []string{"watch", "add", file, "--db-driver=memory"}, 2, "memory"},
 		{"watch_list_memory", []string{"watch", "list", "--db-driver=memory"}, 2, "memory"},
-		{"watch_add_unknown", []string{"watch", "add", file, "--db-driver=postgres"}, 1, store.ErrDriverNotFound.Error()},
-		{"watch_list_unknown", []string{"watch", "list", "--db-driver=postgres"}, 1, store.ErrDriverNotFound.Error()},
-		{"server_unknown", []string{"server", "--dev", "--db-driver=postgres"}, 1, store.ErrDriverNotFound.Error()},
+		{"watch_add_unknown", []string{"watch", "add", file, "--db-driver=unknown-db"}, 1, store.ErrDriverNotFound.Error()},
+		{"watch_list_unknown", []string{"watch", "list", "--db-driver=unknown-db"}, 1, store.ErrDriverNotFound.Error()},
+		{"server_unknown", []string{"server", "--dev", "--db-driver=unknown-db"}, 1, store.ErrDriverNotFound.Error()},
 		{"server_without_dev", []string{"server"}, 2, "--dev"},
 		{"watch_add_zero_args", []string{"watch", "add"}, 2, "accepts 1 arg"},
 		{"watch_add_two_args", []string{"watch", "add", file, file}, 2, "accepts 1 arg"},

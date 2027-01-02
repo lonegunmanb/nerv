@@ -24,6 +24,7 @@ type ServerConfig struct {
 	Shadow     ShadowReader
 	Neurons    NeuronObserver
 	Blindspot  BlindspotReader
+	NibIngress NibIngressHandler
 	DBDriver   string
 	StaticFS   fs.FS
 	Now        func() time.Time
@@ -87,6 +88,7 @@ func (s *Server) buildRootMux() http.Handler {
 
 	rootMux := http.NewServeMux()
 	rootMux.Handle("GET /api/v1/ws", http.HandlerFunc(s.hub.HandleWS))
+	rootMux.HandleFunc("POST /api/v1/nib/ingress/{collector_id}", s.handleNibIngress)
 	rootMux.Handle("/api", authedAPI)
 	rootMux.Handle("/api/", authedAPI)
 	rootMux.Handle("/", s.spa)

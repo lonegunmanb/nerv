@@ -18,10 +18,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	nibadapter "github.com/lonegunmanb/nerv/adapters/nib"
 	reflexgen "github.com/lonegunmanb/nerv/internal/actor/gen/reflex"
 	"github.com/lonegunmanb/nerv/internal/actorrt"
 	"github.com/lonegunmanb/nerv/internal/authz"
 	"github.com/lonegunmanb/nerv/internal/lang"
+	"github.com/lonegunmanb/nerv/internal/pluginhost"
 	"github.com/lonegunmanb/nerv/internal/policy"
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/replay"
@@ -74,6 +76,10 @@ func newServerCmd(opts Options) *cobra.Command {
 	cmd.Flags().String("listen", "", "HTTP/WS listen address (empty keeps headless mode)")
 	cmd.Flags().StringSlice("api-token", nil, "Static API tokens in token:type:id form")
 	cmd.Flags().Bool("allow-remote-dev", false, "Allow non-loopback --dev listeners")
+	cmd.Flags().String("plugin-dir", "", "Directory containing external go-plugin provider binaries")
+	cmd.Flags().String("nib-url", "", "nib control-plane base URL (enables the nib adapter)")
+	cmd.Flags().String("nib-token-ref", "", "Secret reference for the nib bearer token")
+	cmd.Flags().String("nib-ingress-url", "", "Ingress URL advertised to remote nib collectors")
 	return cmd
 }
 
@@ -91,22 +97,33 @@ type serverConfig struct {
 	allowRemoteDev    bool
 	apiTokens         []server.TokenEntry
 	devMode           bool
+	pluginDir         string
+	nibURL            string
+	nibTokenRef       string
+	nibIngressURL     string
+}
+
+func (c serverConfig) nibEnabled() bool {
+	return c.nib || strings.TrimSpace(c.nibURL) != ""
 }
 
 type serverRuntime struct {
-	engine      *engine.Engine
-	watchMgr    *watch.Manager
-	collectors  *local.LocalCollectorHost
-	coalescer   *thalamus.VirtualSensorCoalescer
-	blindspot   *blindspot.Reservoir
-	loader      *planAwareUnitLoader
-	schemas     *lang.SchemaRegistry
-	judgePool   *judgepool.Pool
-	shadowPool  *judgepool.Pool
-	shadowRec   *shadow.Recorder
-	shadowCoord *shadowCoordinator
-	retireMu    sync.RWMutex
-	retireHook  func(context.Context, string, string)
+	engine          *engine.Engine
+	watchMgr        *watch.Manager
+	collectors      spi.CollectorHost
+	localCollectors *local.LocalCollectorHost
+	pluginHost      *pluginhost.Host
+	nibIngress      server.NibIngressHandler
+	coalescer       *thalamus.VirtualSensorCoalescer
+	blindspot       *blindspot.Reservoir
+	loader          *planAwareUnitLoader
+	schemas         *lang.SchemaRegistry
+	judgePool       *judgepool.Pool
+	shadowPool      *judgepool.Pool
+	shadowRec       *shadow.Recorder
+	shadowCoord     *shadowCoordinator
+	retireMu        sync.RWMutex
+	retireHook      func(context.Context, string, string)
 }
 
 func (r *serverRuntime) setRetireHook(hook func(context.Context, string, string)) {
@@ -125,14 +142,20 @@ func (r *serverRuntime) publishRetired(ctx context.Context, unitID, reason strin
 }
 
 type serverComponents struct {
-	deps       plugin.ProviderDeps
-	providers  *plugin.Registry
-	schemas    *lang.SchemaRegistry
-	blobs      *local.LocalCASBlobStore
-	collectors *local.LocalCollectorHost
-	cursors    *sensorCursorMirror
-	runner     *local.LocalActionRunner
-	bridge     *pluginActionBridge
+	deps            plugin.ProviderDeps
+	providers       *plugin.Registry
+	schemas         *lang.SchemaRegistry
+	blobs           spi.BlobStore
+	collectors      spi.CollectorHost
+	localCollectors *local.LocalCollectorHost
+	cursors         *sensorCursorMirror
+	runner          spi.ActionRunner
+	localRunner     *local.LocalActionRunner
+	tasks           spi.TaskRunner
+	pluginHost      *pluginhost.Host
+	nibAdapter      *nibadapter.Adapter
+	nibIngress      server.NibIngressHandler
+	bridge          *pluginActionBridge
 }
 
 func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
@@ -151,13 +174,9 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 	if err != nil {
 		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	driver, err := cmd.Flags().GetString("db-driver")
+	driver, dsn, err := resolveDBConfig(cmd, stateDir)
 	if err != nil {
-		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
-	}
-	dsn, err := cmd.Flags().GetString("dsn")
-	if err != nil {
-		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+		return serverConfig{}, err
 	}
 	intervals, err := parseServerIntervals(cmd)
 	if err != nil {
@@ -185,8 +204,21 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 	if err != nil {
 		return serverConfig{}, err
 	}
-	if driver == "sqlite" && dsn == "" {
-		dsn = filepath.Join(stateDir, "nerv.db")
+	pluginDir, err := cmd.Flags().GetString("plugin-dir")
+	if err != nil {
+		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	nibURL, err := cmd.Flags().GetString("nib-url")
+	if err != nil {
+		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	nibTokenRef, err := cmd.Flags().GetString("nib-token-ref")
+	if err != nil {
+		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	nibIngressURL, err := cmd.Flags().GetString("nib-ingress-url")
+	if err != nil {
+		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	return serverConfig{
 		configDir:         configDir,
@@ -202,6 +234,10 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 		allowRemoteDev:    listenCfg.allowRemoteDev,
 		apiTokens:         listenCfg.apiTokens,
 		devMode:           dev,
+		pluginDir:         strings.TrimSpace(pluginDir),
+		nibURL:            strings.TrimSpace(nibURL),
+		nibTokenRef:       strings.TrimSpace(nibTokenRef),
+		nibIngressURL:     strings.TrimSpace(nibIngressURL),
 	}, nil
 }
 
@@ -333,7 +369,7 @@ func runServer(cmd *cobra.Command, opts Options) error {
 		}
 	}()
 
-	runtime, err := newServerRuntime(cfg, opts, st)
+	runtime, err := newServerRuntime(ctx, cfg, opts, st)
 	if err != nil {
 		return err
 	}
@@ -385,6 +421,7 @@ func newHTTPServer(cfg serverConfig, opts Options, st store.Store, runtime *serv
 		Shadow:     runtime.shadowRec,
 		Neurons:    runtime.engine,
 		Blindspot:  runtime.blindspot,
+		NibIngress: runtime.nibIngress,
 		DBDriver:   cfg.driver,
 		StaticFS:   staticFS,
 		Auth: server.AuthConfig{
@@ -451,8 +488,8 @@ func abortServerStartup(ctx context.Context, runtime *serverRuntime, st store.St
 	return startErr
 }
 
-func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRuntime, error) {
-	components, err := newServerComponents(cfg, opts, st)
+func newServerRuntime(ctx context.Context, cfg serverConfig, opts Options, st store.Store) (*serverRuntime, error) {
+	components, err := newServerComponents(ctx, cfg, opts, st)
 	if err != nil {
 		return nil, err
 	}
@@ -477,6 +514,7 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 		Blobs:                components.blobs,
 		Collectors:           collectorHost,
 		Runner:               components.runner,
+		Tasks:                components.tasks,
 		ReminderPollInterval: cfg.reminderInterval,
 		Now:                  components.deps.Now,
 		JudgePool:            judgePool,
@@ -512,6 +550,9 @@ func newServerRuntime(cfg serverConfig, opts Options, st store.Store) (*serverRu
 	rt.engine = eng
 	rt.watchMgr = watchMgr
 	rt.collectors = components.collectors
+	rt.localCollectors = components.localCollectors
+	rt.pluginHost = components.pluginHost
+	rt.nibIngress = components.nibIngress
 	rt.coalescer = coalescer
 	rt.blindspot = reservoir
 	rt.loader = loader
@@ -562,8 +603,8 @@ func newServerWatchManager(cfg serverConfig, components *serverComponents, st st
 		Units:          st,
 		Registry:       components.schemas,
 		Loader:         loader,
-		ModuleResolver: buildValidateOptions(moduleRoot, cfg.stateDir, cfg.nib).ModuleResolver,
-		NibEnabled:     cfg.nib,
+		ModuleResolver: buildValidateOptions(moduleRoot, cfg.stateDir, cfg.nibEnabled()).ModuleResolver,
+		NibEnabled:     cfg.nibEnabled(),
 		Now:            components.deps.Now,
 	})
 	if err != nil {
@@ -619,7 +660,7 @@ func newPlanAwareUnitLoader(st store.Store, components *serverComponents, eng *e
 	return loader
 }
 
-func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serverComponents, error) {
+func newServerComponents(ctx context.Context, cfg serverConfig, opts Options, st store.Store) (*serverComponents, error) {
 	deps, err := newServerDependencies(cfg, opts)
 	if err != nil {
 		return nil, err
@@ -628,43 +669,180 @@ func newServerComponents(cfg serverConfig, opts Options, st store.Store) (*serve
 	if providers == nil {
 		providers = DefaultProviderRegistry()
 	}
+	host, err := startPluginHost(ctx, cfg, providers)
+	if err != nil {
+		return nil, err
+	}
 	schemas, err := buildSchemaRegistry(opts, providers)
 	if err != nil {
+		closeServerInit(nil, host)
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	blobs, err := local.NewLocalCASBlobStore(filepath.Join(cfg.stateDir, "blobs"))
 	if err != nil {
+		closeServerInit(nil, host)
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	cursors := newSensorCursorMirror(st)
-	collectors, err := local.NewLocalCollectorHost(local.CollectorHostOptions{
+	localCollectors, err := local.NewLocalCollectorHost(local.CollectorHostOptions{
 		Cursors: cursors,
 		Blobs:   blobs,
 		Now:     deps.Now,
 	})
 	if err != nil {
+		closeServerInit(nil, host)
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	runner, err := local.NewLocalActionRunner(local.ActionRunnerOptions{})
+	localRunner, err := local.NewLocalActionRunner(local.ActionRunnerOptions{})
 	if err != nil {
+		closeServerInit(localCollectors, host)
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
 	bridge := newPluginActionBridge()
 	bridge.setStore(st)
 	bridge.setRouteRuntime(providers, deps)
-	if err := registerProviderBridges(providers, collectors, runner, bridge, deps); err != nil {
+	if err := registerProviderBridges(providers, localCollectors, localRunner, bridge, deps); err != nil {
+		closeServerInit(localCollectors, host)
 		return nil, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	return &serverComponents{
-		deps:       deps,
-		providers:  providers,
-		schemas:    schemas,
-		blobs:      blobs,
-		collectors: collectors,
-		cursors:    cursors,
-		runner:     runner,
-		bridge:     bridge,
-	}, nil
+	components := &serverComponents{
+		deps:            deps,
+		providers:       providers,
+		schemas:         schemas,
+		blobs:           blobs,
+		collectors:      localCollectors,
+		localCollectors: localCollectors,
+		cursors:         cursors,
+		runner:          localRunner,
+		localRunner:     localRunner,
+		tasks:           local.NewLocalTaskRunner(),
+		pluginHost:      host,
+		bridge:          bridge,
+	}
+	if err := wireNibComponents(ctx, cfg, opts, deps, st, components); err != nil {
+		cleanupServerComponents(components)
+		return nil, err
+	}
+	return components, nil
+}
+
+func startPluginHost(ctx context.Context, cfg serverConfig, providers *plugin.Registry) (*pluginhost.Host, error) {
+	if cfg.pluginDir == "" {
+		return nil, nil
+	}
+	host, err := pluginhost.NewHost(pluginhost.HostConfig{PluginDir: cfg.pluginDir})
+	if err != nil {
+		return nil, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: discover plugins in %q: %w", cfg.pluginDir, err)}
+	}
+	if err := host.Start(ctx); err != nil {
+		_ = host.Close(context.Background())
+		return nil, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: start plugins in %q: %w", cfg.pluginDir, err)}
+	}
+	if err := host.RegisterAll(providers); err != nil {
+		_ = host.Close(context.Background())
+		return nil, &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: register plugins: %w", err)}
+	}
+	return host, nil
+}
+
+func closeServerInit(localCollectors *local.LocalCollectorHost, host *pluginhost.Host) {
+	if localCollectors != nil {
+		_ = localCollectors.Close(context.Background())
+	}
+	if host != nil {
+		_ = host.Close(context.Background())
+	}
+}
+
+func wireNibComponents(ctx context.Context, cfg serverConfig, opts Options, deps plugin.ProviderDeps, st store.Store, components *serverComponents) error {
+	if cfg.nibURL == "" {
+		return nil
+	}
+	token, err := resolveNibToken(ctx, cfg, deps)
+	if err != nil {
+		return err
+	}
+	ingressSecrets, err := resolveIngressSecretStore(opts)
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: configure nib ingress secret store: %w", err)}
+	}
+	if ingressSecrets == nil && strings.TrimSpace(cfg.nibIngressURL) != "" {
+		return &ExitError{
+			Code: ExitUsageOrValidationError,
+			Err:  fmt.Errorf("nerv: --nib-ingress-url requires a shared ingress secret store (set %s)", EnvIngressSecretDir),
+		}
+	}
+	nibCfg := nibadapter.Config{
+		BaseURL:         cfg.nibURL,
+		BearerToken:     token,
+		IngressURL:      cfg.nibIngressURL,
+		HTTPClient:      opts.HTTPClient,
+		LocalCollectors: components.localCollectors,
+		LocalActions:    components.localRunner,
+		LocalRouteLookup: func(lookupCtx context.Context, operationID string) (string, string, bool, error) {
+			route, _, found, err := components.bridge.lookupDurableRoute(lookupCtx, operationID)
+			if err != nil || !found {
+				return "", "", false, err
+			}
+			return route.Provider, route.ActionType, true, nil
+		},
+		Now:            deps.Now,
+		EvalCacheStore: st,
+		IngressSecrets: ingressSecrets,
+	}
+	nibAdp, err := nibadapter.New(nibCfg)
+	if err != nil {
+		return &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: create nib adapter: %w", err)}
+	}
+	components.nibAdapter = nibAdp
+	components.collectors = nibAdp.CollectorHost()
+	components.runner = nibAdp.ActionRunner()
+	components.tasks = nibAdp.TaskRunner()
+	components.blobs = nibAdp.BlobStore()
+	components.nibIngress = nibIngressBridge{inner: nibAdp}
+	return nil
+}
+
+func resolveNibToken(ctx context.Context, cfg serverConfig, deps plugin.ProviderDeps) (string, error) {
+	if cfg.nibTokenRef == "" {
+		return "", nil
+	}
+	if _, err := plugin.ParseSecretRef(cfg.nibTokenRef); err != nil {
+		return "", &ExitError{Code: ExitUsageOrValidationError, Err: fmt.Errorf("nerv: invalid --nib-token-ref: %w", err)}
+	}
+	value, err := deps.Secrets.Resolve(ctx, cfg.nibTokenRef)
+	if err != nil {
+		return "", &ExitError{Code: ExitRuntimeError, Err: fmt.Errorf("nerv: resolve --nib-token-ref: %w", err)}
+	}
+	return value.Value(), nil
+}
+
+func cleanupServerComponents(components *serverComponents) {
+	if components == nil {
+		return
+	}
+	closeServerInit(components.localCollectors, components.pluginHost)
+}
+
+type nibIngressBridge struct {
+	inner *nibadapter.Adapter
+}
+
+func (b nibIngressBridge) HandleIngressBatch(ctx context.Context, collectorID, bearerToken string, events []protocol.EventEnvelope) error {
+	if b.inner == nil {
+		return server.ErrNibIngressUnauthorized
+	}
+	err := b.inner.HandleIngressBatch(ctx, collectorID, bearerToken, events)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, nibadapter.ErrIngressUnauthorized) {
+		return server.ErrNibIngressUnauthorized
+	}
+	if errors.Is(err, nibadapter.ErrIngressInvalid) {
+		return fmt.Errorf("%w: %w", server.ErrNibIngressInvalid, err)
+	}
+	return err
 }
 
 func newServerDependencies(cfg serverConfig, opts Options) (plugin.ProviderDeps, error) {
@@ -693,7 +871,7 @@ func newServerDependencies(cfg serverConfig, opts Options) (plugin.ProviderDeps,
 
 func loadInitialUnits(ctx context.Context, cfg serverConfig, runtime *serverRuntime) error {
 	if cfg.configDir != "" {
-		plan, diags, compileErr := lang.CompileDir(ctx, cfg.configDir, runtime.schemas, buildValidateOptions(cfg.configDir, cfg.stateDir, cfg.nib))
+		plan, diags, compileErr := lang.CompileDir(ctx, cfg.configDir, runtime.schemas, buildValidateOptions(cfg.configDir, cfg.stateDir, cfg.nibEnabled()))
 		if compileErr != nil {
 			return &ExitError{Code: ExitUsageOrValidationError, Err: fmt.Errorf("nerv: compile config dir %q: %w", cfg.configDir, compileErr)}
 		}
@@ -721,38 +899,11 @@ func shutdownServer(runtime *serverRuntime, st store.Store, srv *server.Server) 
 	defer cancel()
 	var errs []error
 	if srv != nil {
-		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
+		appendShutdownError(&errs, srv.Shutdown(shutdownCtx))
 		srv.Hub().Close()
 	}
-	if err := runtime.engine.Stop(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-		errs = append(errs, err)
-	}
-	if runtime.shadowCoord != nil {
-		if err := runtime.shadowCoord.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
-	}
-	if runtime.judgePool != nil {
-		if err := runtime.judgePool.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
-	}
-	if runtime.shadowPool != nil {
-		if err := runtime.shadowPool.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
-	}
-	if runtime.coalescer != nil {
-		if err := runtime.coalescer.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
-	} else if runtime.collectors != nil {
-		if err := runtime.collectors.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) {
-			errs = append(errs, err)
-		}
-	}
+	appendShutdownError(&errs, runtime.engine.Stop(shutdownCtx))
+	closeRuntimeResources(shutdownCtx, runtime, &errs)
 	if err := st.Close(); err != nil {
 		errs = append(errs, err)
 	}
@@ -760,6 +911,41 @@ func shutdownServer(runtime *serverRuntime, st store.Store, srv *server.Server) 
 		return &ExitError{Code: ExitRuntimeError, Err: errors.Join(errs...)}
 	}
 	return nil
+}
+
+type shutdownCloser interface {
+	Close(context.Context) error
+}
+
+func appendShutdownError(errs *[]error, err error) {
+	if err != nil && !errors.Is(err, context.Canceled) {
+		*errs = append(*errs, err)
+	}
+}
+
+func closeRuntimeResources(ctx context.Context, runtime *serverRuntime, errs *[]error) {
+	if runtime.shadowCoord != nil {
+		appendShutdownError(errs, runtime.shadowCoord.Close(ctx))
+	}
+	if runtime.judgePool != nil {
+		appendShutdownError(errs, runtime.judgePool.Close(ctx))
+	}
+	if runtime.shadowPool != nil {
+		appendShutdownError(errs, runtime.shadowPool.Close(ctx))
+	}
+	if runtime.coalescer != nil {
+		appendShutdownError(errs, runtime.coalescer.Close(ctx))
+	} else if runtime.collectors != nil {
+		if closer, ok := runtime.collectors.(shutdownCloser); ok {
+			appendShutdownError(errs, closer.Close(ctx))
+		}
+	}
+	if runtime.localCollectors != nil {
+		appendShutdownError(errs, runtime.localCollectors.Close(ctx))
+	}
+	if runtime.pluginHost != nil {
+		appendShutdownError(errs, runtime.pluginHost.Close(ctx))
+	}
 }
 
 type actionHandlerKey struct {
@@ -1324,7 +1510,7 @@ func (b *pluginActionBridge) unitIDForOperation(operationID string) string {
 	if !ok {
 		return ""
 	}
-	if isSyntheticJudgeTail(tail) {
+	if isSyntheticCompletionTail(tail) {
 		return ""
 	}
 	return decodeTriggerUnitID(tail, b.knownUnitIDs())
@@ -1365,7 +1551,7 @@ func (b *pluginActionBridge) unitIDForExecute(req plugin.ActionRequest) string {
 			triggerKey = rest
 		}
 	}
-	if isJudgeCompletionTrigger(triggerKey) || (triggerKey == tail && isSyntheticJudgeTail(tail)) {
+	if isSyntheticCompletionTail(triggerKey) {
 		return ""
 	}
 	return decodeTriggerUnitID(decodeTail, b.knownUnitIDs())
@@ -1381,6 +1567,14 @@ func isJudgeCompletionTrigger(triggerKey string) bool {
 
 func isSyntheticJudgeTail(tail string) bool {
 	return isJudgeCompletionTrigger(tail) || strings.Contains(tail, ":signal:judge.completed:judge:")
+}
+
+func isTaskCompletionTrigger(triggerKey string) bool {
+	return strings.HasPrefix(triggerKey, "signal:task.completed:task:")
+}
+
+func isSyntheticCompletionTail(tail string) bool {
+	return isSyntheticJudgeTail(tail) || isTaskCompletionTrigger(tail) || strings.Contains(tail, ":signal:task.completed:task:")
 }
 
 func isSyntheticJudgeOperation(operationID string) bool {
@@ -3259,53 +3453,93 @@ func (l *planAwareUnitLoader) buildJudgeBindings(unitID string, plan *lang.Compi
 	}
 	raw := make(map[string]rawJudgeBinding, len(plan.Judges))
 	for _, judge := range plan.Judges {
-		providerName := normalizeProviderName(judge.Provider, judge.TypeName)
-		if providerName != "typesafe" {
-			return nil, fmt.Errorf("cli: judge %s uses unsupported provider %q", judge.Address, providerName)
-		}
-		provider, ok := matchJudgeProvider(plan, judge)
-		if !ok {
-			return nil, fmt.Errorf("cli: provider %q not found for judge %s", judge.Provider, judge.Address)
-		}
-		cfgJSON, err := buildJudgeConfigJSON(provider, judge)
+		binding, err := l.buildRawJudgeBinding(judge, plan)
 		if err != nil {
-			return nil, fmt.Errorf("cli: encode judge config %s: %w", judge.Address, err)
+			return nil, err
 		}
+		raw[judge.Address] = binding
+	}
+	if err := validateJudgeShadows(plan, raw); err != nil {
+		return nil, err
+	}
+	return l.wrapJudgeBindings(unitID, plan, raw), nil
+}
+
+func (l *planAwareUnitLoader) buildRawJudgeBinding(judge lang.PlanExternalNode, plan *lang.CompiledPlan) (rawJudgeBinding, error) {
+	providerName := normalizeProviderName(judge.Provider, judge.TypeName)
+	provider, ok := matchJudgeProvider(plan, judge)
+	if !ok {
+		return rawJudgeBinding{}, fmt.Errorf("cli: provider %q not found for judge %s", judge.Provider, judge.Address)
+	}
+	cfgJSON, err := buildJudgeConfigJSON(provider, judge)
+	if err != nil {
+		return rawJudgeBinding{}, fmt.Errorf("cli: encode judge config %s: %w", judge.Address, err)
+	}
+	evaluator, trust, host, err := l.newJudgeEvaluator(providerName, judge.Address, cfgJSON)
+	if err != nil {
+		return rawJudgeBinding{}, err
+	}
+	kind, ok := l.judgeKindFor(judge, providerName)
+	if !ok {
+		return rawJudgeBinding{}, fmt.Errorf("cli: unsupported judge type %q for %s", judge.TypeName, judge.Address)
+	}
+	return rawJudgeBinding{
+		node: judge,
+		binding: engine.JudgeBinding{
+			Evaluator:     evaluator,
+			Kind:          kind,
+			EndpointTrust: trust,
+			EndpointHost:  host,
+		},
+	}, nil
+}
+
+func (l *planAwareUnitLoader) newJudgeEvaluator(providerName, judgeAddr string, cfgJSON []byte) (plugin.JudgeEvaluator, plugin.EndpointTrust, string, error) {
+	if providerName == "typesafe" {
 		evaluator, trust, host, err := typesafe.NewEvaluator(cfgJSON, l.deps)
 		if err != nil {
-			return nil, fmt.Errorf("cli: create judge evaluator %s: %w", judge.Address, err)
+			return nil, "", "", fmt.Errorf("cli: create judge evaluator %s: %w", judgeAddr, err)
 		}
-		kind, ok := judgeKindFromTypeName(judge.TypeName)
-		if !ok {
-			return nil, fmt.Errorf("cli: unsupported judge type %q for %s", judge.TypeName, judge.Address)
-		}
-		raw[judge.Address] = rawJudgeBinding{
-			node: judge,
-			binding: engine.JudgeBinding{
-				Evaluator:     evaluator,
-				Kind:          kind,
-				EndpointTrust: trust,
-				EndpointHost:  host,
-			},
-		}
+		return evaluator, trust, host, nil
 	}
+	var (
+		found      bool
+		registered plugin.Provider
+	)
+	if l.providers != nil {
+		registered, found = l.providers.Get(providerName)
+	}
+	judgeProvider, isJudgeProvider := registered.(plugin.JudgeProvider)
+	if !found || !isJudgeProvider {
+		return nil, "", "", fmt.Errorf("cli: judge %s uses unsupported provider %q", judgeAddr, providerName)
+	}
+	evaluator, trust, host, err := judgeProvider.NewJudgeEvaluator(cfgJSON, l.deps)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("cli: create judge evaluator %s: %w", judgeAddr, err)
+	}
+	return evaluator, trust, host, nil
+}
+
+func validateJudgeShadows(plan *lang.CompiledPlan, raw map[string]rawJudgeBinding) error {
 	for _, judge := range plan.Judges {
 		if !judge.Shadow {
 			continue
 		}
 		primary, ok := raw[judge.ShadowOf]
 		if !ok || primary.node.Shadow {
-			return nil, fmt.Errorf("cli: shadow judge %s references missing primary %q", judge.Address, judge.ShadowOf)
+			return fmt.Errorf("cli: shadow judge %s references missing primary %q", judge.Address, judge.ShadowOf)
 		}
 		if _, ok := raw[judge.Address]; !ok {
-			return nil, fmt.Errorf("cli: shadow judge %s binding missing", judge.Address)
+			return fmt.Errorf("cli: shadow judge %s binding missing", judge.Address)
 		}
 	}
+	return nil
+}
+
+func (l *planAwareUnitLoader) wrapJudgeBindings(unitID string, plan *lang.CompiledPlan, raw map[string]rawJudgeBinding) map[judgeBindingKey]engine.JudgeBinding {
+	out := make(map[judgeBindingKey]engine.JudgeBinding, len(plan.Judges))
 	for _, judge := range plan.Judges {
-		entry, ok := raw[judge.Address]
-		if !ok {
-			return nil, fmt.Errorf("cli: judge %s binding missing", judge.Address)
-		}
+		entry := raw[judge.Address]
 		binding := entry.binding
 		wrapped := &cliJudgeEvaluator{
 			inner:        entry.binding.Evaluator,
@@ -3322,21 +3556,33 @@ func (l *planAwareUnitLoader) buildJudgeBindings(unitID string, plan *lang.Compi
 		binding.Evaluator = wrapped
 		out[judgeBindingKey{UnitID: unitID, JudgeAddr: judge.Address}] = binding
 	}
-	return out, nil
+	return out
 }
 
 func matchJudgeProvider(plan *lang.CompiledPlan, judge lang.PlanExternalNode) (lang.PlanProvider, bool) {
+	if plan == nil {
+		return lang.PlanProvider{}, false
+	}
+	providerName := normalizeProviderName(judge.Provider, judge.TypeName)
+	binding := strings.TrimSpace(judge.Provider)
 	for _, provider := range plan.Providers {
-		if provider.Address == judge.Provider {
+		if provider.Address == binding {
 			return provider, true
 		}
 	}
+	prefix := "provider." + providerName
+	if binding != "" && binding != prefix {
+		return lang.PlanProvider{}, false
+	}
 	for _, provider := range plan.Providers {
-		if provider.Name == "typesafe" && provider.Alias == "" {
+		if provider.Name == providerName && provider.Alias == "" {
 			return provider, true
 		}
 	}
-	return lang.PlanProvider{}, false
+	if providerName == "typesafe" {
+		return lang.PlanProvider{}, false
+	}
+	return lang.PlanProvider{Address: binding, Name: providerName}, true
 }
 
 func buildJudgeConfigJSON(provider lang.PlanProvider, judge lang.PlanExternalNode) ([]byte, error) {
@@ -3376,6 +3622,57 @@ func judgeKindFromTypeName(typeName string) (spi.JudgeKind, bool) {
 	case strings.HasSuffix(typeName, "_choice"):
 		return spi.JudgeKindChoice, true
 	case strings.HasSuffix(typeName, "_score"):
+		return spi.JudgeKindScore, true
+	default:
+		return "", false
+	}
+}
+
+func (l *planAwareUnitLoader) judgeKindFor(judge lang.PlanExternalNode, providerName string) (spi.JudgeKind, bool) {
+	if l != nil && l.providers != nil {
+		if provider, ok := l.providers.Get(providerName); ok {
+			for _, schema := range provider.Schemas() {
+				if schema.Kind != lang.KindJudge || schema.TypeName != judge.TypeName {
+					continue
+				}
+				if kind, ok := judgeKindFromSchema(schema); ok {
+					return kind, true
+				}
+				break
+			}
+		}
+	}
+	return judgeKindFromTypeName(judge.TypeName)
+}
+
+func judgeKindFromSchema(schema lang.BlockSchema) (spi.JudgeKind, bool) {
+	kinds := make(map[spi.JudgeKind]struct{})
+	for _, answer := range schema.OutputAnswers {
+		if kind, ok := judgeKindFromAnswer(answer); ok {
+			kinds[kind] = struct{}{}
+		}
+	}
+	if schema.DynamicAnswerKind != lang.AnswerNone {
+		if kind, ok := judgeKindFromAnswer(schema.DynamicAnswerKind); ok {
+			kinds[kind] = struct{}{}
+		}
+	}
+	if len(kinds) != 1 {
+		return "", false
+	}
+	for kind := range kinds {
+		return kind, true
+	}
+	return "", false
+}
+
+func judgeKindFromAnswer(answer lang.AnswerKind) (spi.JudgeKind, bool) {
+	switch answer {
+	case lang.AnswerProb:
+		return spi.JudgeKindNoul, true
+	case lang.AnswerClass:
+		return spi.JudgeKindChoice, true
+	case lang.AnswerScore:
 		return spi.JudgeKindScore, true
 	default:
 		return "", false
@@ -3727,6 +4024,8 @@ type coalescedEventDelivery struct {
 const coalescedDeliveryRetryAttempts = 60
 const coalescedDeliveryDedupLimit = coalescedReplayBufferLimit * 2
 
+var errRemoteIngressBaselinePending = errors.New("cli: remote ingress snapshot baseline join pending")
+
 func (d *coalescedEventDelivery) stop() {
 	if d != nil {
 		d.stopped.Store(true)
@@ -3734,12 +4033,19 @@ func (d *coalescedEventDelivery) stop() {
 }
 
 func (d *coalescedEventDelivery) deliver(ctx context.Context, raw protocol.EventEnvelope) error {
+	remoteIngress := nibadapter.IsIngressDelivery(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped.Load() {
 		return nil
 	}
 	if d.baselinePending {
+		if remoteIngress {
+			// A remote ingress POST must not be acknowledged while the event is
+			// only queued in memory. Return a retryable sink error so the
+			// worker keeps its cursor and retries the same event ID.
+			return errRemoteIngressBaselinePending
+		}
 		d.pendingLive = append(d.pendingLive, raw)
 		return nil
 	}

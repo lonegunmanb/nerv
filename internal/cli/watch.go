@@ -272,22 +272,15 @@ func watchStoreConfig(cmd *cobra.Command) (stateDir, driver, dsn string, err err
 	if err != nil {
 		return "", "", "", &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	driver, err = cmd.Flags().GetString("db-driver")
+	driver, dsn, err = resolveDBConfig(cmd, stateDir)
 	if err != nil {
-		return "", "", "", &ExitError{Code: ExitRuntimeError, Err: err}
-	}
-	dsn, err = cmd.Flags().GetString("dsn")
-	if err != nil {
-		return "", "", "", &ExitError{Code: ExitRuntimeError, Err: err}
+		return "", "", "", err
 	}
 	if driver == "memory" {
 		return "", "", "", &ExitError{
 			Code: ExitUsageOrValidationError,
 			Err:  errors.New("nerv: watch commands require a persistent driver; --db-driver=memory is not supported"),
 		}
-	}
-	if driver == "sqlite" && dsn == "" {
-		dsn = filepath.Join(stateDir, "nerv.db")
 	}
 	return stateDir, driver, dsn, nil
 }

@@ -81,6 +81,10 @@ func (e *Engine) WaitJudgeIdle(ctx context.Context) error {
 }
 
 func (e *Engine) dispatchJudges(ctx context.Context, unitID string, ev protocol.EventEnvelope) {
+	e.dispatchJudgesWithOverrides(ctx, unitID, ev, eventEvalOverrides{})
+}
+
+func (e *Engine) dispatchJudgesWithOverrides(ctx context.Context, unitID string, ev protocol.EventEnvelope, ov eventEvalOverrides) {
 	if e.cfg.JudgePool == nil {
 		return
 	}
@@ -91,7 +95,13 @@ func (e *Engine) dispatchJudges(ctx context.Context, unitID string, ev protocol.
 	if e.judgeGate.isClosed() {
 		return
 	}
-	evMap, hydrateErr := e.hydrateJudgeEventMap(ctx, ev)
+	var evMap map[string]any
+	var hydrateErr error
+	if ov.selfEvent != nil {
+		evMap = ov.selfEvent
+	} else {
+		evMap, hydrateErr = e.hydrateJudgeEventMap(ctx, ev)
+	}
 	for _, node := range unit.plan.Judges {
 		if !eventMatchesOn(node.OnExpr, ev) {
 			continue
@@ -100,11 +110,11 @@ func (e *Engine) dispatchJudges(ctx context.Context, unitID string, ev protocol.
 			e.dispatchJudgeError(ctx, unit, node, ev, evMap, hydrateErr)
 			continue
 		}
-		evalCtx := replay.EvalContext{
+		evalCtx := ov.apply(replay.EvalContext{
 			SelfKey:   ev.ResourceKey,
 			SelfEvent: evMap,
 			Gates:     unit.copyGateSnapshots(),
-		}
+		})
 		when, err := unit.eval.EvalJudgeWhen(node.Address, evalCtx)
 		if err != nil {
 			e.dispatchJudgeError(ctx, unit, node, ev, evMap, err)

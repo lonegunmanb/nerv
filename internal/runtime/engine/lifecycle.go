@@ -140,6 +140,7 @@ func (e *Engine) SleepUnit(ctx context.Context, unitID, _ string) error {
 	}
 	if unit != nil {
 		unit.setLifecycleStatus(store.UnitStatusDormant)
+		unit.taskGeneration.Add(1)
 	}
 	e.syncRouterUnitStatus(unitID, store.UnitStatusDormant)
 	return nil

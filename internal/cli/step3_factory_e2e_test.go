@@ -912,6 +912,28 @@ type fakeSofaServer struct {
 	mu             sync.Mutex
 	runs           map[string]sofa.RunInfo
 	CreateRunCalls int
+	GetRunCalls    int
+	abortCreates   int
+	createAccepted chan struct{}
+	createRelease  chan struct{}
+}
+
+func (s *fakeSofaServer) holdNextCreateAbort() (<-chan struct{}, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	accepted := make(chan struct{})
+	release := make(chan struct{})
+	s.abortCreates++
+	s.createAccepted = accepted
+	s.createRelease = release
+	var once sync.Once
+	return accepted, func() { once.Do(func() { close(release) }) }
+}
+
+func (s *fakeSofaServer) getRunCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.GetRunCalls
 }
 
 func (s *fakeSofaServer) completeRun(t *testing.T) string {
@@ -952,6 +974,7 @@ func (s *fakeSofaServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		runs := slices.Collect(maps.Values(s.runs))
 		step2JSON(w, http.StatusOK, map[string]any{"runs": runs})
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, step3Runs+"/"):
+		s.GetRunCalls++
 		id := strings.TrimPrefix(r.URL.Path, step3Runs+"/")
 		run, ok := s.runs[id]
 		if !ok {
@@ -995,5 +1018,15 @@ func (s *fakeSofaServer) create(w http.ResponseWriter, r *http.Request) {
 	}
 	run := sofa.RunInfo{RunID: id, Status: "RUNNING", UpdatedAt: step3Epoch}
 	s.runs[id] = run
+	if s.abortCreates > 0 {
+		s.abortCreates--
+		if s.createAccepted != nil {
+			accepted, release := s.createAccepted, s.createRelease
+			s.createAccepted, s.createRelease = nil, nil
+			close(accepted)
+			<-release
+		}
+		panic(http.ErrAbortHandler)
+	}
 	step2JSON(w, http.StatusCreated, run)
 }
