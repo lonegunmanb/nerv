@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -34,27 +35,29 @@ type physicalIngress struct {
 	host *configAwareCollectorHost
 }
 
-func (p *physicalIngress) handle(ctx context.Context, spec spi.CollectorSpec, ev protocol.EventEnvelope) {
+func (p *physicalIngress) handle(ctx context.Context, spec spi.CollectorSpec, ev protocol.EventEnvelope) error {
 	if p == nil || p.host == nil {
-		return
+		return nil
 	}
 	sensorKey := coalescedSensorKey(spec)
-	p.host.recordPhysicalEvent(ctx, sensorKey, spec.Guarantee, ev)
+	if err := p.host.recordPhysicalEvent(ctx, sensorKey, spec.Guarantee, ev); err != nil {
+		return err
+	}
 	if p.host.router == nil {
-		return
+		return nil
 	}
-	result, _, err := p.host.router.RouteAndSample(ctx, ev, p.host.reservoir)
-	if err != nil {
-		return
-	}
-	for _, unitID := range result.WakeDormantUnitIDs {
-		if !p.host.unitSubscribedToSensor(ctx, sensorKey, unitID) {
-			continue
+	result, _, routeErr := p.host.router.RouteAndSample(ctx, ev, p.host.reservoir)
+	if routeErr == nil {
+		for _, unitID := range result.WakeDormantUnitIDs {
+			if !p.host.unitSubscribedToSensor(ctx, sensorKey, unitID) {
+				continue
+			}
+			if p.host.wakeUnit != nil {
+				_ = p.host.wakeUnit(ctx, unitID, "passive_wake")
+			}
 		}
-		if p.host.wakeUnit != nil {
-			_ = p.host.wakeUnit(ctx, unitID, "passive_wake")
-		}
 	}
+	return nil
 }
 
 func (h *configAwareCollectorHost) recordPhysicalEvent(
@@ -62,9 +65,9 @@ func (h *configAwareCollectorHost) recordPhysicalEvent(
 	sensorKey string,
 	guarantee spi.DeliveryGuarantee,
 	ev protocol.EventEnvelope,
-) {
+) error {
 	if h == nil || sensorKey == "" {
-		return
+		return nil
 	}
 	nowFn := h.now
 	if nowFn == nil {
@@ -72,8 +75,9 @@ func (h *configAwareCollectorHost) recordPhysicalEvent(
 	}
 	h.sensorBuffer(sensorKey).record(ev, nowFn().UTC())
 	if guarantee == spi.DeliveryStateSnapshot {
-		h.recordSnapshotBaseline(ctx, sensorKey, ev)
+		return h.recordSnapshotBaseline(ctx, sensorKey, ev)
 	}
+	return nil
 }
 
 func (h *configAwareCollectorHost) registerUnitSensors(unitID string, sensorKeys []string) {
@@ -142,13 +146,13 @@ type snapshotBaselineState struct {
 	Events map[string]protocol.EventEnvelope `json:"events"`
 }
 
-func (h *configAwareCollectorHost) recordSnapshotBaseline(ctx context.Context, sensorKey string, ev protocol.EventEnvelope) {
+func (h *configAwareCollectorHost) recordSnapshotBaseline(ctx context.Context, sensorKey string, ev protocol.EventEnvelope) error {
 	key := strings.TrimSpace(ev.ResourceKey)
 	if key == "" {
 		key = strings.TrimSpace(ev.EventID)
 	}
 	if key == "" {
-		return
+		return nil
 	}
 	h.mu.Lock()
 	if h.baselines == nil {
@@ -160,7 +164,7 @@ func (h *configAwareCollectorHost) recordSnapshotBaseline(ctx context.Context, s
 	h.baselines[sensorKey][key] = ev
 	events := cloneEventEnvelopeMap(h.baselines[sensorKey])
 	h.mu.Unlock()
-	h.persistSnapshotBaseline(ctx, sensorKey, events)
+	return h.persistSnapshotBaseline(ctx, sensorKey, events)
 }
 
 func (h *configAwareCollectorHost) snapshotBaselineEvents(ctx context.Context, sensorKey string) []protocol.EventEnvelope {
@@ -204,18 +208,21 @@ func (h *configAwareCollectorHost) snapshotBaselineEvents(ctx context.Context, s
 	return out
 }
 
-func (h *configAwareCollectorHost) persistSnapshotBaseline(ctx context.Context, sensorKey string, events map[string]protocol.EventEnvelope) {
+func (h *configAwareCollectorHost) persistSnapshotBaseline(ctx context.Context, sensorKey string, events map[string]protocol.EventEnvelope) error {
 	if h == nil || h.store == nil || len(events) == 0 {
-		return
+		return nil
 	}
 	sm, err := h.store.StateManager(snapshotBaselineActorType, snapshotBaselineActorID(sensorKey))
 	if err != nil {
-		return
+		return fmt.Errorf("cli: open snapshot baseline for %q: %w", sensorKey, err)
 	}
 	if err := sm.Set(ctx, snapshotBaselineStateKey, snapshotBaselineState{Events: events}); err != nil {
-		return
+		return fmt.Errorf("cli: encode snapshot baseline for %q: %w", sensorKey, err)
 	}
-	_ = sm.Save(ctx)
+	if err := sm.Save(ctx); err != nil {
+		return fmt.Errorf("cli: save snapshot baseline for %q: %w", sensorKey, err)
+	}
+	return nil
 }
 
 func (h *configAwareCollectorHost) loadSnapshotBaseline(ctx context.Context, sensorKey string) map[string]protocol.EventEnvelope {

@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/nerv/pkg/plugin"
 	"github.com/lonegunmanb/nerv/providers/erya"
 	"github.com/lonegunmanb/nerv/providers/github"
+	nibprovider "github.com/lonegunmanb/nerv/providers/nib"
 	"github.com/lonegunmanb/nerv/providers/r42"
 	"github.com/lonegunmanb/nerv/providers/sofa"
 	"github.com/lonegunmanb/nerv/providers/typesafe"
@@ -43,17 +44,21 @@ func (e *ExitError) Error() string { return e.Err.Error() }
 func (e *ExitError) Unwrap() error { return e.Err }
 
 type Options struct {
-	ModuleFetcher modfetch.RemoteFetcher
-	Version       string
-	Registry      *lang.SchemaRegistry
-	Runner        spi.ActionRunner
-	Blobs         spi.BlobStore
-	StoreRegistry *store.Registry
-	Providers     *plugin.Registry
-	Secrets       plugin.SecretResolver
-	HTTPClient    *http.Client
-	DBOpeners     map[string]SQLDBOpener
-	Now           func() time.Time
+	ModuleFetcher  modfetch.RemoteFetcher
+	Version        string
+	Registry       *lang.SchemaRegistry
+	Runner         spi.ActionRunner
+	Blobs          spi.BlobStore
+	StoreRegistry  *store.Registry
+	Providers      *plugin.Registry
+	Secrets        plugin.SecretResolver
+	IngressSecrets interface {
+		StoreIngressSecret(ctx context.Context, name, value string) (string, error)
+		DeleteIngressSecret(ctx context.Context, source string) error
+	}
+	HTTPClient *http.Client
+	DBOpeners  map[string]SQLDBOpener
+	Now        func() time.Time
 }
 
 func NewRootCmd(opts Options) *cobra.Command {
@@ -140,6 +145,7 @@ func DefaultProviderRegistry() *plugin.Registry {
 		typesafe.NewProvider(),
 		erya.NewProvider(),
 		r42.NewProvider(),
+		nibprovider.NewProvider(),
 	} {
 		if err := reg.Register(provider); err != nil {
 			panic(fmt.Sprintf("cli: register default provider %s: %v", provider.Name(), err))

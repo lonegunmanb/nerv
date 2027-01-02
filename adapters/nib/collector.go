@@ -31,6 +31,27 @@ var (
 	ErrCollectorStopped = errors.New("nibadapter: collector stopped during start")
 )
 
+type ingressDeliveryContextKey struct{}
+
+// WithIngressDelivery marks a context as carrying an authenticated remote
+// collector ingress event so hosts do not acknowledge an HTTP request before
+// the event is durably accepted.
+func WithIngressDelivery(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ingressDeliveryContextKey{}, true)
+}
+
+// IsIngressDelivery reports whether ctx carries a remote ingress event.
+func IsIngressDelivery(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(ingressDeliveryContextKey{}).(bool)
+	return marked
+}
+
 type collectorEntry struct {
 	local           bool
 	id              string
@@ -233,6 +254,7 @@ func (h *NibCollectorHost) HandleIngressBatch(ctx context.Context, collectorID, 
 	if err != nil {
 		return err
 	}
+	deliveryCtx := WithIngressDelivery(ctx)
 	for index := range events {
 		sink, err := h.activeSink(collectorID, entry, bearerToken)
 		if err != nil {
@@ -245,7 +267,7 @@ func (h *NibCollectorHost) HandleIngressBatch(ctx context.Context, collectorID, 
 		if err := event.Validate(); err != nil {
 			return fmt.Errorf("%w: %w", ErrIngressInvalid, err)
 		}
-		if err := sink(ctx, event); err != nil {
+		if err := sink(deliveryCtx, event); err != nil {
 			return fmt.Errorf("nibadapter: ingress sink event %q: %w", event.EventID, err)
 		}
 	}

@@ -106,8 +106,13 @@ type Config struct {
 	HTTPClient      *http.Client
 	LocalCollectors spi.CollectorHost
 	LocalActions    spi.ActionRunner
-	PollInterval    time.Duration
-	Now             func() time.Time
+	// LocalRouteLookup reports the durable local provider route for an
+	// operation recovered after restart. It lets Reconcile restore local
+	// ownership even when RemoteRef is empty, while genuinely offloaded
+	// operations (which have no durable local route) still query nib.
+	LocalRouteLookup func(ctx context.Context, operationID string) (provider, actionType string, ok bool, err error)
+	PollInterval     time.Duration
+	Now              func() time.Time
 	// CleanupTimeout bounds best-effort cancellation/secret cleanup issued after
 	// a task deadline expires or a submission outcome becomes ambiguous.
 	CleanupTimeout time.Duration

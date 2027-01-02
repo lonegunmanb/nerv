@@ -9,12 +9,16 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lonegunmanb/nerv/internal/protocol"
 	"github.com/lonegunmanb/nerv/internal/spi"
+	"github.com/lonegunmanb/nerv/pkg/plugin"
+	nibprovider "github.com/lonegunmanb/nerv/providers/nib"
 	nibtask "github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	nibmodel "github.com/lonegunmanb/sofa/nib/model"
@@ -35,6 +39,10 @@ type NibActionRunner struct {
 
 var _ spi.ActionRunner = (*NibActionRunner)(nil)
 
+type localOperationBinder interface {
+	BindOperation(operationID, provider, actionType string) error
+}
+
 func (*NibActionRunner) Kind() string {
 	return "nib"
 }
@@ -47,6 +55,15 @@ func (r *NibActionRunner) Execute(ctx context.Context, req spi.ActionRequest) (s
 		return r.receipt(req.Causal.OperationID, spi.ActionStatusUnknown, "", err.Error()), err
 	}
 	if req.Execution == spi.ExecutionPureNetworkIO && r.adapter.cfg.LocalActions != nil {
+		// A durable local route means an earlier attempt already dispatched
+		// this operation. Reconcile it instead of issuing a second external
+		// mutation after a cold restart, even when no remote ref was persisted.
+		if provider, actionType, owned, lookupErr := r.lookupLocalRoute(ctx, req.Causal.OperationID, req.Provider, req.ActionType); lookupErr != nil {
+			return r.receipt(req.Causal.OperationID, spi.ActionStatusUnknown, "", lookupErr.Error()), lookupErr
+		} else if owned {
+			r.rememberLocal(req.Causal.OperationID)
+			return r.reconcileLocal(ctx, req.Causal.OperationID, "", provider, actionType)
+		}
 		r.rememberLocal(req.Causal.OperationID)
 		return r.adapter.cfg.LocalActions.Execute(ctx, req)
 	}
@@ -113,8 +130,23 @@ func (r *NibActionRunner) Reconcile(ctx context.Context, operationID string, rem
 	if strings.TrimSpace(operationID) == "" {
 		return r.receipt(operationID, spi.ActionStatusUnknown, "", "nibadapter: operation ID must not be blank"), errors.New("nibadapter: operation ID must not be blank")
 	}
-	if r.adapter.cfg.LocalActions != nil && (r.isLocalOwned(operationID) || isProviderRemoteRef(remoteRef)) {
-		return r.adapter.cfg.LocalActions.Reconcile(ctx, operationID, remoteRef)
+	if r.adapter.cfg.LocalActions != nil {
+		localOwned := r.isLocalOwned(operationID) || isProviderRemoteRef(remoteRef)
+		provider, actionType := "", ""
+		if !localOwned {
+			var owned bool
+			var err error
+			provider, actionType, owned, err = r.lookupLocalRoute(ctx, operationID, "", "")
+			if err != nil {
+				return r.receipt(operationID, spi.ActionStatusUnknown, remoteRef, err.Error()), err
+			}
+			if owned {
+				localOwned = true
+			}
+		}
+		if localOwned {
+			return r.reconcileLocal(ctx, operationID, remoteRef, provider, actionType)
+		}
 	}
 
 	wireID := NativeTaskID(kindReflex, operationID)
@@ -133,6 +165,62 @@ func (r *NibActionRunner) Reconcile(ctx context.Context, operationID string, rem
 		return receipt, classErr
 	}
 	return receipt, nil
+}
+
+func (r *NibActionRunner) reconcileLocal(ctx context.Context, operationID, remoteRef, provider, actionType string) (spi.ActionReceipt, error) {
+	r.rememberLocal(operationID)
+	if provider != "" && actionType != "" {
+		if binder, ok := r.adapter.cfg.LocalActions.(localOperationBinder); ok {
+			if err := binder.BindOperation(operationID, provider, actionType); err != nil {
+				return r.receipt(operationID, spi.ActionStatusUnknown, remoteRef, err.Error()), err
+			}
+		}
+	}
+	return r.adapter.cfg.LocalActions.Reconcile(ctx, operationID, remoteRef)
+}
+
+// BindOperation restores local ownership for a recovered operation only when a
+// durable local provider route exists. Offloaded operations have no durable
+// local route and remain routed to nib.
+func (r *NibActionRunner) BindOperation(operationID, provider, actionType string) error {
+	if strings.TrimSpace(operationID) == "" {
+		return errors.New("nibadapter: operation ID must not be blank")
+	}
+	if r == nil || r.adapter == nil || r.adapter.cfg.LocalActions == nil {
+		return nil
+	}
+	routeProvider, routeAction, owned, err := r.lookupLocalRoute(context.Background(), operationID, provider, actionType)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return nil
+	}
+	r.rememberLocal(operationID)
+	if binder, ok := r.adapter.cfg.LocalActions.(localOperationBinder); ok {
+		return binder.BindOperation(operationID, routeProvider, routeAction)
+	}
+	return nil
+}
+
+func (r *NibActionRunner) lookupLocalRoute(
+	ctx context.Context,
+	operationID, fallbackProvider, fallbackActionType string,
+) (string, string, bool, error) {
+	if r == nil || r.adapter == nil || r.adapter.cfg.LocalActions == nil {
+		return "", "", false, nil
+	}
+	if r.adapter.cfg.LocalRouteLookup != nil {
+		provider, actionType, ok, err := r.adapter.cfg.LocalRouteLookup(ctx, operationID)
+		if err != nil || !ok {
+			return "", "", false, err
+		}
+		return provider, actionType, true, nil
+	}
+	if r.isLocalOwned(operationID) && strings.TrimSpace(fallbackProvider) != "" && strings.TrimSpace(fallbackActionType) != "" {
+		return fallbackProvider, fallbackActionType, true, nil
+	}
+	return "", "", false, nil
 }
 
 func (r *NibActionRunner) classifyActionSnapshot(ctx context.Context, wireID string, generation uint64, snapshot *nibtask.GetTaskResp) (spi.ActionStatus, bool, string, error) {
@@ -582,6 +670,9 @@ type taskTaskPayload struct {
 }
 
 func buildActionTaskSpec(req spi.ActionRequest, canonicalID, wireID string, started time.Time) (nibmodel.TaskSpec, error) {
+	if req.Provider == nibprovider.ProviderName && req.ActionType == nibprovider.ReflexRunTask {
+		return buildRunTaskActionSpec(req, wireID)
+	}
 	rawPayload, base64Payload := splitPayload(req.PayloadJSON)
 	payload := actionTaskPayload{
 		CanonicalTaskID: canonicalID,
@@ -614,6 +705,200 @@ func buildActionTaskSpec(req spi.ActionRequest, canonicalID, wireID string, star
 		RequeueOnWorkerLoss: ptrBool(req.Idempotency != spi.IdempotencyNonReplayable),
 		TaskKind:            kindReflex,
 	}, nil
+}
+
+const (
+	mathMinInt32 = -1 << 31
+	mathMaxInt32 = 1<<31 - 1
+)
+
+func buildRunTaskActionSpec(req spi.ActionRequest, wireID string) (nibmodel.TaskSpec, error) {
+	cfg, err := nibprovider.ParseRunTaskConfig(req.PayloadJSON)
+	if err != nil {
+		return nibmodel.TaskSpec{}, fmt.Errorf("nibadapter: decode nib_run_task config: %w", err)
+	}
+	if _, err := nibprovider.ValidateDiagDepth(cfg.ParentDiagDepth, cfg.MaxDiagDepth); err != nil {
+		return nibmodel.TaskSpec{}, fmt.Errorf("nibadapter: nib_run_task diagnostic depth: %w", err)
+	}
+	if cfg.Priority < mathMinInt32 || cfg.Priority > mathMaxInt32 {
+		return nibmodel.TaskSpec{}, fmt.Errorf("nibadapter: nib_run_task priority %d is out of range", cfg.Priority)
+	}
+	resources, err := buildRunTaskResources(cfg.Resources)
+	if err != nil {
+		return nibmodel.TaskSpec{}, err
+	}
+	inputs, err := buildRunTaskInputs(cfg.Inputs)
+	if err != nil {
+		return nibmodel.TaskSpec{}, err
+	}
+	secretRefs, err := buildRunTaskSecretRefs(cfg.SecretRefs)
+	if err != nil {
+		return nibmodel.TaskSpec{}, err
+	}
+	payload, err := buildRunTaskPayload(cfg.Payload, req.PayloadJSON)
+	if err != nil {
+		return nibmodel.TaskSpec{}, err
+	}
+	spec := nibmodel.TaskSpec{
+		TaskID:              wireID,
+		Owner:               nibmodel.OwnerRef{Namespace: nervNamespace, Kind: kindReflex, ID: req.Causal.OperationID},
+		Executor:            cfg.Executor,
+		Generation:          taskGeneration,
+		Priority:            int32(cfg.Priority),
+		Resources:           resources,
+		Payload:             payload,
+		Inputs:              inputs,
+		SecretRefs:          secretRefs,
+		RequeueOnWorkerLoss: ptrBool(cfg.RecoveryPolicy == "automatic"),
+		TaskKind:            kindReflex,
+	}
+	if err := spec.Validate(); err != nil {
+		return nibmodel.TaskSpec{}, fmt.Errorf("nibadapter: invalid nib_run_task spec: %w", err)
+	}
+	return spec, nil
+}
+
+func buildRunTaskResources(raw map[string]string) (nibmodel.ResourceRequest, error) {
+	resources := nibmodel.ResourceRequest{}
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := strings.TrimSpace(raw[key])
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "milli_cpu", "cpu_milli":
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return nibmodel.ResourceRequest{}, fmt.Errorf("nibadapter: nib_run_task resource %q must be a non-negative integer, got %q", key, raw[key])
+			}
+			resources.MilliCPU = parsed
+		case "memory_bytes":
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return nibmodel.ResourceRequest{}, fmt.Errorf("nibadapter: nib_run_task resource %q must be a non-negative integer, got %q", key, raw[key])
+			}
+			resources.MemoryBytes = parsed
+		case "gpu_count":
+			parsed, err := strconv.Atoi(value)
+			if err != nil || parsed < 0 {
+				return nibmodel.ResourceRequest{}, fmt.Errorf("nibadapter: nib_run_task resource %q must be a non-negative integer, got %q", key, raw[key])
+			}
+			resources.GPUCount = parsed
+		case "architecture":
+			resources.Architecture = value
+		case "host_only":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return nibmodel.ResourceRequest{}, fmt.Errorf("nibadapter: nib_run_task resource %q must be a boolean, got %q", key, raw[key])
+			}
+			resources.HostOnly = parsed
+		case "tolerations":
+			for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' }) {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					resources.Tolerations = append(resources.Tolerations, trimmed)
+				}
+			}
+		default:
+			return nibmodel.ResourceRequest{}, fmt.Errorf("nibadapter: nib_run_task unsupported resource key %q", key)
+		}
+	}
+	if !containsString(resources.Tolerations, TolerationDedicatedNerv) {
+		resources.Tolerations = append(resources.Tolerations, TolerationDedicatedNerv)
+	}
+	if err := resources.Validate(); err != nil {
+		return nibmodel.ResourceRequest{}, fmt.Errorf("nibadapter: nib_run_task resources: %w", err)
+	}
+	return resources, nil
+}
+
+func buildRunTaskInputs(raw map[string]string) ([]nibmodel.ArtifactRef, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	inputs := make([]nibmodel.ArtifactRef, 0, len(keys))
+	for _, key := range keys {
+		value := strings.TrimSpace(raw[key])
+		if value == "" {
+			continue
+		}
+		ref := nibmodel.ArtifactRef{Name: key}
+		if strings.HasPrefix(value, "{") {
+			if err := json.Unmarshal([]byte(value), &ref); err != nil {
+				return nil, fmt.Errorf("nibadapter: nib_run_task input %q: %w", key, err)
+			}
+			if strings.TrimSpace(ref.Name) == "" {
+				ref.Name = key
+			}
+		} else {
+			ref.BlobKey = value
+		}
+		if err := ref.Validate(); err != nil {
+			return nil, fmt.Errorf("nibadapter: nib_run_task input %q: %w", key, err)
+		}
+		inputs = append(inputs, ref)
+	}
+	return inputs, nil
+}
+
+func buildRunTaskSecretRefs(refs []string) ([]nibmodel.SecretRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make([]nibmodel.SecretRef, 0, len(refs))
+	for _, ref := range refs {
+		name, err := plugin.ParseSecretRef(ref)
+		if err != nil {
+			return nil, fmt.Errorf("nibadapter: nib_run_task secret_ref %q: %w", ref, err)
+		}
+		source := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		if len(source) < 3 {
+			source = "NERV_SECRET_" + source
+		}
+		secret := nibmodel.SecretRef{
+			Name:   name,
+			Source: source,
+			Scope:  nibmodel.SecretScopeHarnessEnv,
+		}
+		if err := secret.Validate(); err != nil {
+			return nil, fmt.Errorf("nibadapter: nib_run_task secret_ref %q: %w", ref, err)
+		}
+		out = append(out, secret)
+	}
+	return out, nil
+}
+
+func buildRunTaskPayload(raw string, fallback []byte) (json.RawMessage, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" {
+		if !json.Valid([]byte(trimmed)) {
+			return nil, errors.New("nibadapter: nib_run_task payload must be valid JSON")
+		}
+		return json.RawMessage(trimmed), nil
+	}
+	fallbackTrimmed := bytes.TrimSpace(fallback)
+	if len(fallbackTrimmed) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	if !json.Valid(fallbackTrimmed) {
+		return nil, errors.New("nibadapter: nib_run_task fallback payload must be valid JSON")
+	}
+	return append(json.RawMessage(nil), fallbackTrimmed...), nil
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 func buildTaskTaskSpec(req spi.TaskRequest, canonicalID, wireID string, started time.Time, timeout time.Duration) (nibmodel.TaskSpec, error) {
