@@ -282,6 +282,49 @@ func TestMigrationProbe4PostgresAdvisoryLockProtocol(t *testing.T) {
 	if last := stub.execs[len(stub.execs)-1].query; !strings.Contains(last, "pg_advisory_unlock(7869828601)") {
 		t.Fatalf("last statement = %q, want pg_advisory_unlock", last)
 	}
+	sawSchemaProbe := false
+	sawSearchPathCapture := false
+	var searchPathSets []string
+	var captureIndex, pinIndex, restoreIndex, unlockIndex = -1, -1, -1, -1
+	for i, exec := range stub.execs {
+		if strings.Contains(exec.query, "public.nerv_schema_migrations") {
+			t.Fatalf("postgres namespace probe hardcodes public schema: %q", exec.query)
+		}
+		if strings.Contains(exec.query, "pg_catalog.pg_class") && strings.Contains(exec.query, "current_schema()") {
+			sawSchemaProbe = true
+		}
+		if strings.Contains(exec.query, "current_setting('search_path')") {
+			sawSearchPathCapture = true
+			captureIndex = i
+		}
+		if strings.Contains(exec.query, "set_config('search_path'") {
+			if len(exec.args) != 1 {
+				t.Fatalf("search_path set args = %#v, want one argument", exec.args)
+			}
+			searchPathSets = append(searchPathSets, fmt.Sprint(exec.args[0].Value))
+			switch exec.args[0].Value {
+			case `"public"`:
+				pinIndex = i
+			case `qc_r2_app, qc_r2_shared`:
+				restoreIndex = i
+			}
+		}
+		if strings.Contains(exec.query, "pg_advisory_unlock(7869828601)") {
+			unlockIndex = i
+		}
+	}
+	if !sawSchemaProbe {
+		t.Fatal("postgres migration did not probe the effective schema")
+	}
+	if !sawSearchPathCapture {
+		t.Fatal("postgres migration did not capture the prior search_path")
+	}
+	if len(searchPathSets) != 2 || searchPathSets[0] != `"public"` || searchPathSets[1] != `qc_r2_app, qc_r2_shared` {
+		t.Fatalf("search_path set sequence = %#v, want pin then restore", searchPathSets)
+	}
+	if captureIndex >= pinIndex || pinIndex >= restoreIndex || restoreIndex >= unlockIndex {
+		t.Fatalf("search_path protocol order capture=%d pin=%d restore=%d unlock=%d", captureIndex, pinIndex, restoreIndex, unlockIndex)
+	}
 	inserts := 0
 	for _, exec := range stub.execs {
 		if !strings.Contains(exec.query, "INSERT INTO nerv_schema_migrations") {
@@ -299,6 +342,28 @@ func TestMigrationProbe4PostgresAdvisoryLockProtocol(t *testing.T) {
 	}
 	if inserts != 2 {
 		t.Fatalf("migration metadata inserts = %d, want 2", inserts)
+	}
+}
+
+func TestMigrationProbe4PostgresDiscardsConnectionWhenRestoreFails(t *testing.T) {
+	t.Parallel()
+	stub := &pgStub{failSearchPathRestore: true}
+	db := sql.OpenDB(&pgConnector{stub: stub})
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+
+	result, err := migrate.Migrate(t.Context(), db, migrate.DialectPostgres)
+	if err != nil {
+		t.Fatalf("Migrate postgres stub with restore failure: %v", err)
+	}
+	if result.AppliedCount != 2 || result.CurrentVersion != 2 || result.TargetVersion != 2 {
+		t.Fatalf("postgres stub result = %+v", result)
+	}
+	stub.mu.Lock()
+	closes := stub.closes
+	stub.mu.Unlock()
+	if closes == 0 {
+		t.Fatal("migration returned a connection whose search_path restoration failed")
 	}
 }
 
@@ -376,8 +441,10 @@ type pgExecRecord struct {
 }
 
 type pgStub struct {
-	mu    sync.Mutex
-	execs []pgExecRecord
+	mu                    sync.Mutex
+	execs                 []pgExecRecord
+	failSearchPathRestore bool
+	closes                int
 }
 
 func (s *pgStub) record(query string, args []driver.NamedValue) {
@@ -410,7 +477,12 @@ func (c *pgConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("pg stub connection does not support Prepare")
 }
 
-func (c *pgConn) Close() error { return nil }
+func (c *pgConn) Close() error {
+	c.stub.mu.Lock()
+	c.stub.closes++
+	c.stub.mu.Unlock()
+	return nil
+}
 
 func (c *pgConn) Begin() (driver.Tx, error) { return pgTx{}, nil }
 
@@ -420,13 +492,32 @@ func (c *pgConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 
 func (c *pgConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.stub.record(query, args)
+	c.stub.mu.Lock()
+	failRestore := c.stub.failSearchPathRestore
+	c.stub.mu.Unlock()
+	if failRestore && strings.Contains(query, "set_config('search_path'") {
+		return nil, errors.New("search_path restore failed")
+	}
 	return driver.RowsAffected(0), nil
 }
 
 func (c *pgConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.stub.record(query, args)
-	if strings.Contains(query, "to_regclass") {
+	switch {
+	case strings.Contains(query, "pg_catalog.pg_class"):
 		return &pgRows{columns: []string{"exists"}, rows: [][]driver.Value{{false}}}, nil
+	case strings.Contains(query, "current_setting('search_path')"):
+		return &pgRows{columns: []string{"current_setting"}, rows: [][]driver.Value{{`qc_r2_app, qc_r2_shared`}}}, nil
+	case strings.Contains(query, "current_schema()"):
+		return &pgRows{columns: []string{"current_schema"}, rows: [][]driver.Value{{"public"}}}, nil
+	case strings.Contains(query, "set_config('search_path'"):
+		value := any(`"public"`)
+		if len(args) > 0 {
+			value = args[0].Value
+		}
+		return &pgRows{columns: []string{"set_config"}, rows: [][]driver.Value{{value}}}, nil
+	case strings.Contains(query, "FROM nerv_schema_migrations"):
+		return &pgRows{columns: []string{"version", "name", "checksum", "applied_at"}}, nil
 	}
 	return nil, fmt.Errorf("pg stub: unexpected query %q", query)
 }

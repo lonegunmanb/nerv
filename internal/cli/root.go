@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/nerv/internal/runtime/local"
 	"github.com/lonegunmanb/nerv/internal/spi"
 	"github.com/lonegunmanb/nerv/internal/store"
+	pgstore "github.com/lonegunmanb/nerv/internal/store/postgres"
 	"github.com/lonegunmanb/nerv/pkg/plugin"
 	"github.com/lonegunmanb/nerv/providers/erya"
 	"github.com/lonegunmanb/nerv/providers/github"
@@ -84,6 +85,15 @@ func DefaultStoreRegistry() *store.Registry {
 	reg := store.NewRegistry()
 	if err := reg.Register("sqlite", openSQLiteWithRetry); err != nil {
 		panic(fmt.Sprintf("cli: register sqlite store driver: %v", err))
+	}
+	if err := reg.Register("postgres", func(ctx context.Context, dsn string) (store.Store, error) {
+		st, err := pgstore.Open(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
+	}); err != nil {
+		panic(fmt.Sprintf("cli: register postgres store driver: %v", err))
 	}
 	if err := reg.Register("memory", func(context.Context, string) (store.Store, error) {
 		return store.NewMemStore(), nil

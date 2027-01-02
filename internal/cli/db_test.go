@@ -13,6 +13,51 @@ import (
 	"github.com/lonegunmanb/nerv/internal/store/migrate"
 )
 
+func TestPostgresDSNRedaction(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const dsn = `host=localhost port=invalid user=nerv password='qc_prefix\' qc_suffix_068'`
+	entries := []struct {
+		name string
+		args []string
+	}{
+		{"db_migrate", []string{"db", "migrate", "--json", "--db-driver", "postgres", "--dsn", dsn}},
+		{"db_status", []string{"db", "status", "--json", "--db-driver", "postgres", "--dsn", dsn}},
+		{"watch_list", []string{"watch", "list", "--db-driver", "postgres", "--dsn", dsn}},
+		{"server_dev", []string{"server", "--dev", "--db-driver", "postgres", "--dsn", dsn}},
+	}
+	for _, entry := range entries {
+		t.Run(entry.name, func(t *testing.T) {
+			r := runCLI(ctx, cli.Options{}, entry.args...)
+			if r.code != cli.ExitRuntimeError {
+				t.Fatalf("%s exit code = %d, want %d; stdout=%q stderr=%q",
+					entry.name, r.code, cli.ExitRuntimeError, r.stdout, r.stderr)
+			}
+			combined := r.stdout + "\n" + r.stderr
+			for _, fragment := range []string{"qc_prefix", "qc_suffix_068"} {
+				if strings.Contains(combined, fragment) {
+					t.Fatalf("%s leaked password fragment %q: stdout=%q stderr=%q",
+						entry.name, fragment, r.stdout, r.stderr)
+				}
+			}
+			if !strings.Contains(combined, "invalid connection configuration") {
+				t.Fatalf("%s missing safe diagnostic: stdout=%q stderr=%q", entry.name, r.stdout, r.stderr)
+			}
+		})
+	}
+}
+
+func TestRedactDSNEscapedQuotedPassword(t *testing.T) {
+	t.Parallel()
+	raw := `host=localhost password='qc_prefix\' qc_suffix_068' user=nerv`
+	redacted := cli.RedactDSN(raw)
+	for _, fragment := range []string{"qc_prefix", "qc_suffix_068"} {
+		if strings.Contains(redacted, fragment) {
+			t.Fatalf("RedactDSN leaked %q in %q", fragment, redacted)
+		}
+	}
+}
+
 func TestDBMigrateStatusLifecycle(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()

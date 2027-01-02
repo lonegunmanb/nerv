@@ -151,13 +151,9 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 	if err != nil {
 		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	driver, err := cmd.Flags().GetString("db-driver")
+	driver, dsn, err := resolveDBConfig(cmd, stateDir)
 	if err != nil {
-		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
-	}
-	dsn, err := cmd.Flags().GetString("dsn")
-	if err != nil {
-		return serverConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+		return serverConfig{}, err
 	}
 	intervals, err := parseServerIntervals(cmd)
 	if err != nil {
@@ -184,9 +180,6 @@ func parseServerConfig(cmd *cobra.Command) (serverConfig, error) {
 	listenCfg, err := parseServerListenConfig(cmd, dev)
 	if err != nil {
 		return serverConfig{}, err
-	}
-	if driver == "sqlite" && dsn == "" {
-		dsn = filepath.Join(stateDir, "nerv.db")
 	}
 	return serverConfig{
 		configDir:         configDir,

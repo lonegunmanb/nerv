@@ -11,7 +11,9 @@ import (
 	"regexp"
 	"strings"
 
+	_ "github.com/jackc/pgx/v5/stdlib" // Register the pure Go pgx database/sql driver.
 	"github.com/lonegunmanb/nerv/internal/store/migrate"
+	pgstore "github.com/lonegunmanb/nerv/internal/store/postgres"
 	"github.com/spf13/cobra"
 	_ "modernc.org/sqlite" // Register the pure Go SQLite driver.
 )
@@ -21,13 +23,14 @@ type SQLDBOpener func(ctx context.Context, dsn string) (*sql.DB, error)
 
 var (
 	urlPasswordRegexp = regexp.MustCompile(`(?i)([a-z][a-z0-9+.\-]*://[^:/@\s]*:)([^@\s]*)(@)`)
-	kvPasswordRegexp  = regexp.MustCompile(`(?i)(password\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;&]+)`)
+	kvPasswordRegexp  = regexp.MustCompile(`(?i)(password\s*=\s*)(?:'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"|[^\s;&]+)`)
 )
 
 // DefaultDBOpeners returns a fresh map of migration database openers.
 func DefaultDBOpeners() map[string]SQLDBOpener {
 	return map[string]SQLDBOpener{
-		string(migrate.DialectSQLite): openSQLiteDB,
+		string(migrate.DialectSQLite):   openSQLiteDB,
+		string(migrate.DialectPostgres): openPostgresDB,
 	}
 }
 
@@ -95,36 +98,50 @@ func parseDBCommandConfig(cmd *cobra.Command) (dbCommandConfig, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		stateDir = ".nerv"
 	}
-	driver, err := cmd.Flags().GetString("db-driver")
+	driver, dsn, err := resolveDBConfig(cmd, stateDir)
 	if err != nil {
-		return dbCommandConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
-	}
-	dsn, err := cmd.Flags().GetString("dsn")
-	if err != nil {
-		return dbCommandConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
+		return dbCommandConfig{}, err
 	}
 	asJSON, err := cmd.Flags().GetBool("json")
 	if err != nil {
 		return dbCommandConfig{}, &ExitError{Code: ExitRuntimeError, Err: err}
 	}
-	if !cmd.Flags().Changed("db-driver") || strings.TrimSpace(driver) == "" {
+	return dbCommandConfig{stateDir: stateDir, driver: driver, dsn: dsn, asJSON: asJSON}, nil
+}
+
+func resolveDBConfig(cmd *cobra.Command, stateDir string) (driver, dsn string, err error) {
+	driver, err = cmd.Flags().GetString("db-driver")
+	if err != nil {
+		return "", "", &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	dsn, err = cmd.Flags().GetString("dsn")
+	if err != nil {
+		return "", "", &ExitError{Code: ExitRuntimeError, Err: err}
+	}
+	if !cmd.Flags().Changed("db-driver") {
 		if env := strings.TrimSpace(os.Getenv("NERV_DB_DRIVER")); env != "" {
 			driver = env
 		}
 	}
-	if strings.TrimSpace(driver) == "" {
-		driver = string(migrate.DialectSQLite)
-	}
-	driver = strings.ToLower(strings.TrimSpace(driver))
-	if strings.TrimSpace(dsn) == "" {
+	if !cmd.Flags().Changed("dsn") {
 		if env := os.Getenv("NERV_DB_DSN"); strings.TrimSpace(env) != "" {
 			dsn = env
 		}
 	}
+	driver = strings.ToLower(strings.TrimSpace(driver))
+	if driver == "" {
+		driver = string(migrate.DialectSQLite)
+	}
 	if driver == string(migrate.DialectSQLite) && strings.TrimSpace(dsn) == "" {
 		dsn = filepath.Join(stateDir, "nerv.db")
 	}
-	return dbCommandConfig{stateDir: stateDir, driver: driver, dsn: dsn, asJSON: asJSON}, nil
+	if driver == string(migrate.DialectPostgres) && strings.TrimSpace(dsn) == "" {
+		return "", "", &ExitError{
+			Code: ExitUsageOrValidationError,
+			Err:  errors.New("nerv: --db-driver=postgres requires --dsn (or NERV_DB_DSN)"),
+		}
+	}
+	return driver, dsn, nil
 }
 
 func runDBMigrate(cmd *cobra.Command, opts Options) error {
@@ -185,7 +202,8 @@ func openDBForConfig(ctx context.Context, opts Options, cfg dbCommandConfig, mod
 	if openers == nil {
 		if mode == dbOpenForStatus {
 			openers = map[string]SQLDBOpener{
-				string(migrate.DialectSQLite): openSQLiteStatusDB,
+				string(migrate.DialectSQLite):   openSQLiteStatusDB,
+				string(migrate.DialectPostgres): openPostgresDB,
 			}
 		} else {
 			openers = DefaultDBOpeners()
@@ -251,6 +269,7 @@ func writeStatusReport(cmd *cobra.Command, report migrate.StatusReport, asJSON b
 }
 
 func dbCommandError(err error, rawDSN string) error {
+	err = pgstore.SanitizeOpenError(err)
 	msg := err.Error()
 	if rawDSN != "" {
 		msg = strings.ReplaceAll(msg, rawDSN, RedactDSN(rawDSN))
@@ -289,6 +308,24 @@ func openSQLiteDB(ctx context.Context, dsn string) (*sql.DB, error) {
 		}
 	}
 	return openSQLiteHandle(ctx, dsn, true)
+}
+
+func openPostgresDB(ctx context.Context, dsn string) (*sql.DB, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(dsn) == "" {
+		return nil, errors.New("cli: postgres database DSN must not be blank")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("cli: open postgres database: %w", pgstore.SanitizeOpenError(err))
+	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("cli: connect postgres database: %w", pgstore.SanitizeOpenError(err))
+	}
+	return db, nil
 }
 
 func openSQLiteStatusDB(ctx context.Context, dsn string) (*sql.DB, error) {

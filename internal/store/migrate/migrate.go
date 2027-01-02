@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"encoding/hex"
 	"errors"
@@ -27,6 +28,7 @@ const (
 
 const (
 	postgresAdvisoryLockKey = 7869828601
+	postgresCleanupTimeout  = 5 * time.Second
 	migrationsTableName     = "nerv_schema_migrations"
 )
 
@@ -138,8 +140,20 @@ func Status(ctx context.Context, db *sql.DB, dialect Dialect) (StatusReport, err
 	if err != nil {
 		return StatusReport{}, err
 	}
+	if dialect == DialectPostgres {
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return StatusReport{}, fmt.Errorf("migrate: acquire connection: %w", err)
+		}
+		defer func() { _ = conn.Close() }()
+		return statusWithQuerier(ctx, conn, dialect, migrations)
+	}
+	return statusWithQuerier(ctx, db, dialect, migrations)
+}
+
+func statusWithQuerier(ctx context.Context, q sqlQuerier, dialect Dialect, migrations []Migration) (StatusReport, error) {
 	target := migrations[len(migrations)-1].Version
-	exists, err := tableExists(ctx, db, dialect)
+	exists, err := tableExists(ctx, q, dialect)
 	if err != nil {
 		return StatusReport{}, err
 	}
@@ -152,7 +166,7 @@ func Status(ctx context.Context, db *sql.DB, dialect Dialect) (StatusReport, err
 			Applied:        []AppliedMigration{},
 		}, nil
 	}
-	applied, err := readApplied(ctx, db)
+	applied, err := readApplied(ctx, q)
 	if err != nil {
 		return StatusReport{}, err
 	}
@@ -191,7 +205,18 @@ func Migrate(ctx context.Context, db *sql.DB, dialect Dialect) (MigrateResult, e
 		if err := acquireAdvisoryLock(ctx, conn); err != nil {
 			return MigrateResult{}, err
 		}
-		defer releaseAdvisoryLock(context.WithoutCancel(ctx), conn)
+		var originalSearchPath *string
+		defer func() {
+			cleanupPostgresMigrationSession(context.WithoutCancel(ctx), conn, originalSearchPath)
+		}()
+		captured, err := capturePostgresSearchPath(ctx, conn)
+		if err != nil {
+			return MigrateResult{}, err
+		}
+		originalSearchPath = &captured
+		if err := pinPostgresSearchPath(ctx, conn); err != nil {
+			return MigrateResult{}, err
+		}
 	}
 	return migrateOnConn(ctx, conn, dialect, migrations)
 }
@@ -380,7 +405,15 @@ func tableExists(ctx context.Context, q sqlQuerier, dialect Dialect) (bool, erro
 		return true, nil
 	case DialectPostgres:
 		var exists bool
-		if err := q.QueryRowContext(ctx, `SELECT to_regclass('public.nerv_schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
+		if err := q.QueryRowContext(ctx, `
+SELECT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema()
+      AND c.relname = 'nerv_schema_migrations'
+      AND c.relkind IN ('r', 'p')
+)`).Scan(&exists); err != nil {
 			return false, fmt.Errorf("migrate: probe postgres migration table: %w", err)
 		}
 		return exists, nil
@@ -492,10 +525,70 @@ func acquireAdvisoryLock(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
-func releaseAdvisoryLock(ctx context.Context, conn *sql.Conn) {
-	unlockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+func releaseAdvisoryLock(ctx context.Context, conn *sql.Conn) error {
+	unlockCtx, cancel := context.WithTimeout(ctx, postgresCleanupTimeout)
 	defer cancel()
-	_, _ = conn.ExecContext(unlockCtx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresAdvisoryLockKey))
+	if _, err := conn.ExecContext(unlockCtx, fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, postgresAdvisoryLockKey)); err != nil {
+		return fmt.Errorf("migrate: release postgres advisory lock: %w", err)
+	}
+	return nil
+}
+
+func capturePostgresSearchPath(ctx context.Context, conn *sql.Conn) (string, error) {
+	var searchPath sql.NullString
+	if err := conn.QueryRowContext(ctx, `SELECT current_setting('search_path')`).Scan(&searchPath); err != nil {
+		return "", fmt.Errorf("migrate: capture postgres search_path: %w", err)
+	}
+	if !searchPath.Valid {
+		return "", errors.New("migrate: postgres search_path is null")
+	}
+	return searchPath.String, nil
+}
+
+func restorePostgresSearchPath(ctx context.Context, conn *sql.Conn, searchPath string) error {
+	if _, err := conn.ExecContext(ctx, `SELECT set_config('search_path', $1, false)`, searchPath); err != nil {
+		return fmt.Errorf("migrate: restore postgres search_path: %w", err)
+	}
+	return nil
+}
+
+func cleanupPostgresMigrationSession(ctx context.Context, conn *sql.Conn, originalSearchPath *string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postgresCleanupTimeout)
+	defer cancel()
+	var restoreErr error
+	if originalSearchPath != nil {
+		restoreErr = restorePostgresSearchPath(cleanupCtx, conn, *originalSearchPath)
+	}
+	unlockErr := releaseAdvisoryLock(cleanupCtx, conn)
+	if restoreErr != nil || unlockErr != nil {
+		discardPostgresConnection(conn)
+	}
+}
+
+func discardPostgresConnection(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+}
+
+func pinPostgresSearchPath(ctx context.Context, conn *sql.Conn) error {
+	var schema sql.NullString
+	if err := conn.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		return fmt.Errorf("migrate: resolve postgres schema: %w", err)
+	}
+	if !schema.Valid || strings.TrimSpace(schema.String) == "" {
+		return errors.New("migrate: postgres search_path resolves to no schema")
+	}
+	var pinned string
+	if err := conn.QueryRowContext(ctx,
+		`SELECT set_config('search_path', $1, false)`,
+		quotePostgresIdentifier(schema.String),
+	).Scan(&pinned); err != nil {
+		return fmt.Errorf("migrate: pin postgres search_path: %w", err)
+	}
+	return nil
+}
+
+func quotePostgresIdentifier(identifier string) string {
+	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
 }
 
 func splitStatements(script string) []string {
