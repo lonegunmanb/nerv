@@ -167,7 +167,7 @@ func newSpecFixture(t *testing.T, source string) string {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "fixture with spaces")
-	mod := fmt.Sprintf("module %s\n\ngo 1.27\n\nrequire github.com/lonegunmanb/nerv v0.0.0\nreplace github.com/lonegunmanb/nerv => %q\n", fixtureModule, filepath.ToSlash(root))
+	mod := fmt.Sprintf("module %s\n\ngo 1.27.3\n\nrequire github.com/lonegunmanb/nerv v0.0.0\nreplace github.com/lonegunmanb/nerv => %q\n", fixtureModule, filepath.ToSlash(root))
 	writeFixture(t, filepath.Join(dir, "go.mod"), mod)
 	path := filepath.Join(dir, "sample_spec.go")
 	writeFixture(t, path, source)

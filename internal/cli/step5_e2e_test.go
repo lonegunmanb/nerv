@@ -2558,9 +2558,9 @@ func TestStep5CLI_QC_Regressions(t *testing.T) {
 			shadows[i], shadowSrvs[i] = step5StartTypesafe(t)
 			shadowURLs[i] = shadowSrvs[i].URL
 		}
-		releases := make([]chan struct{}, 8)
-		started := make(chan int, 8)
-		for i := 0; i < 8; i++ {
+		releases := make([]chan struct{}, targets)
+		started := make(chan int, targets)
+		for i := 0; i < targets; i++ {
 			releases[i] = make(chan struct{})
 			idx := i
 			shadows[idx].setOverride(func(ctx context.Context, _ step5TypeRequest) (map[string]any, int, bool) {
@@ -2572,20 +2572,41 @@ func TestStep5CLI_QC_Regressions(t *testing.T) {
 				return map[string]any{"distribution": map[string]float64{"question": 0.95, "bug_report": 0.05}}, 0, true
 			})
 		}
-		shadows[8].setOverride(func(context.Context, step5TypeRequest) (map[string]any, int, bool) {
-			return map[string]any{"distribution": map[string]float64{"question": 0.95, "bug_report": 0.05}}, 0, true
-		})
 		env.addUnit(t, "queue-unit", "/ops/ci", step5NineShadowHCL(env.github.server.URL, primarySrv.URL, shadowURLs))
 		env.github.seed(60, "nine shadow targets exhaust pool")
+		admitted := make(map[int]bool, targets-1)
+		firstAdmitted := -1
 		for i := 0; i < 8; i++ {
 			select {
-			case <-started:
+			case idx := <-started:
+				if admitted[idx] {
+					t.Fatalf("shadow target %d started twice before any slot freed", idx)
+				}
+				admitted[idx] = true
+				if firstAdmitted < 0 {
+					firstAdmitted = idx
+				}
 			case <-time.After(5 * time.Second):
 				t.Fatalf("only %d of 8 admitted shadow calls started", i)
 			}
 		}
-		if got := len(shadows[8].snapshot()); got != 0 {
-			t.Fatalf("ninth target received %d requests before any slot freed, want 0", got)
+		queued := -1
+		for i := 0; i < targets; i++ {
+			if !admitted[i] {
+				queued = i
+				break
+			}
+		}
+		if queued < 0 {
+			t.Fatal("expected one shadow target to remain queued")
+		}
+		select {
+		case idx := <-started:
+			t.Fatalf("shadow target %d admitted while all 8 slots were occupied", idx)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if got := len(shadows[queued].snapshot()); got != 0 {
+			t.Fatalf("queued target %d received %d requests while all 8 slots were occupied, want 0", queued, got)
 		}
 		status, body := env.d.request(t, http.MethodPatch, "/api/v1/directories/settings?path=%2Fops%2Fci", map[string]any{
 			"visibility":  "public",
@@ -2594,25 +2615,32 @@ func TestStep5CLI_QC_Regressions(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("enable VaultFence status=%d body=%s", status, body)
 		}
-		close(releases[0])
-		step5WaitShadowCompared(t, env.d, "queue-unit", "judge.typesafe_choice.shadow_0", 1)
+		close(releases[firstAdmitted])
+		step5WaitShadowCompared(t, env.d, "queue-unit", fmt.Sprintf("judge.typesafe_choice.shadow_%d", firstAdmitted), 1)
+		queuedJudge := fmt.Sprintf("judge.typesafe_choice.shadow_%d", queued)
 		step5Until(t, env.d.ctx, "queued ninth shadow settled", func() bool {
-			summary, ok := step5ShadowDiffSummary(t, env.d, "queue-unit", "judge.typesafe_choice.shadow_8")
+			summary, ok := step5ShadowDiffSummary(t, env.d, "queue-unit", queuedJudge)
 			return ok && summary.TotalCompared >= 1
 		})
 		for _, diff := range step5ShadowDiffs(t, env.d, "queue-unit") {
-			if diff.ShadowJudge == "judge.typesafe_choice.shadow_8" && diff.ShadowOutcome == protocol.JudgeOutcomeAnswered {
-				t.Fatalf("queued ninth shadow was answered despite VaultFence: %+v", diff)
+			if diff.ShadowJudge == queuedJudge && diff.ShadowOutcome == protocol.JudgeOutcomeAnswered {
+				t.Fatalf("queued ninth shadow %s was answered despite VaultFence: %+v", queuedJudge, diff)
 			}
 		}
-		for i := 1; i < 8; i++ {
+		for i := 0; i < targets; i++ {
+			if i == firstAdmitted || i == queued {
+				continue
+			}
 			close(releases[i])
 		}
-		for i := 0; i < 8; i++ {
+		for i := 0; i < targets; i++ {
+			if i == queued {
+				continue
+			}
 			step5WaitShadowCompared(t, env.d, "queue-unit", fmt.Sprintf("judge.typesafe_choice.shadow_%d", i), 1)
 		}
-		if got := len(shadows[8].snapshot()); got != 0 {
-			t.Fatalf("queued ninth shadow eventually reached HTTP %d times, want 0", got)
+		if got := len(shadows[queued].snapshot()); got != 0 {
+			t.Fatalf("queued target %d eventually reached HTTP %d times, want 0", queued, got)
 		}
 	})
 
