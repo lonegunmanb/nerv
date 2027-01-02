@@ -465,8 +465,13 @@ func (r *NibTaskRunner) RunTask(ctx context.Context, req spi.TaskRequest) (spi.T
 		}
 		return r.result(req.OperationID, status, nil, combined.Error(), started), combined
 	}
+	r.adapter.activateTaskNotification(taskOwner(req.OperationID), wireID, taskGeneration)
 
 	return r.waitTask(ctx, req.OperationID, wireID, started, execCtx)
+}
+
+func taskOwner(operationID string) nibmodel.OwnerRef {
+	return nibmodel.OwnerRef{Namespace: nervNamespace, Kind: kindTask, ID: operationID}
 }
 
 func (r *NibTaskRunner) waitTask(parent context.Context, operationID, wireID string, started time.Time, execCtx context.Context) (spi.TaskResult, error) {
@@ -490,12 +495,14 @@ func (r *NibTaskRunner) waitTask(parent context.Context, operationID, wireID str
 		status := strings.ToUpper(strings.TrimSpace(string(snapshot.Status)))
 		switch status {
 		case "SUCCEEDED":
+			r.adoptTerminalNotification(operationID, snapshot)
 			output, outErr := r.extractTaskOutput(execCtx, snapshot)
 			if outErr != nil {
 				return r.result(operationID, spi.TaskStatusFailed, nil, outErr.Error(), started), outErr
 			}
 			return r.result(operationID, spi.TaskStatusSucceeded, output, "", started), nil
 		case "FAILED", "CANCELED", "CANCELLED", "CONFLICT":
+			r.adoptTerminalNotification(operationID, snapshot)
 			message := taskErrorMessage(snapshot)
 			if message == "" {
 				message = "nib task failed"
@@ -513,6 +520,13 @@ func (r *NibTaskRunner) waitTask(parent context.Context, operationID, wireID str
 			return r.result(operationID, spi.TaskStatusFailed, nil, message, started), nil
 		}
 	}
+}
+
+func (r *NibTaskRunner) adoptTerminalNotification(operationID string, snapshot *nibtask.GetTaskResp) {
+	if snapshot == nil || snapshot.Terminal == nil {
+		return
+	}
+	r.adapter.adoptTerminalNotification(taskOwner(operationID), *snapshot.Terminal)
 }
 
 func (r *NibTaskRunner) expireTask(parent context.Context, operationID, wireID string, started time.Time, ctxErr, cause error) (spi.TaskResult, error) {

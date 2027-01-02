@@ -125,6 +125,9 @@ type Config struct {
 	// EvalCacheStore optionally persists compiled code-evaluation artifact
 	// references so a cold restart can reuse build output without recompiling.
 	EvalCacheStore store.Store
+	// TerminalEffect is invoked exactly once for each accepted terminal receipt
+	// delivered through the adapter's terminal-notification ingress handler.
+	TerminalEffect func(OwnerRef, TerminalReceipt)
 }
 
 // Adapter exposes the four nerv SPIs backed by nib plus the scoped Ingress
@@ -137,6 +140,7 @@ type Adapter struct {
 	taskRunner    *NibTaskRunner
 	blobStore     *NibBlobStore
 	evalCache     *EvalArtifactCache
+	notifier      *TerminalNotifier
 }
 
 // nibTransport is the package-private seam wrapping sofa/nib/client.Client.
@@ -192,6 +196,11 @@ func New(cfg Config) (*Adapter, error) {
 	adapter.taskRunner = &NibTaskRunner{adapter: adapter}
 	adapter.blobStore = &NibBlobStore{adapter: adapter}
 	adapter.evalCache = newEvalArtifactCache(normalized.EvalCacheStore)
+	if normalized.TerminalEffect != nil {
+		adapter.notifier = NewTerminalNotifierWithEffect(normalized.TerminalEffect)
+	} else {
+		adapter.notifier = NewTerminalNotifier()
+	}
 	return adapter, nil
 }
 
@@ -254,6 +263,14 @@ func (a *Adapter) TaskRunner() spi.TaskRunner {
 // BlobStore returns the nib-backed BlobStore.
 func (a *Adapter) BlobStore() spi.BlobStore {
 	return a.blobStore
+}
+
+// TerminalNotifier returns the nib terminal-notification ingress handler.
+func (a *Adapter) TerminalNotifier() *TerminalNotifier {
+	if a == nil {
+		return nil
+	}
+	return a.notifier
 }
 
 // HandleIngressBatch authenticates and delivers one collector batch. A nil
